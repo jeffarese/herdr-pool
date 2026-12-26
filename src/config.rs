@@ -69,6 +69,8 @@ pub struct MachineConf {
     pub disabled: bool,
     /// Where repositories and work trees live there (default `~/.herdr-pool`).
     pub root: Option<String>,
+    /// Existing agent logins allowed to incur provider charges on automatic runs.
+    pub allow_provider_agents: Vec<String>,
 }
 
 #[derive(Deserialize, Default, Clone)]

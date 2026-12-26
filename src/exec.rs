@@ -7,13 +7,14 @@ use crate::config::{self, Config};
 use crate::error::{Error, Result};
 use crate::git::{self, Repo};
 use crate::hc::{self, Env, Hc};
+use crate::pool::reservation::Slot;
 use crate::pool::{self, Kind, Machine, World, BASE, JOB, KIND, TREE};
-use crate::sync::{self, Lease, Outcome, Then};
+use crate::sync::{self, Lease, Outcome};
 use crate::{out, signal, ui};
 use serde_json::json;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -116,28 +117,34 @@ pub fn exec(argv: &[String]) -> Result<i32> {
         println!("{name}");
         return Ok(0);
     }
-    let Choice { cfg, mut hc, world, i, fallback } = choose(&needs, false)?;
+    signal::install();
+    let Choice { cfg, mut hc, world, i, fallback, slot } = choose(&needs, false)?;
+    let claim = slot.ok_or("no reserved slot")?;
+    claim.check()?;
     let cwd = std::env::current_dir()?;
     let mut repo = Repo::find(&cwd);
-    let mut setup = repo.as_mut().and_then(|r| bound_setup(&mut hc, &world, r)).unwrap_or(Setup::Normal);
+    let mut setup = if std::env::var_os("HERDR_POOL_REPO").is_some() {
+        claim.metadata(|line| Ok(repo.as_mut().and_then(|r| bound_setup(line, &world, r)).unwrap_or(Setup::Normal)))?
+    } else {
+        Setup::Normal
+    };
     if a.flag("no-setup") {
         setup = Setup::Skip;
     }
     let m = &world.machines[i];
     if m.on.is_none() {
         drop(hc);
-        return run_here(&a.rest, &cfg, repo.as_ref(), setup);
+        return run_here(&a.rest, &cfg, repo.as_ref(), setup, claim);
     }
     let mut repo = repo.ok_or("a worker needs a Git checkout")?;
     let relative = cwd.strip_prefix(&repo.root).ok().and_then(|p| p.to_str()).ok_or("cannot map this directory to a worker")?;
     // A pool mirror may point to a local path. Even a normal origin may
     // carry credentials. Send only a Git bundle, never the origin URL.
     repo.origin = None;
-    signal::install();
     let started = Instant::now();
     let snap = repo.snapshot(false)?;
     let job = job_id()?;
-    let mut env = pool::env_for(&mut hc, m);
+    let mut env = claim.prepare(|line| Ok(pool::env_for(line, m)))?;
     env.insert(ACTIVE.into(), "1".into());
     let mut run = Run {
         m,
@@ -150,19 +157,28 @@ pub fn exec(argv: &[String]) -> Result<i32> {
             base: snap.sha.clone(),
             since: crate::state::now_ms(),
             by: world.me.id.clone(),
+            claim: Some(claim.id().into()),
             pulled: None,
         },
         slot: 0,
     };
-    let prepare = run.begin(&mut hc, (setup != Setup::Skip).then_some(&cfg));
+    claim.check()?;
+    let prepare = run.begin((setup != Setup::Skip).then_some(&cfg), &claim);
     let paths = match prepare {
         Ok(paths) => paths,
         Err(_) if signal::stopped() => return Ok(130),
         Err(e) if fallback => {
-            eprintln!("herdr-pool: {} could not prepare the checkout ({e}). Running locally.", m.name);
+            drop(claim);
             drop(hc);
-            signal::guard();
-            return run_here(&a.rest, &cfg, Some(&repo), setup);
+            // Preparation may have taken minutes. Compete for an actual
+            // local slot now, never use the old availability snapshot.
+            let mut here = World::for_placement(&cfg)?;
+            let local = here.find(pool::LOCAL)?;
+            let Some(local_slot) = here.machines[local].reserve(Kind::Job, &cfg.defaults) else {
+                return Err(e.context("worker preparation failed and local has no free slot"));
+            };
+            eprintln!("herdr-pool: {} could not prepare the checkout ({e}). Running locally.", m.name);
+            return run_here(&a.rest, &cfg, Some(&repo), setup, local_slot);
         }
         Err(e) => return Err(e.context(&format!("preparing {}", m.name))),
     };
@@ -174,7 +190,7 @@ pub fn exec(argv: &[String]) -> Result<i32> {
             &[],
         );
     }
-    let result = run.start(&mut hc, paths, relative, &a.rest);
+    let result = run.start(&mut hc, paths, relative, &a.rest, claim);
     if signal::stopped() {
         if let Err(e) = result {
             notice(&format!("herdr-pool: {e}"));
@@ -191,7 +207,7 @@ pub fn exec(argv: &[String]) -> Result<i32> {
     Ok(code)
 }
 
-fn run_here(argv: &[String], cfg: &Config, repo: Option<&Repo>, setup: Setup) -> Result<i32> {
+fn run_here(argv: &[String], cfg: &Config, repo: Option<&Repo>, setup: Setup, claim: Slot) -> Result<i32> {
     if ui::live() {
         ui::step(ui::Tone::Accent, "Running locally", &[]);
     }
@@ -202,49 +218,48 @@ fn run_here(argv: &[String], cfg: &Config, repo: Option<&Repo>, setup: Setup) ->
         // the check and install only, never the builds that follow.
         let lock = std::fs::File::open(&repo.root)?;
         // SAFETY: lock owns this descriptor until the end of the block.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
+        while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::WouldBlock {
+                return Err(error.into());
+            }
+            claim.check()?;
+            std::thread::sleep(Duration::from_millis(50));
         }
         let snap = repo.snapshot(false)?;
         if let Some(script) = sync::exec_setup(root, repo, slot, &snap.sha, cfg) {
-            install_here(&script)?;
+            let mut install = Command::new("sh");
+            install.args(["-c", &script, "herdr-pool"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
+            if supervise(install, &claim)? != 0 {
+                fail!("local setup failed");
+            }
         }
     }
-    local(argv)
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]);
+    supervise(command, &claim)
 }
 
-/// Hold the directory lock until the installer has actually stopped. A
-/// signal directed at just the pool process must also stop its subprocesses.
-fn install_here(script: &str) -> Result<()> {
-    signal::install();
-    let mut child = Command::new("sh")
-        .args(["-c", script, "herdr-pool"])
-        .env(ACTIVE, "1")
-        .process_group(0)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .spawn()?;
-    let status = loop {
-        if signal::stopped() {
-            // SAFETY: this unreaped child leads a new process group of its
-            // own. No unrelated process can have reused its PID.
+/// Keep the slot (and an installer's directory lock) until the child
+/// exits. A nested exec already has both a supervisor and a reserved slot.
+fn supervise(mut command: Command, claim: &Slot) -> Result<i32> {
+    claim.confirm()?;
+    let mut child = command.env(ACTIVE, "1").process_group(0).spawn().map_err(|e| Error {
+        code: if e.kind() == io::ErrorKind::NotFound { 127 } else { 126 },
+        msg: format!("{}: {e}", command.get_program().to_string_lossy()),
+    })?;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));
+        }
+        if let Err(e) = claim.check() {
+            // SAFETY: this unreaped child leads its own process group.
             unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
             child.wait()?;
-            return Err(Error::cancelled());
-        }
-        if let Some(status) = child.try_wait()? {
-            break status;
+            return Err(e);
         }
         std::thread::sleep(Duration::from_millis(50));
-    };
-    signal::guard();
-    if signal::stopped() {
-        return Err(Error::cancelled());
     }
-    if !status.success() {
-        fail!("local setup failed");
-    }
-    Ok(())
 }
 
 fn local(argv: &[String]) -> Result<i32> {
@@ -259,18 +274,22 @@ struct Choice {
     world: World,
     i: usize,
     fallback: bool,
+    slot: Option<Slot>,
 }
 
 fn choose(needs: &[String], check: bool) -> Result<Choice> {
     let cfg = config::load()?;
     let cwd = std::env::current_dir()?;
     let can_ship = git::git(&cwd, &["rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"]).is_ok();
-    let mut hc = Hc::connect()?;
-    let mut world = World::discover(&mut hc, &cfg)?;
+    let hc = Hc::connect()?;
+    let mut world = World::for_placement(&cfg)?;
     let here = world.find(pool::LOCAL)?;
-    let fallback = room(&world.machines[here], &cfg, needs);
-    let i = place(&mut world, &cfg, needs, can_ship, check)?;
-    Ok(Choice { cfg, hc, world, i, fallback })
+    // Local usage can change in either direction during a worker copy.
+    // Recount it at fallback, even if it is full now.
+    let m = &world.machines[here];
+    let fallback = m.eligible(needs) && m.cap(Kind::Job, &cfg.defaults) > 0;
+    let (i, slot) = place(&mut world, &cfg, needs, can_ship, check)?;
+    Ok(Choice { cfg, hc, world, i, fallback, slot })
 }
 
 fn room(m: &Machine, cfg: &Config, needs: &[String]) -> bool {
@@ -279,7 +298,7 @@ fn room(m: &Machine, cfg: &Config, needs: &[String]) -> bool {
 
 /// Keep the scheduler's ranking within the workers. Reserve local as a
 /// fallback, subject to the same tags, exclusions and job limit.
-fn place(world: &mut World, cfg: &Config, needs: &[String], git: bool, check: bool) -> Result<usize> {
+fn place(world: &mut World, cfg: &Config, needs: &[String], git: bool, check: bool) -> Result<(usize, Option<Slot>)> {
     let platform = Command::new("uname").arg("-sm").output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
     let worker = |m: &Machine| git && m.on.is_some() && room(m, cfg, needs) && platform.is_some();
     let checks = std::thread::scope(|s| {
@@ -293,9 +312,11 @@ fn place(world: &mut World, cfg: &Config, needs: &[String], git: bool, check: bo
                 (
                     i,
                     s.spawn(move || {
-                        let mut hc = Hc::connect().ok()?;
-                        let out = hc.exec(on.as_deref(), &["uname".into(), "-sm".into()], None, &Env::new(), None, 3.0).ok()?;
-                        out.ok().then_some(out.stdout)
+                        Hc::probe(Duration::from_secs(2), |hc| {
+                            let out = hc.exec(on.as_deref(), &["uname".into(), "-sm".into()], None, &Env::new(), None, 1.5).ok()?;
+                            out.ok().then_some(out.stdout)
+                        })
+                        .flatten()
                     }),
                 )
             })
@@ -303,40 +324,49 @@ fn place(world: &mut World, cfg: &Config, needs: &[String], git: bool, check: bo
         world.probe(worker);
         handles.into_iter().map(|(i, h)| (i, h.join().ok().flatten())).collect::<Vec<_>>()
     });
-    let mut reasons = Vec::new();
+    let mut compatible = vec![false; world.machines.len()];
     for (i, found) in checks {
-        let m = &mut world.machines[i];
-        if found != platform || m.load.is_none() {
-            let why = if found.is_some() && found != platform { "different OS or architecture" } else { "probe failed" };
-            reasons.push(format!("{} {why}", m.name));
-            m.conf.disabled = true;
-        }
+        compatible[i] = found.is_some() && found == platform;
     }
+    let decision = loop {
+        if signal::stopped() {
+            return Err(Error::cancelled());
+        }
+        let decision = world.worker_decision(needs, &cfg.defaults, &compatible);
+        let Some(i) = decision.pick else { break decision };
+        if check {
+            return Ok((i, None));
+        }
+        if let Some(slot) = world.machines[i].reserve(Kind::Job, &cfg.defaults) {
+            return Ok((i, Some(slot)));
+        }
+    };
     let local = world.find(pool::LOCAL)?;
-    let available = world.machines.iter().any(worker);
-    if !available {
-        for m in world.machines.iter_mut().filter(|m| m.on.is_some()) {
-            if room(m, cfg, needs) {
-                m.conf.disabled = true;
-            }
-        }
-        if !git {
-            reasons.push("a worker needs a Git checkout with at least one commit".into());
-        } else if platform.is_none() {
-            reasons.push("could not identify the local OS and architecture".into());
+    if !check && room(&world.machines[local], cfg, needs) {
+        if let Some(slot) = world.machines[local].reserve(Kind::Job, &cfg.defaults) {
+            return Ok((local, Some(slot)));
         }
     }
-    if check && !available {
-        let detail = if reasons.is_empty() { String::new() } else { format!(" ({})", reasons.join(", ")) };
-        fail!("no compatible worker has room{detail}");
+    let mut reasons = decision.reasons;
+    if !git {
+        reasons.push("a worker needs a Git checkout with at least one commit".into());
+    } else if platform.is_none() {
+        reasons.push("could not identify the local OS and architecture".into());
     }
-    if available {
-        world.machines[local].conf.disabled = true;
+    let m = &world.machines[local];
+    if !check && m.eligible(needs) {
+        reasons[local] = m.issue.clone().unwrap_or_else(|| format!("jobs {}/{}", m.jobs, m.cap(Kind::Job, &cfg.defaults)));
     }
-    if let Some(i) = world.spread(Kind::Job, needs, 1, &cfg.defaults).first() {
-        return Ok(*i);
-    }
-    world.pick(Kind::Job, needs, &cfg.defaults).map_err(|why| if reasons.is_empty() { why } else { why.context(&reasons.join(", ")) })
+    let detail = reasons
+        .into_iter()
+        .enumerate()
+        .map(|(i, why)| match world.machines.get(i) {
+            Some(m) => format!("{} {why}", m.name),
+            None => why,
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    fail!("no compatible worker has room ({detail})");
 }
 
 /// Cross-core job names must also be safe Git ref and file components.
@@ -379,21 +409,22 @@ exec "$@"
 impl Run<'_> {
     /// Only this phase may fall back to local: neither setup nor the user's
     /// command has been submitted to the worker yet.
-    fn begin(&mut self, hc: &mut Hc, setup: Option<&Config>) -> Result<(String, String)> {
+    fn begin(&mut self, setup: Option<&Config>, claim: &Slot) -> Result<(String, String)> {
         let job = &self.lease.job;
+        claim.name(job)?;
         self.repo.pin(job, &self.lease.base)?;
-        self.slot = sync::take(hc, self.m, &self.repo.key, &self.lease).inspect_err(|_| self.repo.unpin(job))?;
-        self.prepare(hc, setup).inspect_err(|_| {
-            if let Err(e) = self.release(hc) {
-                self.repo.unpin(&self.lease.job);
+        self.slot = sync::take(claim, self.m, &self.repo.key, &self.lease).inspect_err(|_| self.repo.unpin(job, &self.lease.base))?;
+        claim.prepare(|line| self.prepare(line, setup)).inspect_err(|_| {
+            if let Err(e) = self.release() {
+                self.repo.unpin(&self.lease.job, &self.lease.base);
                 eprintln!("herdr-pool: couldn't release {} on {} ({e}). Check herdr-pool ls --all", self.lease.job, self.m.name);
             }
         })
     }
 
-    fn start(&mut self, hc: &mut Hc, (dir, logs): (String, String), relative: &str, argv: &[String]) -> Result<i32> {
+    fn start(&mut self, hc: &mut Hc, (dir, logs): (String, String), relative: &str, argv: &[String], mut claim: Slot) -> Result<i32> {
         if signal::stopped() {
-            self.release(hc)?;
+            self.release()?;
             return Ok(130);
         }
         let mut command =
@@ -408,21 +439,20 @@ impl Run<'_> {
         if let Some(caller) = hc::caller() {
             params["caller"] = caller.into();
         }
-        // From here on a closed line can mean that the worker *did* start.
-        // Leave its lease, terminal and pinned base for ls/pull/rm. Never
-        // try another machine (including local) after terminal.run.
-        let launched = match hc.call("terminal.run", params) {
+        let launched = match claim.launch(self.m, params) {
             Ok(t) => t,
-            Err(e) if matches!(e.kind.as_str(), "invalid_params" | "spawn_failed" | "conflict" | "not_found") => {
-                self.release(hc)?;
-                return Err(e.into());
+            Err(e) if claim.is_uncertain() => return Err(self.recover(&logs, e)),
+            Err(e) => {
+                self.release()?;
+                return Err(e);
             }
-            Err(e) => return Err(self.recover(&logs, e.into())),
         };
-        let address = launched["address"].as_str().ok_or_else(|| self.recover(&logs, "hc returned no terminal address".into()))?;
-        let terminal = pool::split_address(address).1.to_string();
+        drop(claim); // the labelled live terminal counts from here
+        let terminal = pool::split_address(&launched.address).1.to_string();
         self.lease.terminal = Some(terminal.clone());
-        if let Err(e) = sync::update(hc, self.m, &self.repo.key, self.slot, &self.lease.job, |l| l.terminal = Some(terminal.clone())) {
+        if let Err(e) = sync::bounded(|line| {
+            sync::update(line, self.m, &self.repo.key, self.slot, &self.lease, |l| l.terminal = Some(terminal.clone()))
+        }) {
             notice(&format!("herdr-pool: {} started but could not record its terminal: {e}", self.lease.job));
         }
         // hc can reuse a terminal id after removal. Address this job by
@@ -437,7 +467,7 @@ impl Run<'_> {
         // problem must never change it and trigger another build.
         let report = match self.collect(hc, apply) {
             Ok(report) => {
-                if let Err(e) = self.release(hc) {
+                if let Err(e) = self.release() {
                     notice(&format!("herdr-pool: could not finish cleaning up {} ({e}). Check herdr-pool ls --all", self.lease.job));
                 }
                 report
@@ -553,10 +583,13 @@ impl Run<'_> {
         Ok(Some(report))
     }
 
-    fn release(&self, hc: &mut Hc) -> Result<()> {
+    fn release(&self) -> Result<()> {
         let (key, job) = (&self.repo.key, &self.lease.job);
         let cleaner = sync::cleaner(&self.lease, &self.lease.by);
-        if sync::swap(hc, self.m, key, self.slot, Some(job), Then::Held(cleaner.clone()))? {
+        sync::bounded(|hc| {
+            if !sync::finish_owned(hc, self.m, key, self.slot, &self.lease, &cleaner)? {
+                fail!("tree lease changed hands");
+            }
             if self.lease.terminal.is_some() {
                 let address = pool::address_on(self.m, job);
                 if let Err(e) = hc.call("terminal.rm", json!({"terminal": address})) {
@@ -566,10 +599,10 @@ impl Run<'_> {
                 }
             }
             let dropped = sync::drop_tree(hc, self.m, key, self.slot, job, false, &self.env);
-            sync::release(hc, self.m, key, self.slot, &cleaner.job)?;
-            dropped?;
-        }
-        self.repo.unpin(job);
+            sync::release(hc, self.m, key, self.slot, &cleaner)?;
+            dropped
+        })?;
+        self.repo.unpin(job, &self.lease.base);
         Ok(())
     }
 }

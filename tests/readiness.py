@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -62,7 +63,9 @@ if [ -f "$root/no-path" ]; then
   exit "$(cat "$root/no-path")"
 fi
 if [ -f "$root/slow-shell" ]; then
-  echo "$HC_SESSION" >> "$root/lookups"
+  # Count PATH probes. A shell killed during -lic may briefly enter
+  # its -lc fallback before the core finishes cancelling the command.
+  if [ "$1" = -lic ]; then echo "$HC_SESSION" >> "$root/lookups"; fi
   sleep "$(cat "$root/slow-shell")"
 fi
 while [ $# -gt 1 ]; do shift; done
@@ -201,7 +204,7 @@ weight = 200.0
         warning = "studio skipped: its login shell is slow. Run herdr-pool refresh --on studio"
         assert place("skip", "--count", "2", "--cwd", repo, "claude", "Check", warning=warning) == ["local", "local"]
         assert saved_path() is None and "studio|" not in checks.read_text()
-        assert len((root / "lookups").read_text().splitlines()) == 2
+        assert len((root / "lookups").read_text().splitlines()) == 2, (root / "lookups").read_text()
         assert place("long-pin", "--on", "studio", "--cwd", repo, "claude", "Check") == ["studio"]
         assert str(bin_dir) in saved_path()
         assert place("after-pin", "--cwd", repo, "claude", "Check", timeout=4) == ["studio"]
@@ -317,7 +320,9 @@ weight = 200.0
         assert place("cold-spare", "--cwd", repo, "codex", "Check") == ["studio"]
         (root / "slow-shell").unlink()
         state("codex", "once", "out")
-        out = run("--wait-slot=1", "--cwd", repo, "codex", "Check", success=False)
+        # A changed login must end the wait on the second probe, well
+        # before the slot deadline. capacity.py covers late slot replies.
+        out = run("--wait-slot=60", "--cwd", repo, "codex", "Check", success=False, timeout=8)
         assert "local signed out" in out and checks.read_text().count("local|") == 2, out
         call(POOL, "rm", "--force", "held")
         state("codex", "ready", "out")
@@ -330,27 +335,35 @@ weight = 200.0
         # A connection which never answers machine.exec cannot be helped by
         # the remote execution timeout. Exercise the local watchdog too.
         stuck = bin_dir / "stuck"
-        stuck.write_text(r'''#!/bin/sh
-id=0
-while IFS= read -r line; do
-  id=$((id+1))
-  case "$line" in
-    *terminal.list*)
-      if [ -n "$DROP_PATH" ]; then
-        printf '{"id":%d,"result":{"machines":[{"name":"studio","id":"uncached","state":"connected"}]}}\n' "$id"
-        continue
-      fi ;;
-    *__HERDR_POOL_PATH__*) exit 1 ;;
-    *machine.exec*)
-      if [ -n "$DROP_PATH" ] || { [ -n "$HANG_LOAD" ] && [ "$id" -eq 1 ]; }; then
-        printf '{"id":1,"result":{"code":0}}\n'
-        continue
-      fi
-      echo "$$" > "$HOME/stuck-pid"
-      exec cat >/dev/null ;;
-  esac
-  printf '{"id":%d,"result":{}}\n' "$id"
-done
+        stuck.write_text(f'#!{sys.executable}\n' + r'''import json, os, sys
+from pathlib import Path
+home = Path(os.environ["HOME"])
+doc = home / "slots"
+for line in sys.stdin:
+    r = json.loads(line)
+    method, params = r["method"], r["params"]
+    result = {}
+    if method == "terminal.list":
+        result["terminals"] = []
+        if os.getenv("DROP_PATH"):
+            result["machines"] = [{"name":"studio","id":"uncached","state":"connected"}]
+    elif method == "machine.exec":
+        if "__HERDR_POOL_PATH__" in line:
+            sys.exit(1)
+        if os.getenv("DROP_PATH") or (os.getenv("HANG_LOAD") and r["id"] == 1):
+            result["code"] = 0
+        else:
+            (home / "stuck-pid").write_text(str(os.getpid()))
+            sys.stdin.read()
+            sys.exit(1)
+    elif method == "doc.get" and params["name"] == "herdr-pool-slots" and doc.exists():
+        result = json.loads(doc.read_text())
+    elif method == "doc.set":
+        result = {"version":params["version"] + 1, "value":params["value"]}
+        doc.write_text(json.dumps(result))
+    elif method == "terminal.run":
+        result["address"] = "t1"
+    print(json.dumps({"id":r["id"], "result":result}),flush=True)
 ''')
         stuck.chmod(0o700)
         out = run("--on", "studio", "--cwd", repo, "claude", "Check", success=False,

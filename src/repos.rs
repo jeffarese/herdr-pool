@@ -505,6 +505,7 @@ fn mark(by: &str) -> Lease {
         base: String::new(),
         since: crate::state::now_ms(),
         by: by.into(),
+        claim: None,
         pulled: None,
     }
 }

@@ -285,6 +285,33 @@ impl Hc {
         }
         Ok(self.call("doc.set", p)?["version"].as_u64().unwrap_or(0))
     }
+
+    /// Only for preparation before terminal.run. Closing this dedicated
+    /// connection cancels its machine.exec. The caller keeps a separate
+    /// connection to give the tree back, even after an interruption.
+    pub fn interruptible<T>(check: impl Fn() -> Result<()> + Sync, work: impl FnOnce(&mut Hc) -> Result<T>) -> Result<T> {
+        check()?;
+        let mut hc = Self::connect()?;
+        let pid = hc.child.id() as libc::pid_t;
+        std::thread::scope(|s| {
+            let (done, end) = std::sync::mpsc::channel::<()>();
+            let check = &check;
+            s.spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = end.recv_timeout(std::time::Duration::from_millis(50)) {
+                    if check().is_err() {
+                        // SAFETY: this unreaped child leads its own group.
+                        // It is dropped only after this scope joins.
+                        unsafe { libc::kill(-pid, libc::SIGKILL) };
+                        break;
+                    }
+                }
+            });
+            let result = work(&mut hc);
+            drop(done);
+            check()?;
+            result
+        })
+    }
 }
 
 impl Drop for Hc {

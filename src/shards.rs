@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use crate::git::Repo;
 use crate::hc::{self, Env, Hc};
 use crate::out;
+use crate::pool::reservation::Slot;
 use crate::pool::{self, Kind, World, BASE, JOB, KIND, RUN, TREE};
 use crate::signal;
 use crate::state::now_ms;
@@ -16,7 +17,7 @@ use crate::sync::{self, Lease};
 use crate::ui;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,8 @@ pub fn test(argv: &[String]) -> Result<i32> {
     let repo = Repo::find(&std::env::current_dir()?).ok_or("run test inside a repository: shards run on a snapshot of it")?;
     signal::install(); // from here, Ctrl-C ends what this run started instead of orphaning it
     let cfg = config::load()?;
+    let shard_timeout = a.num::<f64>("timeout")?;
+    let tail = a.num::<usize>("tail")?.unwrap_or(cfg.defaults.tail);
     let conf = cfg.repo(&repo.names, &repo.root);
     let command = match a.rest.len() {
         0 => conf.test.clone().ok_or("no command: herdr-pool test -- <command>, or set `test` in .herdr-pool.toml")?,
@@ -57,7 +60,7 @@ pub fn test(argv: &[String]) -> Result<i32> {
         _ => out::shell_join(&a.rest),
     };
     let mut hc = Hc::connect()?;
-    let mut world = World::discover(&mut hc, &cfg)?;
+    let mut world = World::for_placement(&cfg)?;
     let on = a.list("on");
     for name in &on {
         world.find(name)?;
@@ -71,36 +74,48 @@ pub fn test(argv: &[String]) -> Result<i32> {
     let needs = a.list("needs");
     world.probe(|m| m.eligible(&needs));
     let each = a.flag("each");
-    let lanes: Vec<usize> = match each {
-        true => (0..world.machines.len())
-            .filter(|i| {
-                let m = &world.machines[*i];
-                m.eligible(&needs) && m.used(Kind::Job) < m.cap(Kind::Job, &cfg.defaults)
-            })
-            .collect(),
-        false => {
-            let machines = world.spread(Kind::Job, &needs, world.machines.len(), &cfg.defaults);
-            let distinct = machines.iter().collect::<std::collections::HashSet<_>>().len();
-            let total = a.num::<usize>("shards")?.unwrap_or(distinct).max(1);
-            world.spread(Kind::Job, &needs, total, &cfg.defaults)
+    let mut lanes = Vec::new();
+    if each {
+        for (i, m) in world.machines.iter_mut().enumerate() {
+            if m.eligible(&needs) && m.used(Kind::Job) < m.cap(Kind::Job, &cfg.defaults) {
+                if let Some(slot) = m.reserve(Kind::Job, &cfg.defaults) {
+                    lanes.push((i, slot));
+                }
+            }
         }
-    };
-    if lanes.is_empty() {
-        return Err(Error::new(world.pick(Kind::Job, &needs, &cfg.defaults).err().map(|e| e.msg).unwrap_or_default()));
+    } else {
+        let suggested = world.spread(Kind::Job, &needs, world.machines.len(), &cfg.defaults);
+        let distinct = suggested.iter().collect::<std::collections::HashSet<_>>().len();
+        let wanted = a.num::<usize>("shards")?.unwrap_or(distinct).max(1);
+        while lanes.len() < wanted && !signal::stopped() {
+            let Ok(i) = world.pick(Kind::Job, &needs, &cfg.defaults) else { break };
+            // A healthy worker can drain the shared queue without stacking
+            // more builds on an already constrained initiating machine.
+            let m = &world.machines[i];
+            if on.is_empty() && m.on.is_none() && m.constrained() && lanes.iter().any(|(i, _)| !world.machines[*i].constrained()) {
+                break;
+            }
+            if let Some(slot) = world.machines[i].reserve(Kind::Job, &cfg.defaults) {
+                lanes.push((i, slot));
+            }
+        }
     }
-    let total = match each {
-        true => lanes.len(),
-        false => a.num::<usize>("shards")?.unwrap_or(lanes.len()).max(1),
-    };
+    if signal::stopped() {
+        return Err(Error::cancelled());
+    }
+    if lanes.is_empty() {
+        return Err(Error::new(world.decision(Kind::Job, &needs, &cfg.defaults, None).reason));
+    }
+    let total = if each { lanes.len() } else { a.num::<usize>("shards")?.unwrap_or(lanes.len()).max(1) };
     let command = match each {
         true => command,
         false => split(&command, total)?,
     };
 
     let snap = repo.snapshot(a.flag("clean"))?;
-    let run = format!("test-{}", base36(now_ms() % 60_466_176));
+    let run = format!("test-{}{}", base36(now_ms() % 60_466_176), &lanes[0].1.id()[..5]);
     repo.pin(&run, &snap.sha)?;
-    let mut machines: Vec<usize> = lanes.clone();
+    let mut machines: Vec<usize> = lanes.iter().map(|(i, _)| *i).collect();
     machines.sort_unstable();
     machines.dedup();
     let names: Vec<&str> = machines.iter().map(|i| world.machines[*i].name.as_str()).collect();
@@ -120,6 +135,9 @@ pub fn test(argv: &[String]) -> Result<i32> {
         let dirty = if snap.dirty { "+uncommitted" } else { "" };
         println!("test {run}: {total} shard(s) on {} · {}{dirty} · {command}", names.join(", "), out::short(&snap.sha));
     }
+    for (_, claim) in &lanes {
+        claim.check().inspect_err(|_| repo.unpin(&run, &snap.sha))?;
+    }
     let sending = ui::spin(format!("Sending the snapshot to {}", names.join(", ")));
 
     // Every machine gets the snapshot once, all at the same time. Nothing has
@@ -129,25 +147,29 @@ pub fn test(argv: &[String]) -> Result<i32> {
             .iter()
             .map(|&i| {
                 let (m, repo, run, sha) = (&world.machines[i], &repo, &run, &snap.sha);
-                (i, s.spawn(move || -> Result<Env> {
-                    let mut hc = Hc::connect()?;
-                    let env = pool::env_for(&mut hc, m);
-                    sync::ship(&mut hc, m, repo, run, sha, &env)?;
-                    Ok(env)
-                }))
+                let (_, claim) = lanes.iter().find(|(host, _)| *host == i).expect("a lane per selected machine");
+                (
+                    i,
+                    s.spawn(move || {
+                        claim.name(run)?;
+                        claim.metadata(|line| sync::leases(line, m)?.0.check_name(run, m))?;
+                        claim.prepare(|hc| {
+                            let env = pool::env_for(hc, m);
+                            sync::ship(hc, m, repo, run, sha, &env)?;
+                            Ok(env)
+                        })
+                    }),
+                )
             })
             .collect();
-        while !handles.iter().all(|(_, h)| h.is_finished()) {
-            if signal::stopped() {
-                repo.unpin(&run);
-                stopped(&run);
-                std::process::exit(130);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
         handles.into_iter().map(|(i, h)| (i, h.join().unwrap_or_else(|_| Err(Error::new("crashed"))))).collect()
     });
     sending.clear();
+    if signal::stopped() {
+        repo.unpin(&run, &snap.sha);
+        stopped(&run);
+        return Ok(130);
+    }
     let mut envs: BTreeMap<usize, Env> = BTreeMap::new();
     let mut problems: Vec<String> = Vec::new();
     for (i, r) in shipped {
@@ -162,11 +184,8 @@ pub fn test(argv: &[String]) -> Result<i32> {
     let queue: Mutex<VecDeque<usize>> = Mutex::new((1..=total).collect());
     let results: Mutex<Vec<Shard>> = Mutex::new(Vec::new());
     let started: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let held: Mutex<Vec<(usize, u32, String)>> = Mutex::new(Vec::new());
     let lane_errors: Mutex<Vec<String>> = Mutex::new(problems);
     let running = AtomicUsize::new(0);
-    let shard_timeout = a.num::<f64>("timeout")?;
-    let tail = a.num::<usize>("tail")?.unwrap_or(cfg.defaults.tail);
     let view = Arc::new(Mutex::new(View { shards: vec![Line::Waiting; total], setups: Vec::new() }));
     let lane = Lane {
         world: &world,
@@ -183,7 +202,7 @@ pub fn test(argv: &[String]) -> Result<i32> {
         queue: &queue,
         results: &results,
         started: &started,
-        held: &held,
+        retained: AtomicBool::new(false),
         view: &view,
     };
     let began = Instant::now();
@@ -192,12 +211,12 @@ pub fn test(argv: &[String]) -> Result<i32> {
         ui::board(move |frame| view.lock().map(|v| v.render(frame, began)).unwrap_or_default())
     };
     std::thread::scope(|s| {
-        for (n, &i) in lanes.iter().enumerate() {
+        for (n, (i, claim)) in lanes.into_iter().enumerate() {
             let Some(env) = envs.get(&i).cloned() else { continue };
             running.fetch_add(1, Ordering::SeqCst);
             let (lane, running, lane_errors) = (&lane, &running, &lane_errors);
             s.spawn(move || {
-                if let Err(e) = lane.work(i, n + 1, &env) {
+                if let Err(e) = lane.work(i, n + 1, &env, claim) {
                     lane_errors.lock().unwrap().push(format!("{}: {}", lane.world.machines[i].name, e.msg));
                 }
                 running.fetch_sub(1, Ordering::SeqCst);
@@ -225,18 +244,20 @@ pub fn test(argv: &[String]) -> Result<i32> {
                 }
                 ended = now_started.len();
                 if signal::times() > 1 || since.elapsed() > Duration::from_secs(10) {
-                    leave(&world, &started, &held, &repo, &run);
+                    leave(&started, &run);
                 }
             }
             std::thread::sleep(Duration::from_millis(100));
         }
     });
     board.close();
-    repo.unpin(&run);
-    for &i in &machines {
+    if !lane.retained.load(Ordering::SeqCst) {
+        repo.unpin(&run, &snap.sha);
+    }
+    for &i in machines.iter().filter(|_| !lane.retained.load(Ordering::SeqCst)) {
         if let Some(env) = envs.get(&i) {
             // The run's ref in that mirror (its trees went back already).
-            let _ = sync::drop_tree(&mut hc, &world.machines[i], &repo.key, 0, &run, false, env);
+            let _ = sync::bounded(|line| sync::drop_tree(line, &world.machines[i], &repo.key, 0, &run, false, env));
         }
     }
     if signal::stopped() {
@@ -249,7 +270,8 @@ pub fn test(argv: &[String]) -> Result<i32> {
 
     let mut results = results.into_inner().unwrap();
     results.sort_by_key(|r| r.shard);
-    let not_run: Vec<usize> = queue.into_inner().unwrap().into_iter().collect();
+    let done: std::collections::HashSet<_> = results.iter().map(|r| r.shard).collect();
+    let not_run: Vec<usize> = (1..=total).filter(|n| !done.contains(n)).collect();
     let errors = lane_errors.into_inner().unwrap();
     let failed = results.iter().filter(|r| !r.passed).count() + not_run.len();
     if a.flag("json") {
@@ -277,7 +299,7 @@ pub fn test(argv: &[String]) -> Result<i32> {
         0 => println!("passed: {total} of {total} shard(s) in {took}"),
         _ if !not_run.is_empty() => {
             let list: Vec<String> = not_run.iter().map(|s| s.to_string()).collect();
-            println!("FAILED: {} of {total} shard(s) in {took}; never ran: {}", failed, list.join(", "));
+            println!("FAILED: {} of {total} shard(s) in {took}; not confirmed: {}", failed, list.join(", "));
         }
         _ => println!("FAILED: {failed} of {total} shard(s) in {took}; failed shards stay for hc read until herdr-pool gc"),
     }
@@ -300,7 +322,7 @@ struct Lane<'a> {
     queue: &'a Mutex<VecDeque<usize>>,
     results: &'a Mutex<Vec<Shard>>,
     started: &'a Mutex<Vec<String>>,
-    held: &'a Mutex<Vec<(usize, u32, String)>>,
+    retained: AtomicBool,
     view: &'a Arc<Mutex<View>>,
 }
 
@@ -390,7 +412,7 @@ fn report(results: &[Shard], errors: &[String], not_run: &[usize], total: usize,
         }
     }
     for s in not_run {
-        println!("  {} {:>w$}/{total}  {}", ui::warn(g.warn), s, ui::warn("never ran"));
+        println!("  {} {:>w$}/{total}  {}", ui::warn(g.warn), s, ui::warn("not confirmed"));
     }
     for e in errors {
         println!("  {} {}", ui::bad(g.bad), ui::bad(e));
@@ -429,7 +451,8 @@ struct Shard {
 
 impl Lane<'_> {
     /// One tree on machine `i`: prepared once, then shards until none are left.
-    fn work(&self, i: usize, n: usize, env: &Env) -> Result<()> {
+    fn work(&self, i: usize, n: usize, env: &Env, mut claim: Slot) -> Result<()> {
+        claim.check()?;
         let m = &self.world.machines[i];
         let mut hc = Hc::connect()?;
         let job = format!("{}-lane{n}", self.run);
@@ -440,29 +463,43 @@ impl Lane<'_> {
             base: self.sha.into(),
             since: now_ms(),
             by: self.world.me.id.clone(),
+            claim: Some(claim.id().into()),
             pulled: None,
         };
         let key = &self.repo.key;
         if signal::stopped() {
             return Ok(());
         }
-        let slot = sync::take(&mut hc, m, key, &lease)?;
-        self.held.lock().unwrap().push((i, slot, job.clone()));
-        let worked = self.shards(&mut hc, i, n, slot, &job, env);
-        let _ = sync::drop_tree(&mut hc, m, key, slot, &job, false, env);
-        let _ = sync::release(&mut hc, m, key, slot, &job);
+        let slot = sync::take(&claim, m, key, &lease)?;
+        let worked = self.shards(&mut hc, i, n, slot, &lease, env, &mut claim);
+        if claim.is_uncertain() {
+            // The terminal may still be using this tree. Leave the lease
+            // and pinned snapshot for inspection and normal cleanup.
+            self.retained.store(true, Ordering::SeqCst);
+            return worked;
+        }
+        let _ = sync::bounded(|line| {
+            let cleaner = sync::cleaner(&lease, &lease.by);
+            if sync::finish_owned(line, m, key, slot, &lease, &cleaner)? {
+                let _ = sync::drop_tree(line, m, key, slot, &job, false, env);
+                sync::release(line, m, key, slot, &cleaner)?;
+            }
+            Ok(())
+        });
         worked
     }
 
-    fn shards(&self, hc: &mut Hc, i: usize, n: usize, slot: u32, job: &str, env: &Env) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn shards(&self, hc: &mut Hc, i: usize, n: usize, slot: u32, lease: &Lease, env: &Env, claim: &mut Slot) -> Result<()> {
         let m = &self.world.machines[i];
         let key = &self.repo.key;
-        let dir = sync::checkout(hc, m, key, slot, self.sha, None, self.fresh, job, env)?;
+        let dir = claim.prepare(|line| sync::checkout(line, m, key, slot, self.sha, None, self.fresh, &lease.job, env))?;
+        claim.check()?;
         if let Some((cmd, files)) = &self.setup {
             if let Ok(mut v) = self.view.lock() {
                 v.setups.push((m.name.clone(), cmd.clone()));
             }
-            let set = sync::setup(hc, m, key, slot, cmd, files, env);
+            let set = claim.prepare(|line| sync::setup(line, m, key, slot, cmd, files, env));
             if let Ok(mut v) = self.view.lock() {
                 if let Some(at) = v.setups.iter().position(|(name, _)| *name == m.name) {
                     v.setups.remove(at);
@@ -474,6 +511,7 @@ impl Lane<'_> {
             if signal::stopped() {
                 return Ok(());
             }
+            claim.check()?;
             let next = {
                 let mut queue = self.queue.lock().unwrap();
                 match self.each {
@@ -497,33 +535,35 @@ impl Lane<'_> {
             if let Some(caller) = hc::caller() {
                 p["caller"] = caller.into();
             }
-            let r = match hc.call("terminal.run", p) {
-                Ok(r) => r,
+            let address = match claim.launch(m, p) {
+                Ok(t) => t.address,
+                Err(_) if claim.is_uncertain() => {
+                    fail!("shard {shard} may have started. Check herdr-pool ls --all before retrying");
+                }
                 Err(e) => {
-                    self.queue.lock().unwrap().push_back(shard); // another lane may manage
-                    return Err(e.into());
+                    self.queue.lock().unwrap().push_back(shard);
+                    return Err(e);
                 }
             };
             // hc answers with our name for it (`studio/t7`); the lease keeps
             // that machine's own (`t7`), like a job's.
-            let address = r["address"].as_str().unwrap_or_default().to_string();
             let (_, there) = pool::split_address(&address);
             let address = pool::address_on(m, there);
             self.started.lock().unwrap().push(address.clone());
             if let Ok(mut v) = self.view.lock() {
                 v.shards[shard - 1] = Line::Running(m.name.clone(), Instant::now());
             }
-            let _ = sync::update(hc, m, key, slot, job, |l| l.terminal = Some(there.to_string()));
-            let shard = self.watch(hc, shard, &m.name, &address)?;
+            let _ = sync::bounded(|line| sync::update(line, m, key, slot, lease, |l| l.terminal = Some(there.to_string())));
+            let shard = self.watch(hc, shard, &m.name, &address).inspect_err(|_| claim.uncertain())?;
             if let Ok(mut v) = self.view.lock() {
                 let line = Line::Done { passed: shard.passed, machine: shard.machine.clone(), ms: shard.ms, what: shard.what.clone() };
                 v.shards[shard.shard - 1] = line;
             }
             // Until the next shard starts the lane is between shards, not gone.
-            let _ = sync::update(hc, m, key, slot, job, |l| {
+            let _ = sync::bounded(|line| sync::update(line, m, key, slot, lease, |l| {
                 l.terminal = None;
                 l.since = now_ms();
-            });
+            }));
             if shard.passed {
                 let _ = hc.call("terminal.rm", json!({"terminal": address}));
             }
@@ -599,20 +639,18 @@ impl Shard {
     }
 }
 
-/// Leaving at once (a second Ctrl-C, or lanes stuck in setup): end every
-/// shard, give the trees back, and go.
-fn leave(world: &World, started: &Mutex<Vec<String>>, held: &Mutex<Vec<(usize, u32, String)>>, repo: &Repo, run: &str) -> ! {
+/// On a forced exit a lane could still be waiting for a launch reply.
+/// Stop known terminals, but never recycle a possibly active checkout or
+/// remove its pinned base. Outstanding capacity claims expire on the host.
+fn leave(started: &Mutex<Vec<String>>, run: &str) -> ! {
     if let Ok(mut hc) = Hc::connect() {
         for address in started.lock().unwrap().iter() {
             let _ = hc.call("terminal.kill", json!({"terminal": address}));
             let _ = hc.call("terminal.rm", json!({"terminal": address}));
         }
-        for (i, slot, job) in held.lock().unwrap().iter() {
-            let _ = sync::release(&mut hc, &world.machines[*i], &repo.key, *slot, job);
-        }
     }
-    repo.unpin(run);
     stopped(run);
+    eprintln!("herdr-pool: {run} may still have active work. Check herdr-pool ls --all before retrying.");
     std::process::exit(130);
 }
 

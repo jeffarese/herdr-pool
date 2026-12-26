@@ -47,10 +47,12 @@ impl Readiness {
 
     pub(super) fn rank(self) -> u8 {
         match self {
-            Self::Ready(_) => 0,
-            Self::Unknown => 1,
-            Self::TimedOut => 2,
-            _ => 3,
+            Self::Ready(Method::Subscription) => 0,
+            Self::Ready(Method::Unknown) => 1,
+            Self::Ready(Method::Provider) => 2,
+            Self::Unknown => 3,
+            Self::TimedOut => 4,
+            _ => 5,
         }
     }
 
@@ -381,9 +383,12 @@ impl World {
     /// The shorter login and load budgets start only once PATH is resolved.
     pub fn probe_agent(&mut self, agent: &Agent, needs: &[String], pin: Option<usize>, slow: &HashSet<String>) -> Result<()> {
         let candidate = |i, m: &Machine| m.reachable() && pin.map_or_else(|| m.eligible(needs), |p| i == p);
+        let baseline = pin.is_none() && agent.has_login() && self.machines.iter().any(|m| m.on.is_some() && m.eligible(needs));
         std::thread::scope(|s| {
             for (i, m) in self.machines.iter_mut().enumerate() {
-                if !candidate(i, m) {
+                // The caller's own native login determines whether an
+                // automatic provider switch would change billing class.
+                if !(candidate(i, m) || baseline && m.on.is_none()) {
                     continue;
                 }
                 s.spawn(move || {
@@ -402,7 +407,7 @@ impl World {
                         m.launch_env = Some(env);
                         // Load is optional. Even if this line hangs, retain
                         // the login result that has already come back.
-                        if pin.is_none() && m.readiness.usable() {
+                        if pin.is_none() && m.readiness.usable() && m.eligible(needs) {
                             m.load = super::load(hc, m.on.as_deref(), 1.0);
                         }
                     });
