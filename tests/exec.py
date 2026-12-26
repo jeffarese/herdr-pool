@@ -26,11 +26,12 @@ def rpc(method, args):
         args["argv"][2] = args["argv"][2].replace("/usr/bin/python3", tools + "/python3")
         args["env"]["PATH"] = tools + ":" + pool.TOOLS
     if method == "terminal.run" and args["labels"].get(pool.KIND) == "check":
-        assert os.environ["CORE"] == "studio" and args["on"] == "workhorse"
+        source = os.environ["CORE"]
+        assert args["on"] == {"studio": "workhorse", "local": "mini"}[source]
         assert set(args["env"]) <= {"PATH"} and args["caller"].startswith("t")
         assert args["outlive_parent"] and args["no_notify"] and not args.get("rm")
         labels = args["labels"]
-        assert labels[pool.HOST] == "studio-id" and labels[pool.JOB] == "check-" + labels[pool.OP]
+        assert labels[pool.HOST] == source + "-id" and labels[pool.JOB] == "check-" + labels[pool.OP]
         with pool.state() as s:
             fault = s.pop("fault", None)
         if fault == "deny":

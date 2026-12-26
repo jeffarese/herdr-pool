@@ -60,11 +60,19 @@ pub(crate) struct Invocation {
 }
 
 impl Invocation {
-    pub(crate) fn new(timeout: Option<Duration>) -> Result<Self> {
-        Ok(Self { operation: context::new_id()?, budget: Budget::new(Instant::now(), timeout) })
+    pub(crate) fn configured(start: Instant) -> Result<Self> {
+        let timeout = std::env::var("HERDR_POOL_COMMAND_TIMEOUT_MS")
+            .ok()
+            .map(|s| {
+                s.parse::<u64>()
+                    .map(Duration::from_millis)
+                    .map_err(|_| Error::usage("expected a command timeout in milliseconds"))
+            })
+            .transpose()?;
+        Ok(Self { operation: context::new_id()?, budget: Budget::new(start, timeout) })
     }
 
-    pub(crate) fn run(self, argv: &[String]) -> std::result::Result<Outcome, Failure> {
+    pub(crate) fn run(self, argv: &[String], expected: Option<&str>) -> std::result::Result<Outcome, Failure> {
         if argv.first().is_none_or(|s| s.is_empty()) {
             return Err(Error::usage(HELP).into());
         }
@@ -84,6 +92,9 @@ impl Invocation {
         let host = &world.machines[0];
         let terminal = hc.call("terminal.get", json!({"terminal":local})).map_err(|_| never(Reason::Disconnected))?;
         let op = pool::label(&terminal, pool::OPERATION).ok_or_else(|| never(Reason::Denied))?;
+        if expected.is_some_and(|id| id != op) {
+            return Err(never(Reason::Denied).into());
+        }
         let agent = JobContext::read(&mut hc, host, op)
             .map_err(|_| never(Reason::Disconnected))?
             .ok_or_else(|| never(Reason::Denied))?;
@@ -198,16 +209,8 @@ pub(crate) fn command(args: &[String]) -> Result<i32> {
             msg: err.to_string(),
         });
     }
-    let timeout = std::env::var("HERDR_POOL_COMMAND_TIMEOUT_MS")
-        .ok()
-        .map(|s| {
-            s.parse::<u64>()
-                .map(Duration::from_millis)
-                .map_err(|_| Error::usage("expected a command timeout in milliseconds"))
-        })
-        .transpose()?;
     signal::install();
-    let result = Invocation::new(timeout)?.run(&args[1..]);
+    let result = Invocation::configured(Instant::now())?.run(&args[1..], None);
     match result {
         Ok(outcome) => Ok(exit_code(outcome)),
         Err(Failure::SandboxBlocked) => Err(never(Reason::SandboxBlocked)),
