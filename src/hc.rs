@@ -42,6 +42,33 @@ impl From<HcError> for Error {
     }
 }
 
+fn incomplete_document() -> HcError {
+    HcError { kind: "incomplete".into(), message: "incomplete document reply from hc".into(), hint: String::new() }
+}
+
+fn document(mut reply: Value) -> std::result::Result<(Value, u64), HcError> {
+    // Both a fresh and a deleted document have explicit null values.
+    // Absent fields are never evidence that a slot or tree is free.
+    let version = reply["version"].as_u64().ok_or_else(incomplete_document)?;
+    let value = reply.get_mut("value").ok_or_else(incomplete_document)?.take();
+    Ok((value, version))
+}
+
+fn acknowledged(reply: &Value, previous: u64) -> std::result::Result<u64, HcError> {
+    reply["version"].as_u64().filter(|v| *v > previous).ok_or_else(incomplete_document)
+}
+
+/// A partial terminal record must never look idle, or like a different
+/// job at a reused address. Both would make cleanup unsafe.
+pub(crate) fn terminal_address(row: &Value) -> std::result::Result<&str, HcError> {
+    if let Some(address) = row["address"].as_str().filter(|a| !a.is_empty()) {
+        if row["labels"].is_object() && matches!(row["state"].as_str(), Some("live" | "finished")) {
+            return Ok(address);
+        }
+    }
+    Err(HcError { kind: "incomplete".into(), message: "incomplete terminal record from hc".into(), hint: String::new() })
+}
+
 /// The hc program: `HERDR_POOL_HC`, else `herdr-core` (the installer always
 /// puts it there; `hc` may be another tool's), else `hc`.
 pub fn binary() -> PathBuf {
@@ -198,6 +225,20 @@ impl Hc {
         }
     }
 
+    /// Only for a known address, as recorded on a lease. hc also accepts
+    /// terminal names, which can resolve to a different address.
+    pub fn terminal_at(&mut self, address: &str) -> std::result::Result<Value, HcError> {
+        let row = self.call("terminal.get", json!({"terminal": address}))?;
+        if terminal_address(&row)? != address {
+            return Err(HcError {
+                kind: "incomplete".into(),
+                message: "hc replied for a different terminal".into(),
+                hint: String::new(),
+            });
+        }
+        Ok(row)
+    }
+
     /// The line closed: say what hc said on its way out.
     fn gone(&mut self) -> HcError {
         self.stdin = None;
@@ -274,8 +315,7 @@ impl Hc {
         if let Some(on) = on {
             p["on"] = on.into();
         }
-        let r = self.call("doc.get", p)?;
-        Ok((r["value"].clone(), r["version"].as_u64().unwrap_or(0)))
+        document(self.call("doc.get", p)?)
     }
 
     pub fn doc_set(&mut self, on: Option<&str>, name: &str, value: &Value, version: u64) -> std::result::Result<u64, HcError> {
@@ -283,7 +323,7 @@ impl Hc {
         if let Some(on) = on {
             p["on"] = on.into();
         }
-        Ok(self.call("doc.set", p)?["version"].as_u64().unwrap_or(0))
+        acknowledged(&self.call("doc.set", p)?, version)
     }
 
     /// Only for preparation before terminal.run. Closing this dedicated
@@ -326,4 +366,32 @@ impl Drop for Hc {
 /// this session (as `hc` itself decides it).
 pub fn caller() -> Option<String> {
     std::env::var("HC_TERMINAL_ID").ok().filter(|t| !t.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_reads_distinguish_null_from_missing_data() {
+        for version in [0, 3] {
+            let value = document(json!({"value": null, "version": version})).unwrap();
+            assert_eq!(value, (Value::Null, version));
+        }
+        assert!(document(json!({"version": 0})).is_err());
+        assert!(document(json!({"value": null})).is_err());
+    }
+
+    #[test]
+    fn document_writes_require_an_advancing_version() {
+        for version in [json!("7"), json!(null), json!(false), json!(1.5), json!(-1)] {
+            let reply = json!({"value": null, "version": version});
+            assert!(document(reply.clone()).is_err());
+            assert!(acknowledged(&reply, 0).is_err());
+        }
+        assert!(acknowledged(&json!({}), 0).is_err());
+        assert!(acknowledged(&json!({"version": 2}), 3).is_err());
+        assert!(acknowledged(&json!({"version": 3}), 3).is_err());
+        assert_eq!(acknowledged(&json!({"version": 4}), 3).unwrap(), 4);
+    }
 }

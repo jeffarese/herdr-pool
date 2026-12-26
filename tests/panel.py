@@ -7,6 +7,7 @@ with disposable hc sessions. No SSH, actual agents, accounts or user settings.
 """
 
 import base64
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -62,24 +63,31 @@ def fake_hc():
         on = p.get("on", "local")
         if method == "server.status":
             result = {"core": {"id": "laptop", "name": "PRIVATE_CORE_CANARY"}}
-        elif method == "terminal.list":
-            if scenario == "sleeping-peer":
-                # hc waits three seconds for a linked computer that fell asleep.
-                # Its connection still says connected in the aggregate reply.
-                time.sleep(3)
-            if scenario == "stuck-list":
+        elif method in ("terminal.list", "machine.list"):
+            if scenario == "stuck-list" or (scenario == "sleeping-peer" and method == "terminal.list"):
                 signal.pause()
             result = {"machines": machines, "terminals": terminals}
+        elif method == "events.subscribe":
+            result = {"seq": 1, "terminals": terminals}
+        elif method == "doc.get" and p["name"] == "herdr-pool-slots":
+            result = {"version": 0, "value": None}
+            if scenario == "missing-usage" and on == "mini":
+                del result["value"]
         elif method == "machine.exec":
             argv = p["argv"]
             code, text = 0, ""
-            if scenario == "sleeping-peer" and on == "mini":
+            if scenario in ("sleeping-peer", "hung-load") and on == "mini":
                 signal.pause()
             if scenario == "hung" and on == "studio":
                 with open(Path.home() / "hung", "w") as pipe:
                     print(os.getpid(), file=pipe)
                 signal.pause()
-            if len(argv) > 2 and "hw.ncpu" in argv[2]:
+            if "input" in p and b"events.subscribe" in base64.b64decode(p["input"]):
+                own = [dict(t, address=t["address"].split("/")[1]) for t in terminals
+                       if t["address"].startswith(on + "/")]
+                text = '123 100\n' + json.dumps({"id": 1, "result": {"core": {"id": on}, "pid": 123}}) + '\n'
+                text += json.dumps({"id": 2, "result": {"seq": 1, "terminals": own}}) + '\n'
+            elif len(argv) > 2 and "hw.ncpu" in argv[2]:
                 text = {"local": "8 1.92 51 17179869184 M3", "studio": "16 6.56 52 68719476736 M2 Max",
                         "mini": "10 0.9 79 34359738368 M4"}[on]
             elif argv == ["uname", "-sm"]:
@@ -205,6 +213,18 @@ class Terminal:
 
 
 def slow_checks(env):
+    with Terminal(dict(env, SCENARIO="hung-load", NO_COLOR="1"), 120, 36) as term:
+        # Discovery returned instantly, but mini hasn't answered a probe.
+        active = term.frame("Checking logins", timeout=2)
+        assert any("mini" in s and "Checking" in s for s in active.splitlines()), active
+        assert "No reply" in term.frame("2 of 4 connected", timeout=5)
+        term.close()
+        for line in term.output.decode().splitlines():
+            if "mini" in line:
+                assert not re.search(r"\d+/\d+|free slot|Compatible worker", line), line
+    missing = json.loads(run(dict(env, SCENARIO="missing-usage"), "--json"))
+    assert missing["machines"][2]["state"] == "usage_unknown" and missing["machines"][2]["jobs"] is None
+    assert missing["preview"]["build_from_here"]["machine"] == "studio"
     sleepy = dict(env, SCENARIO="sleeping-peer")
     snapshot = json.loads(run(sleepy, "--json"))
     assert snapshot["core_available"] is True
@@ -226,7 +246,7 @@ def slow_checks(env):
     assert stuck["preview"]["codex"]["machine"] is None
     missing = json.loads(run(dict(env, HERDR_POOL_HC="/nonexistent/hc"), "--json", status=1))
     assert missing["core_available"] is False and "init" in missing["hint"]
-    print("ok  3s sleeping peer, responsive discovery, hung list vs missing core, login timeout")
+    print("ok  sleeping peer, responsive discovery, hung list vs missing core, login timeout")
 
 
 def editing_checks(env, config):
@@ -406,37 +426,43 @@ def exercise(root):
     print("ok  immediate navigation and SIGTERM during hung probe, reaped only own child")
 
 
-def sleeping_worker(lab):
+@contextmanager
+def paused(lab, worker="mini"):
     """Freeze only the disposable worker just created by this Lab."""
-    lab.config.write_text("")
-    env = lab.env["mini"]
-    home = lab.base / "mini"
-    identity = lab.run("hc", "exec", "--", "sh", "-c", 'echo "$HOME:$HC_SESSION"', host="mini")
-    if identity.stdout.decode().strip() != f"{home}:{env['HC_SESSION']}":
-        raise RuntimeError("expected the disposable mini's home and session")
+    env = lab.env[worker]
+    home = lab.base / worker
+    identity = lab.run("hc", "exec", "--", "sh", "-c", 'echo "$PPID:$HOME:$HC_SESSION"', host=worker)
     request = b'{"jsonrpc":"2.0","id":1,"method":"server.status","params":{}}\n'
     replies = sp.run(["hc", "connect"], cwd=home, env=env, input=request, timeout=5,
                      check=True, capture_output=True).stdout.splitlines()
     status = next(r["result"] for r in map(json.loads, replies) if r.get("id") == 1)
     linked = json.loads(lab.run("hc", "machine", "ls").stdout)["machines"]
-    if not any(m["name"] == "mini" and m["id"] == status["core"]["id"] for m in linked):
-        raise RuntimeError("mini does not match the linked test core")
+    if not any(m["name"] == worker and m["id"] == status["core"]["id"] for m in linked):
+        raise RuntimeError("worker does not match the linked test core")
     pid = status["pid"]
     if not isinstance(pid, int) or pid <= 1:
         raise RuntimeError("invalid test core PID")
+    if identity.stdout.decode().strip() != f"{pid}:{home}:{env['HC_SESSION']}":
+        raise RuntimeError("expected the disposable worker's parent, home and session")
     try:
         os.kill(pid, signal.SIGSTOP)
+        yield
+    finally:
+        os.kill(pid, signal.SIGCONT)
+
+
+def sleeping_worker(lab):
+    lab.config.write_text("")
+    with paused(lab):
         start = time.monotonic()
         snapshot = json.loads(lab.run("herdr-pool", "config", "--json").stdout)
         elapsed = time.monotonic() - start
-        assert elapsed < 16 and snapshot["core_available"] is True, snapshot
+        assert elapsed < 5 and snapshot["core_available"] is True, snapshot
         assert {m["name"] for m in snapshot["machines"]} == {"local", "studio", "mini"}
         mini = next(m for m in snapshot["machines"] if m["name"] == "mini")
         assert mini["state"] in ("unresponsive", "offline") and mini["jobs"] is None, mini
         assert snapshot["preview"]["build_from_here"]["machine"] == "studio", snapshot
         print(f"ok  frozen scratch mini kept local and studio visible, build on studio ({elapsed:.1f}s)")
-    finally:
-        os.kill(pid, signal.SIGCONT)
 
 
 def live_preview():

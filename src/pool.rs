@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 pub mod agent;
 mod placement;
 pub mod reservation;
+mod snapshot;
 use agent::Readiness;
 pub use placement::Decision;
 
@@ -51,6 +52,9 @@ pub struct Machine {
     pub launch_env: Option<Env>,
     /// A failed check that prevents scheduling during this placement only.
     pub issue: Option<String>,
+    /// The fleet-wide terminal list stalled. Use the target's own core
+    /// for the rest of this operation, including the last admission check.
+    pub(crate) scoped: bool,
     pub agents: u32,
     pub jobs: u32,
 }
@@ -138,14 +142,24 @@ impl World {
     }
 
     pub fn discover(hc: &mut Hc, cfg: &Config) -> Result<World> {
+        Self::discover_until(hc, cfg, None)
+    }
+
+    pub(crate) fn discover_until(hc: &mut Hc, cfg: &Config, stop: Option<&(dyn Fn() -> bool + Sync)>) -> Result<World> {
         let status = hc.call("server.status", json!({}))?;
         let me = Me {
             id: status["core"]["id"].as_str().unwrap_or_default().into(),
             name: status["core"]["name"].as_str().unwrap_or_default().into(),
             version: status["version"].as_str().unwrap_or_default().into(),
         };
-        let list = hc.call("terminal.list", json!({"all": true}))?;
-        let terminals = list["terminals"].as_array().cloned().unwrap_or_default();
+        let listing = snapshot::list(true, stop)?;
+        let scoped = listing.is_none();
+        let list = match listing {
+            Some(list) => list,
+            None => hc.call("machine.list", json!({}))?,
+        };
+        let links = list["machines"].as_array().ok_or("missing machine list")?;
+        let terminals = if scoped { Vec::new() } else { snapshot::terminals(&list)? };
         let mut local = cfg.machine(LOCAL);
         local.disabled |= !cfg.defaults.local;
         let mut machines = vec![Machine {
@@ -162,11 +176,15 @@ impl World {
             readiness: Readiness::Unknown,
             launch_env: None,
             issue: None,
+            scoped,
             agents: 0,
             jobs: 0,
         }];
-        for m in list["machines"].as_array().into_iter().flatten() {
-            let name = m["name"].as_str().unwrap_or_default().to_string();
+        for m in links {
+            let name = m["name"].as_str().filter(|n| !n.is_empty()).ok_or("missing machine name")?.to_string();
+            if m["state"] == "connected" && m["id"].as_str().is_none_or(|id| id.is_empty()) {
+                fail!("no core identity for {name}");
+            }
             machines.push(Machine {
                 on: Some(name.clone()),
                 id: m["id"].as_str().unwrap_or_default().into(),
@@ -181,11 +199,15 @@ impl World {
                 readiness: Readiness::Unknown,
                 launch_env: None,
                 issue: None,
+                scoped,
                 agents: 0,
                 jobs: 0,
             });
         }
         let mut world = World { me, machines, terminals };
+        if scoped {
+            snapshot::collect(&mut world, stop)?;
+        }
         world.count();
         Ok(world)
     }
@@ -281,7 +303,7 @@ impl World {
 
 impl Machine {
     pub fn reachable(&self) -> bool {
-        self.on.is_none() || self.state == "connected"
+        self.state == "connected"
     }
 
     pub fn eligible(&self, needs: &[String]) -> bool {
@@ -467,6 +489,7 @@ mod tests {
             readiness: Readiness::Unknown,
             launch_env: None,
             issue: None,
+            scoped: false,
             agents,
             jobs,
         }
