@@ -57,9 +57,13 @@ def exercise(root):
     shell = bin_dir / "login-shell"
     shell.write_text(r'''#!/bin/sh
 root=${0%/bin/*}
+if [ -f "$root/no-path" ]; then
+  echo PRIVATE_SHELL_CANARY
+  exit "$(cat "$root/no-path")"
+fi
 if [ -f "$root/slow-shell" ]; then
   echo "$HC_SESSION" >> "$root/lookups"
-  sleep 5
+  sleep "$(cat "$root/slow-shell")"
 fi
 while [ $# -gt 1 ]; do shift; done
 exec /bin/sh -c "$1"
@@ -111,7 +115,7 @@ weight = 200.0
         assert "PRIVATE_" not in output, "status escaped the target"
         assert (result.returncode == 0) == success, (args, result.returncode, output)
         if warning:
-            assert warning in result.stderr and warning not in result.stdout, output
+            assert result.stderr.count(warning) == 1 and warning not in result.stdout, output
         return result.stdout if success else output
 
     def run(*args, **kw):
@@ -153,22 +157,57 @@ weight = 200.0
         assert (root / "work profile/.claude.json").read_text() == '{"projects":{}}'
         print("ok  pins, tags, missing and signed out stop before side effects", flush=True)
 
-        # A cold shell may need more time than the login check. A verified
-        # candidate with room needn't wait for it. A pin gets the full lookup.
-        state("claude", "ready", "ready")
         cache_file = root / "cache.json"
-        cache = json.loads(cache_file.read_text())
-        next(iter(cache["machines"].values()))["path"] = None
-        cache_file.write_text(json.dumps(cache))
-        (root / "slow-shell").touch()
-        assert place("warm", "--cwd", repo, "claude", "Check", timeout=4) == ["local"]
-        assert "studio" in (root / "lookups").read_text()
-        assert place("cold", "--on", "studio", "--cwd", repo, "claude", "Check") == ["studio"]
-        assert str(bin_dir) in next(iter(json.loads(cache_file.read_text())["machines"].values()))["path"]
-        assert place("cached", "--on", "studio", "--cwd", repo, "claude", "Check", timeout=4) == ["studio"]
+        studio_id = next(iter(json.loads(cache_file.read_text())["machines"]))
+
+        def forget_path():
+            cache = json.loads(cache_file.read_text())
+            cache["machines"][studio_id]["path"] = None
+            cache_file.write_text(json.dumps(cache))
+
+        def saved_path():
+            return json.loads(cache_file.read_text())["machines"][studio_id]["path"]
+
+        # A shell that can't answer doesn't prevent the core from running
+        # programs. Test both a failed command and output without a PATH.
+        forget_path()
+        state("claude", "out", "ready")
+        (root / "no-path").write_text("1")
+        assert place("fallback", "--on", "studio", "--cwd", repo, "claude", "Check") == ["studio"]
+        assert place("absolute", "--on", "studio", "--cwd", repo, bin_dir / "claude", "Check") == ["studio"]
+        assert place("only-login", "--cwd", repo, "claude", "Check") == ["studio"]
+        (root / "no-path").write_text("0")
+        assert place("no-marker", "--cwd", repo, "claude", "Check") == ["studio"]
+        assert checks.read_text().count("studio|claude|auth status") == 4 and saved_path() is None
+        state("claude", "ready", "out")
+        assert "studio signed out" in run("--on", "studio", "claude", "Check", success=False)
+        (root / "no-path").unlink()
+        print("ok  no PATH from the shell uses the core environment and still checks login", flush=True)
+
+        # Cold PATH discovery runs to completion even with a ready peer.
+        # The next automatic placement is fast and can use the favoured host.
+        state("claude", "ready", "ready")
+        (root / "slow-shell").write_text("5")
+        assert place("cold", "--cwd", repo, "claude", "Check") in (["local"], ["studio"])
+        assert "studio|claude|auth status" in checks.read_text() and str(bin_dir) in saved_path()
+        assert place("cached", "--cwd", repo, "claude", "Check", timeout=4) == ["studio"]
+        assert (root / "lookups").read_text().splitlines() == [session + "-studio"]
+
+        # An over-budget shell is skipped once per batch. A pin gives it
+        # longer, and saves the result for future automatic placement.
+        forget_path()
+        (root / "slow-shell").write_text("11")
+        checks.write_text("")
+        warning = "studio skipped: its login shell is slow. Run herdr-pool refresh --on studio"
+        assert place("skip", "--count", "2", "--cwd", repo, "claude", "Check", warning=warning) == ["local", "local"]
+        assert saved_path() is None and "studio|" not in checks.read_text()
         assert len((root / "lookups").read_text().splitlines()) == 2
+        assert place("long-pin", "--on", "studio", "--cwd", repo, "claude", "Check") == ["studio"]
+        assert str(bin_dir) in saved_path()
+        assert place("after-pin", "--cwd", repo, "claude", "Check", timeout=4) == ["studio"]
+        assert len((root / "lookups").read_text().splitlines()) == 3
         (root / "slow-shell").unlink()
-        print("ok  cold PATH has a separate budget, caches once and doesn't delay a ready host", flush=True)
+        print("ok  cold PATH cached once, slow shell skipped with remedy, longer pin saves PATH", flush=True)
 
         state("codex", "ready", "out")
         assert place("pricing", "--cwd", repo, bin_dir / "codex", "Check pricing") == ["local"]
@@ -271,12 +310,9 @@ weight = 200.0
         state("codex", "ready", "out")
         assert place("held", "--on", "local", "--cwd", repo, "codex", "hold") == ["local"]
         assert "no machine has room" in run("--cwd", repo, "codex", "Task", success=False)
-        # A verified host without a slot can't shorten the other lookup.
-        cache = json.loads(cache_file.read_text())
-        for known in cache["machines"].values():
-            known["path"] = None
-        cache_file.write_text(json.dumps(cache))
-        (root / "slow-shell").touch()
+        # A full host still leaves a cold spare eligible.
+        forget_path()
+        (root / "slow-shell").write_text("5")
         state("codex", "ready", "ready")
         assert place("cold-spare", "--cwd", repo, "codex", "Check") == ["studio"]
         (root / "slow-shell").unlink()
@@ -299,8 +335,14 @@ id=0
 while IFS= read -r line; do
   id=$((id+1))
   case "$line" in
+    *terminal.list*)
+      if [ -n "$DROP_PATH" ]; then
+        printf '{"id":%d,"result":{"machines":[{"name":"studio","id":"uncached","state":"connected"}]}}\n' "$id"
+        continue
+      fi ;;
+    *__HERDR_POOL_PATH__*) exit 1 ;;
     *machine.exec*)
-      if [ -n "$HANG_LOAD" ] && [ "$id" -eq 1 ]; then
+      if [ -n "$DROP_PATH" ] || { [ -n "$HANG_LOAD" ] && [ "$id" -eq 1 ]; }; then
         printf '{"id":1,"result":{"code":0}}\n'
         continue
       fi
@@ -311,6 +353,9 @@ while IFS= read -r line; do
 done
 ''')
         stuck.chmod(0o700)
+        out = run("--on", "studio", "--cwd", repo, "claude", "Check", success=False,
+                  overrides={"HERDR_POOL_HC": str(stuck), "DROP_PATH": "yes"})
+        assert "check unavailable" in out and "login shell is slow" not in out, out
         for hang_load in ("", "yes"):
             overrides = {"HERDR_POOL_HC": str(stuck), "HANG_LOAD": hang_load}
             if hang_load:

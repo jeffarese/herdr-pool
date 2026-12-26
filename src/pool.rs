@@ -3,7 +3,7 @@
 
 use crate::config::{Config, Defaults, MachineConf};
 use crate::error::{Error, Result};
-use crate::hc::{Env, Hc};
+use crate::hc::{Env, ExecOut, Hc};
 use serde_json::{json, Value};
 
 pub mod agent;
@@ -386,7 +386,14 @@ fn known_env(m: &Machine) -> Option<Env> {
 }
 
 pub fn capture_path(hc: &mut Hc, m: &Machine) -> Option<String> {
-    let out = hc.sh(m.on.as_deref(), LOGIN_PATH, &[], &Env::new(), 30.0).ok()?;
+    cache_path(m, login_path(hc, m, 30)?)
+}
+
+fn login_path(hc: &mut Hc, m: &Machine, seconds: u64) -> Option<ExecOut> {
+    hc.sh(m.on.as_deref(), LOGIN_PATH, &[], &Env::new(), seconds as f64).ok()
+}
+
+fn cache_path(m: &Machine, out: ExecOut) -> Option<String> {
     let path = parse_login_path(&out.text())?;
     let id = m.id.clone();
     let saved = path.clone();
@@ -491,7 +498,7 @@ mod tests {
         w.machines[1].readiness = Readiness::TimedOut;
         assert_eq!(w.spread(Kind::Agent, &[], 2, &d), [0, 1], "a timeout is the last resort");
         w.machines[0].readiness = Readiness::Ready(agent::Method::Unknown);
-        for status in [Readiness::Missing, Readiness::SignedOut, Readiness::Unavailable, Readiness::Refresh] {
+        for status in [Readiness::Missing, Readiness::SignedOut, Readiness::Unavailable, Readiness::SlowPath, Readiness::Refresh] {
             w.machines[1].readiness = status;
             assert_eq!(w.spread(Kind::Agent, &[], 2, &d), [0]);
             assert_eq!(w.pick(Kind::Job, &[], &d).unwrap(), 1);

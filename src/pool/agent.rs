@@ -2,9 +2,9 @@
 //! No login output, identity or credential comes back through hc.
 
 use super::{Machine, World};
-use crate::config::Defaults;
 use crate::error::Result;
-use crate::hc::{Env, Hc, ProbeDeadline};
+use crate::hc::{Env, Hc};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -30,6 +30,8 @@ pub enum Readiness {
     TimedOut,
     /// The connection or probe failed. We don't know if we can launch here.
     Unavailable,
+    /// hc timed out while asking a cold login shell for its PATH.
+    SlowPath,
     /// hc resolves the template on the destination. Its copy is absent or different.
     Refresh,
 }
@@ -60,6 +62,7 @@ impl Readiness {
             Self::Unknown => "login unknown",
             Self::TimedOut => "login unverified (check timed out)",
             Self::Unavailable => "check unavailable",
+            Self::SlowPath => "login shell is slow",
             Self::Refresh => "template missing or different",
         }
     }
@@ -177,7 +180,7 @@ impl Agent {
             }
             Readiness::Missing => format!("install {name} or check its path"),
             Readiness::Refresh if self.template.is_none() => "use the program's absolute path".into(),
-            Readiness::Refresh => "run herdr-pool refresh".into(),
+            Readiness::Refresh | Readiness::SlowPath => "run herdr-pool refresh".into(),
             Readiness::Unavailable => "check the connection and retry".into(),
             Readiness::TimedOut => "retry the login check on this machine".into(),
             Readiness::Unknown => format!("check {name} on this machine"),
@@ -349,34 +352,54 @@ fn words(command: &str) -> Option<Vec<String>> {
     quote.is_none().then_some(words)
 }
 
+impl Machine {
+    /// Give an uncached shell time to report its PATH once, even when a
+    /// faster peer is ready. A shell that finishes without a PATH leaves the
+    /// core's environment intact for both the login check and the terminal.
+    fn agent_path(&self, pinned: bool, slow: &HashSet<String>) -> std::result::Result<Env, Readiness> {
+        if let Some(env) = super::known_env(self) {
+            return Ok(env);
+        }
+        if slow.contains(&self.name) {
+            return Err(Readiness::SlowPath);
+        }
+        let seconds = if pinned { 30 } else { 10 };
+        let out = Hc::probe(Duration::from_secs(seconds + 2), |hc| super::login_path(hc, self, seconds))
+            .flatten().ok_or(Readiness::Unavailable)?;
+        if out.timed_out {
+            return Err(Readiness::SlowPath);
+        }
+        Ok(super::cache_path(self, out).map(super::path_env).unwrap_or_default())
+    }
+
+    pub fn slow_path_notice(&self) -> String {
+        format!("{} skipped: its login shell is slow. Run herdr-pool refresh --on {}", self.name, self.name)
+    }
+}
+
 impl World {
-    /// Cold login shells can take seconds to build their PATH. Give them the
-    /// usual 30 s plus transport time, unless a verified machine has room.
-    /// The shorter login and load budgets start only once we know the PATH.
-    pub fn probe_agent(&mut self, agent: &Agent, needs: &[String], pin: Option<usize>, defaults: &Defaults) -> Result<()> {
+    /// The shorter login and load budgets start only once PATH is resolved.
+    pub fn probe_agent(&mut self, agent: &Agent, needs: &[String], pin: Option<usize>, slow: &HashSet<String>) -> Result<()> {
         let candidate = |i, m: &Machine| m.reachable() && pin.map_or_else(|| m.eligible(needs), |p| i == p);
-        let paths = ProbeDeadline::new(Duration::from_secs(32));
         std::thread::scope(|s| {
             for (i, m) in self.machines.iter_mut().enumerate() {
                 if !candidate(i, m) {
                     continue;
                 }
-                let paths = &paths;
                 s.spawn(move || {
                     m.readiness = Readiness::Unavailable;
                     m.launch_env = None;
                     m.load = None;
-                    let env = super::known_env(m).or_else(|| {
-                        paths.probe(|hc| super::capture_path(hc, m)).flatten().map(super::path_env)
-                    });
-                    let Some(env) = env else { return };
-                    let env = agent.launch_env(m, env);
+                    let env = match m.agent_path(pin.is_some(), slow) {
+                        Ok(env) => agent.launch_env(m, env),
+                        Err(status) => {
+                            m.readiness = status;
+                            return;
+                        }
+                    };
                     Hc::probe(Duration::from_secs(4), |hc| {
                         m.readiness = agent.check(hc, m, &env);
                         m.launch_env = Some(env);
-                        if m.readiness.verified() && m.agents < m.cap(super::Kind::Agent, defaults) {
-                            paths.shorten(Duration::from_millis(500));
-                        }
                         // Load is optional. Even if this line hangs, retain
                         // the login result that has already come back.
                         if pin.is_none() && m.readiness.usable() {
@@ -391,9 +414,13 @@ impl World {
             if m.readiness.usable() {
                 return Ok(());
             }
+            if m.readiness == Readiness::SlowPath && pin.is_none() {
+                why.push(m.slow_path_notice());
+                continue;
+            }
             let remedy = match m.readiness {
                 Readiness::Refresh if agent.template.is_none() => agent.remedy(m.readiness),
-                Readiness::Refresh if m.on.is_some() => format!("run herdr-pool refresh --on {}", m.name),
+                Readiness::Refresh | Readiness::SlowPath if m.on.is_some() => format!("run herdr-pool refresh --on {}", m.name),
                 Readiness::Refresh => "check the template and retry".into(),
                 status => agent.remedy(status),
             };

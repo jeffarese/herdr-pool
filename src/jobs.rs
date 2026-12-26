@@ -100,7 +100,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
     } else {
         None
     };
-    let route = Route { kind, needs: a.list("needs"), on, wait_slot, agent: agent.as_ref() };
+    let mut route = Route { kind, needs: a.list("needs"), on, wait_slot, agent: agent.as_ref(), slow_paths: HashSet::new() };
     let first = route.place(&mut hc, &mut world, &cfg, true)?;
     let snap = match &repo {
         Some(r) => {
@@ -157,12 +157,14 @@ struct Route<'a> {
     on: Option<&'a str>,
     wait_slot: Option<Duration>,
     agent: Option<&'a Agent>,
+    /// Spend the cold shell budget at most once per host during --count or --wait-slot.
+    slow_paths: HashSet<String>,
 }
 
 impl Route<'_> {
     /// Capacity may change while we wait. A missing executable or login
     /// won't be fixed by a free slot, so report those before starting a wait.
-    fn place(&self, hc: &mut Hc, world: &mut World, cfg: &Config, mut fresh: bool) -> Result<usize> {
+    fn place(&mut self, hc: &mut Hc, world: &mut World, cfg: &Config, mut fresh: bool) -> Result<usize> {
         let began = Instant::now();
         let mut waiting: Option<ui::Spin> = None;
         loop {
@@ -175,11 +177,23 @@ impl Route<'_> {
             }
             if let Some(agent) = self.agent {
                 let s = waiting.is_none().then(|| ui::spin(format!("Checking {} on the pool", agent.name())));
-                let checked = world.probe_agent(agent, &self.needs, pin, &cfg.defaults);
+                let checked = world.probe_agent(agent, &self.needs, pin, &self.slow_paths);
                 if let Some(s) = s {
                     s.clear();
                 }
                 checked?;
+                for m in &world.machines {
+                    if m.readiness == Readiness::SlowPath && self.slow_paths.insert(m.name.clone()) {
+                        if let Some(s) = waiting.take() {
+                            s.clear();
+                        }
+                        if ui::live() {
+                            ui::step(Tone::Warn, &m.slow_path_notice(), &[]);
+                        } else {
+                            eprintln!("{}", m.slow_path_notice());
+                        }
+                    }
+                }
             } else if fresh && pin.is_none() {
                 let s = waiting.is_none().then(|| ui::spin("Looking for room"));
                 world.probe(|m| m.eligible(&self.needs));
@@ -233,7 +247,9 @@ impl Route<'_> {
             return;
         }
         let mut reasons = vec![format!("{} {} on {}", agent.name(), m.readiness.label(), m.name)];
-        for other in world.machines.iter().filter(|o| o.eligible(&self.needs) && (!o.readiness.usable() || o.readiness == Readiness::TimedOut)) {
+        for other in world.machines.iter().filter(|o| {
+            o.eligible(&self.needs) && !matches!(o.readiness, Readiness::Ready(_) | Readiness::Unknown | Readiness::SlowPath)
+        }) {
             reasons.push(format!("{} {}", other.name, other.readiness.label()));
         }
         let tone = if m.readiness.verified() { Tone::Good } else { Tone::Warn };

@@ -10,9 +10,6 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant};
 
 pub type Env = BTreeMap<String, String>;
 
@@ -109,59 +106,27 @@ impl ExecOut {
     }
 }
 
-/// A wall deadline shared by related probes. Shorten it when another machine
-/// can take the work. Each watchdog owns just its own hc connect process.
-pub struct ProbeDeadline {
-    until: Mutex<Instant>,
-    changed: Condvar,
-}
-
-impl ProbeDeadline {
-    pub fn new(limit: Duration) -> Self {
-        Self { until: Mutex::new(Instant::now() + limit), changed: Condvar::new() }
-    }
-
-    pub fn shorten(&self, grace: Duration) {
-        let mut until = self.until.lock().unwrap();
-        *until = (*until).min(Instant::now() + grace);
-        self.changed.notify_all();
-    }
-
-    pub fn probe<T>(&self, check: impl FnOnce(&mut Hc) -> T) -> Option<T> {
-        let mut hc = Hc::connect().ok()?;
+impl Hc {
+    /// A short-lived line for a probe. machine.exec bounds the program on the
+    /// other end, but a stuck connection might never return that result.
+    pub fn probe<T>(limit: std::time::Duration, check: impl FnOnce(&mut Hc) -> T) -> Option<T> {
+        let mut hc = Self::connect().ok()?;
         let pid = hc.child.id() as libc::pid_t;
-        let done = AtomicBool::new(false);
         std::thread::scope(|s| {
-            let guard = s.spawn(|| {
-                let mut until = self.until.lock().unwrap();
-                while !done.load(Ordering::Relaxed) {
-                    let left = until.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        // SAFETY: connect gave this child its own process group.
-                        // Drop reaps it only after this scope, so the PID stays ours.
-                        unsafe { libc::kill(-pid, libc::SIGKILL) };
-                        return false;
-                    }
-                    until = self.changed.wait_timeout(until, left).unwrap().0;
+            let (done, end) = std::sync::mpsc::channel::<()>();
+            let guard = s.spawn(move || {
+                if matches!(end.recv_timeout(limit), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                    // SAFETY: connect gave this child its own process group.
+                    // Drop reaps it only after this scope, so the PID stays ours.
+                    unsafe { libc::kill(-pid, libc::SIGKILL) };
+                    return false;
                 }
                 true
             });
             let result = check(&mut hc);
-            {
-                let _lock = self.until.lock().unwrap();
-                done.store(true, Ordering::Relaxed);
-                self.changed.notify_all();
-            }
+            drop(done);
             guard.join().ok()?.then_some(result)
         })
-    }
-}
-
-impl Hc {
-    /// machine.exec bounds the program on the other end, but a stuck
-    /// connection might never return that result.
-    pub fn probe<T>(limit: Duration, check: impl FnOnce(&mut Hc) -> T) -> Option<T> {
-        ProbeDeadline::new(limit).probe(check)
     }
 
     pub fn connect() -> Result<Hc> {
