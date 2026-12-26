@@ -56,10 +56,10 @@ impl Repo {
     /// The repository `dir` is in, if any.
     pub fn find(dir: &Path) -> Option<Repo> {
         let root = PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"]).ok()?);
-        let origin = git(&root, &["remote", "get-url", "origin"]).ok().filter(|o| !o.is_empty());
+        let url = git(&root, &["remote", "get-url", "origin"]).ok();
         let folder = root.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "repo".into());
         let mut names = Vec::new();
-        let key = match origin.as_deref().and_then(origin_path) {
+        let key = match url.as_deref().and_then(origin_path) {
             Some(path) => {
                 names.push(path.clone());
                 slug(&path.replace('/', "-"))
@@ -73,6 +73,7 @@ impl Repo {
             }
         };
         names.push(folder);
+        let origin = url.filter(|url| safe_origin(url));
         Some(Repo { root, key, names, origin })
     }
 
@@ -198,21 +199,53 @@ fn temp_bundle(what: &str) -> PathBuf {
     std::env::temp_dir().join(format!("herdr-pool-{what}-{}-{n}.bundle", std::process::id()))
 }
 
+/// Only ordinary, credential-free Git remotes can seed a remote mirror.
+/// A local path (including an agent's own mirror) always uses the bundle.
+pub fn safe_origin(url: &str) -> bool {
+    let remote = if let Some(host_path) = url.strip_prefix("https://") {
+        host_path.split_once('/')
+    } else if let Some(host_path) = url.strip_prefix("ssh://") {
+        host_path.strip_prefix("git@").unwrap_or(host_path).split_once('/')
+    } else {
+        url.strip_prefix("git@").and_then(|s| s.split_once(':'))
+    };
+    let Some((host, path)) = remote else { return false };
+    let host = match host.split_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok_and(|n| n != 0) => host,
+        Some(_) => return false,
+        None => host,
+    };
+    let atom = |s: &str| !s.is_empty() && !s.starts_with(['.', '-'])
+        && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'));
+    atom(host) && path.trim_end_matches('/').split('/').all(atom)
+        && !crate::transfer::sensitive(host) && !crate::transfer::sensitive(path)
+}
+
+/// A local hardlinked mirror records the caller's absolute path.
+pub fn display_origin(url: &str) -> bool {
+    safe_origin(url) || (url.starts_with('/') && !url.contains(['@', '?', '#', '%', ':'])
+        && !url.chars().any(char::is_control) && !crate::transfer::sensitive(url))
+}
+
 /// `git@github.com:Acme/web.git`, `https://github.com/Acme/web` ->
 /// `Acme/web`.
 pub fn origin_path(url: &str) -> Option<String> {
-    let url = url.trim().trim_end_matches('/');
+    // Keep an existing org/repo key and config override even if the URL
+    // itself cannot travel. Neither userinfo nor a query belongs in labels.
+    let url = url.split(['?', '#']).next()?.trim().trim_end_matches('/');
     let url = url.strip_suffix(".git").unwrap_or(url);
     let rest = match url.split_once("://") {
         Some((_, rest)) => rest.split_once('/').map(|(_, p)| p)?,
         None => url.split_once(':').map(|(_, p)| p).unwrap_or(url),
     };
     let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
-    match parts.len() {
+    let name = match parts.len() {
         0 => None,
         1 => Some(parts[0].into()),
         n => Some(format!("{}/{}", parts[n - 2], parts[n - 1])),
-    }
+    }?;
+    (!name.contains(['@', ':', '%', '\\']) && !name.chars().any(char::is_control)
+        && !crate::transfer::sensitive(&name)).then_some(name)
 }
 
 /// Lowercase, `a-z 0-9 - _ .` only, at most 48 characters.
@@ -243,6 +276,29 @@ mod tests {
         assert_eq!(origin_path("ssh://git@host:2222/a/b/c.git").as_deref(), Some("b/c"));
         assert_eq!(slug("Acme-Web"), "acme-web");
         assert_eq!(slug("a//b  c"), "a-b-c");
+    }
+
+    #[test]
+    fn only_plain_network_origins_can_seed_mirrors() {
+        for url in ["https://example.org/a/b.git", "ssh://git@example.org:2222/a/b.git", "git@studio:work/server.git"] {
+            assert!(safe_origin(url) && display_origin(url), "{url}");
+        }
+        for url in [
+            "https://SYNTHETIC_SECRET@example.org/a/b.git",
+            "https://me:opaque@example.org/a/b.git",
+            "ssh://git:opaque@example.org/a/b.git",
+            "https://example.org/a/b.git?x=opaque",
+            "https://example.org/a/b#opaque",
+            "https://me%40example.org/a/b",
+            "https://example.org/a/../b", "https://example.org/a/b\nextra",
+            "git@host:a/repo.git?x", "user@host:a/b", "file:///tmp/local", "../local", "ext::command",
+        ] {
+            assert!(!safe_origin(url) && !display_origin(url), "{url}");
+        }
+        assert!(!safe_origin("/tmp/local") && display_origin("/tmp/local"));
+        let name = origin_path("https://me:opaque@host/org/repo.git?auth=SYNTHETIC_SECRET");
+        assert_eq!(name.as_deref(), Some("org/repo"));
+        assert_eq!(origin_path("https://host/org/SYNTHETIC_SECRET.git"), None);
     }
 
     /// The whole loop on real repositories: snapshot a dirty tree without

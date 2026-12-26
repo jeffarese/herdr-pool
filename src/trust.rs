@@ -11,39 +11,16 @@
 use crate::error::{Error, Result};
 use crate::hc::{Env, Hc};
 use crate::pool::Machine;
-use serde_json::{json, Value};
 
-/// The mirror's real path and Claude Code's config there, whole: the
-/// first lines say what was found.
-const READ: &str = r#"case $1 in "~"|"~/"*) root="$HOME${1#"~"}" ;; *) root=$1 ;; esac
-mirror="$root/repos/$2.git"
-[ -d "$mirror" ] || { echo "no mirror at $mirror" >&2; exit 3; }
-real=$(cd "$mirror" && pwd -P)
-f="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
-if [ -L "$f" ]; then printf 'link\n%s\n' "$real"; exit 0; fi
-if [ ! -f "$f" ]; then printf 'none\n%s\n' "$real"; exit 0; fi
-printf 'file\n%s\n%s\n%s\n' "$real" "$f" "$(cksum < "$f")"
-cat "$f"
-"#;
-
-/// Puts the new config in place unless it changed since it was read: aside
-/// first (same mode), checked whole, then renamed over it. One herdr-pool
-/// at a time (a lock a crash left behind goes after a minute); Claude Code
-/// itself takes no lock, so the check is all there is against it.
-const WRITE: &str = r#"f=$1 sum=$2 size=$3 lock="$1.herdr-pool.lock" n=0
-until mkdir "$lock" 2>/dev/null; do
-  find "$lock" -maxdepth 0 -mmin +1 -exec rmdir {} \; 2>/dev/null
-  n=$((n + 1))
-  [ "$n" -lt 50 ] || { echo busy; exit 5; }
-  sleep 0.2
-done
-trap 'rmdir "$lock" 2>/dev/null' EXIT
-[ "$(cksum < "$f")" = "$sum" ] || { echo changed; exit 4; }
-t="$f.herdr-pool.$$"
-cp -p "$f" "$t" && cat > "$t" || { rm -f "$t"; exit 1; }
-[ "$(wc -c < "$t" | tr -d ' ')" = "$size" ] || { rm -f "$t"; echo short; exit 6; }
-mv -f "$t" "$f"
-"#;
+/// Keep the entire read/compare/replace sequence on the machine that owns
+/// the config. Isolated mode ignores Python startup files and PYTHONPATH.
+/// Redirect interpreter errors there too, including a missing interpreter.
+const EDIT: &str = r#"result=$(python3 -I -S -c "$1" "$2" "$3" 2>/dev/null) || exit $?
+case "$result" in
+  added|already|none|link|changed|missing|unavailable) printf '%s\n' "$result" ;;
+  *) echo unavailable ;;
+esac"#;
+const LOCAL_EDIT: &str = include_str!("trust.py");
 
 pub enum Trust {
     /// Recorded before (here or by Claude Code itself).
@@ -59,67 +36,27 @@ pub fn ensure(hc: &mut Hc, m: &Machine, key: &str, env: &Env) -> Result<Trust> {
     if done {
         return Ok(Trust::Already);
     }
-    for _ in 0..3 {
-        let read = hc.sh(m.on.as_deref(), READ, &[m.root(), key], env, 60.0)?;
-        if !read.ok() {
-            return Err(Error::new(read.why()));
-        }
-        if read.truncated {
-            return Err(Error::new("Claude Code's config there is over 8 MB: trust the repository by hand"));
-        }
-        let text = String::from_utf8_lossy(&read.stdout);
-        let mut head = text.splitn(5, '\n');
-        let (kind, real) = (head.next().unwrap_or_default(), head.next().unwrap_or_default().to_string());
-        match kind {
-            "none" => return Ok(Trust::NoClaude),
-            "link" => return Err(Error::new("Claude Code's config there is a symlink: not touching it")),
-            _ => {}
-        }
-        let (file, sum, body) = (head.next().unwrap_or_default(), head.next().unwrap_or_default(), head.next().unwrap_or_default());
-        let mut config: Value = serde_json::from_str(body).map_err(|e| Error::new(format!("can't read {file} there: {e}")))?;
-        let Some(changed) = trusting(&mut config, &real) else {
-            remember(m, key);
-            return Ok(Trust::Already);
-        };
-        let size = changed.len().to_string();
-        let argv = ["sh".to_string(), "-c".into(), WRITE.into(), "herdr-pool".into(), file.into(), sum.into(), size];
-        let wrote = hc.exec(m.on.as_deref(), &argv, None, env, Some(changed.as_bytes()), 60.0)?;
-        if wrote.ok() {
-            remember(m, key);
-            return Ok(Trust::Added);
-        }
-        match wrote.code {
-            // Changed meanwhile, or the copy arrived cut short: read it again.
-            Some(4 | 6) => {}
-            Some(5) => return Err(Error::new("another herdr-pool holds Claude Code's config there: try again")),
-            _ => return Err(Error::new(wrote.why())),
-        }
+    if !crate::repos::is_key(key) {
+        fail!("invalid repository key");
     }
-    Err(Error::new("Claude Code kept changing its config there: try again"))
-}
-
-/// The config with `path` trusted, or None when it is already.
-fn trusting(config: &mut Value, path: &str) -> Option<String> {
-    if config["projects"][path]["hasTrustDialogAccepted"] == true {
-        return None;
+    let out = hc
+        .sh(m.on.as_deref(), EDIT, &[LOCAL_EDIT, m.root(), key], env, 30.0)
+        .map_err(|_| Error::new("couldn't run the trust check on the agent host"))?;
+    if !out.ok() || out.truncated {
+        fail!("the agent host needs Python 3 for automatic trust");
     }
-    if !config.is_object() {
-        *config = json!({});
-    }
-    if !config["projects"].is_object() {
-        config["projects"] = json!({});
-    }
-    let project = &mut config["projects"][path];
-    if !project.is_object() {
-        // What Claude Code writes for a project it hasn't seen.
-        *project = json!({
-            "allowedTools": [], "mcpContextUris": [], "mcpServers": {}, "enabledMcpjsonServers": [],
-            "disabledMcpjsonServers": [], "hasTrustDialogAccepted": false,
-            "hasClaudeMdExternalIncludesApproved": false, "hasClaudeMdExternalIncludesWarningShown": false,
-        });
-    }
-    project["hasTrustDialogAccepted"] = true.into();
-    serde_json::to_string_pretty(config).ok()
+    // Never return arbitrary output or stderr, even for an unexpected reply.
+    let result = match out.stdout.as_slice() {
+        b"none\n" => return Ok(Trust::NoClaude),
+        b"already\n" => Trust::Already,
+        b"added\n" => Trust::Added,
+        b"link\n" => fail!("Claude Code's config is a symlink"),
+        b"changed\n" => fail!("Claude Code's config kept changing"),
+        b"missing\n" => fail!("the repository mirror is missing"),
+        _ => fail!("couldn't safely update Claude Code's config on the agent host"),
+    };
+    remember(m, key);
+    Ok(result)
 }
 
 /// What is remembered: the repository under the pool's root there (another
@@ -152,20 +89,70 @@ pub fn forget(m: &Machine, key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::process::{Command, Stdio};
 
     #[test]
-    fn trust_is_added_once_and_the_rest_kept_in_order() {
-        let mut c: Value = serde_json::from_str(r#"{"numStartups":3,"projects":{"/a":{"allowedTools":["x"]}},"theme":"dark"}"#).unwrap();
-        let out = trusting(&mut c, "/r/repos/k.git").unwrap();
-        assert!(out.find("numStartups").unwrap() < out.find("theme").unwrap(), "keys keep their order");
-        assert_eq!(c["projects"]["/r/repos/k.git"]["hasTrustDialogAccepted"], true);
-        assert_eq!(c["projects"]["/r/repos/k.git"]["allowedTools"], json!([]));
-        assert_eq!(c["projects"]["/a"]["allowedTools"], json!(["x"]), "other projects untouched");
-        assert!(trusting(&mut c, "/r/repos/k.git").is_none(), "already trusted: nothing to write");
-        let mut known: Value = serde_json::from_str(r#"{"projects":{"/p":{"allowedTools":["y"],"hasTrustDialogAccepted":false}}}"#).unwrap();
-        trusting(&mut known, "/p").unwrap();
-        assert_eq!(known["projects"]["/p"], json!({"allowedTools":["y"],"hasTrustDialogAccepted":true}));
-        let mut empty = json!({});
-        assert!(trusting(&mut empty, "/x").unwrap().contains("\"hasTrustDialogAccepted\": true"));
+    fn edits_stay_on_the_host_and_preserve_concurrent_changes() {
+        let dir = std::env::temp_dir().join(format!("herdr-trust-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let home = fs::canonicalize(&dir).unwrap();
+        let config = home.join("config");
+        fs::create_dir(&config).unwrap();
+        let file = config.join(".claude.json");
+        let real = home.join("actual");
+        for key in ["one", "two", "three"] {
+            fs::create_dir_all(real.join(format!("repos/{key}.git"))).unwrap();
+        }
+        symlink(&real, home.join("root")).unwrap();
+        let edit = |key: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", EDIT, "sh", LOCAL_EDIT, "~/root", key])
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", &home)
+                .env("CLAUDE_CONFIG_DIR", &config)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            c
+        };
+        let none = edit("one").output().unwrap();
+        if none.status.code() == Some(127) {
+            fs::remove_dir_all(&dir).unwrap();
+            return; // hosts without Python get the manual attach path
+        }
+        assert_eq!(none.stdout, b"none\n");
+        let first = real.join("repos/one.git").to_string_lossy().into_owned();
+        let profile = json!({"numStartups":3, "projects":{&first:{"allowedTools":["x"]}}, "theme":"dark", "profile":"SYNTHETIC_SECRET"});
+        fs::write(&file, profile.to_string()).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let children: Vec<_> = ["one", "two", "three"].map(|key| edit(key).spawn().unwrap()).into();
+        for child in children {
+            let answer = child.wait_with_output().unwrap();
+            assert!(answer.status.success() && answer.stderr.is_empty());
+            assert_eq!(answer.stdout, b"added\n");
+        }
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.find("numStartups").unwrap() < text.find("theme").unwrap());
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        let saved: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved["projects"][&first], json!({"allowedTools":["x"], "hasTrustDialogAccepted":true}));
+        assert_eq!(saved["projects"].as_object().unwrap().len(), 3);
+        assert_eq!(saved["profile"], "SYNTHETIC_SECRET");
+        assert_eq!(edit("one").output().unwrap().stdout, b"already\n");
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        fs::write(&file, "SYNTHETIC_SECRET").unwrap();
+        let invalid = edit("one").output().unwrap();
+        assert_eq!(invalid.stdout, b"unavailable\n");
+        assert!(invalid.stderr.is_empty());
+        let other = config.join("other");
+        fs::rename(&file, &other).unwrap();
+        symlink(&other, &file).unwrap();
+        assert_eq!(edit("one").output().unwrap().stdout, b"link\n");
+        assert_eq!(fs::read_to_string(other).unwrap(), "SYNTHETIC_SECRET");
+        assert_eq!(fs::read_dir(&config).unwrap().count(), 2);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

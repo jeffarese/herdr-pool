@@ -12,7 +12,7 @@ use crate::out;
 use crate::pool::{self, Kind, World, BASE, JOB, KIND, PROBE_LABEL, TREE};
 use crate::state::now_ms;
 use crate::sync::{self, Lease, Outcome, Setup, Then};
-use crate::ui::{self, Tone};
+use crate::ui;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::Path;
@@ -227,6 +227,7 @@ impl Launch<'_> {
         let reply = hc::caller().and_then(|c| pool::reply_address(hc, world, m, &c));
         let mut labels = json!({JOB: self.job, KIND: self.kind.label()});
         let mut tree = None;
+        let mut trust_warning = None;
         let mut cwd = self.cwd.clone();
         if let (Some(repo), Some(snap)) = (self.repo, self.snap) {
             repo.pin(self.job, &snap.sha)?;
@@ -263,9 +264,9 @@ impl Launch<'_> {
                     Ok(crate::trust::Trust::Added) if ui::live() => {
                         ui::done(&format!("Claude Code on {} trusts this repository's trees now", m.name))
                     }
+                    Ok(crate::trust::Trust::NoClaude) => trust_warning = Some("Claude Code isn't set up yet".into()),
                     Ok(_) => {}
-                    Err(e) if ui::live() => ui::step(Tone::Warn, &format!("Couldn't tell Claude Code on {} to trust the tree: {e}", m.name), &[]),
-                    Err(_) => {}
+                    Err(e) => trust_warning = Some(e.msg),
                 }
             }
             labels[TREE] = format!("{}/{slot}", repo.key).into();
@@ -314,6 +315,9 @@ impl Launch<'_> {
             (Some(on), false) => format!("{on}/{local}"),
             _ => local.clone(),
         };
+        if let Some(reason) = trust_warning {
+            eprintln!("herdr-pool: {reason}. Use hc attach {address} to answer Claude Code's trust question.");
+        }
         if let Some((key, slot, _)) = &tree {
             let there = pool::split_address(&local).1.to_string();
             if let Err(e) = sync::update(hc, m, key, *slot, self.job, |l| l.terminal = Some(there.clone())) {
@@ -328,6 +332,10 @@ impl Launch<'_> {
                 crate::trust::forget(m, &repo.key);
             }
         }
+        let mut first_message = r["first_message"].clone();
+        if let Some(reason) = first_message["reason"].as_str() {
+            first_message["reason"] = crate::transfer::diagnostic(reason).into();
+        }
         Ok(Started {
             job: self.job.into(),
             address,
@@ -336,7 +344,7 @@ impl Launch<'_> {
             base: self.snap.map(|s| s.sha.clone()),
             dirty: self.snap.is_some_and(|s| s.dirty),
             reply,
-            first_message: r["first_message"].clone(),
+            first_message,
         })
     }
 
@@ -358,10 +366,10 @@ impl Launch<'_> {
         spin.ok(format!("Work tree {}#{slot} on {}", repo.key, m.name));
         if self.setup {
             if let Some((cmd, files)) = setup_for(cfg, repo, &snap.sha) {
-                let s = ui::spin(format!("Installing dependencies on {}  {}", m.name, ui::dim(&cmd)));
+                let s = ui::spin(format!("Installing dependencies on {}", m.name));
                 match sync::setup(hc, m, &repo.key, slot, &cmd, &files, env) {
-                    Ok(Setup::Warm) => s.ok(format!("Dependencies already there  {}", ui::dim(&cmd))),
-                    Ok(Setup::Ran) => s.ok(format!("Installed dependencies  {}", ui::dim(&cmd))),
+                    Ok(Setup::Warm) => s.ok("Dependencies already there"),
+                    Ok(Setup::Ran) => s.ok("Installed dependencies"),
                     Err(e) => {
                         match ui::live() {
                             true => s.fail(format!("Setup failed on {}", m.name)),

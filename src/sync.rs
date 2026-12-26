@@ -263,6 +263,12 @@ from_origin() {
   git init -q --bare "$1"
   [ -n "$origin" ] || return 0
   git -C "$1" remote add origin "$origin"
+  # A destination's insteadOf rule may expand even a public-looking URL
+  # into one containing credentials. Fall back to the bundle in that case.
+  case $(git -C "$1" remote get-url origin 2>/dev/null) in
+    "$origin") ;;
+    *) return 0 ;;
+  esac
   GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes" \
     git -C "$1" fetch -q --no-tags origin '+refs/heads/*:refs/remotes/origin/*' >/dev/null 2>&1 ||
     echo "origin fetch failed there: sending the whole history" >&2
@@ -327,12 +333,15 @@ const SETUP: &str = r#"slot=$3 cmd=$4
 shift 4
 tree="$root/trees/$key/$slot"
 mark="$root/trees/$key/.$slot.setup"
-log="$root/trees/$key/.$slot.setup.log"
 cd "$tree"
 sum=$( { printf '%s\n' "$cmd"; for f in "$@"; do cat "$f" 2>/dev/null || :; done; } | { shasum 2>/dev/null || sha1sum; } | cut -c1-40)
 if [ -f "$mark" ] && [ "$(cat "$mark")" = "$sum" ]; then echo warm; exit 0; fi
 rm -f "$mark"
-if sh -c "$cmd" > "$log" 2>&1; then printf '%s' "$sum" > "$mark"; echo ran; else tail -n 25 "$log" >&2; exit 1; fi
+# A package manager can print account details even when it fails. Keep
+# only the success checksum, and give it no inherited tokens or sessions.
+env -i HOME="$HOME" PATH="$PATH" sh -c "$cmd" </dev/null >/dev/null 2>&1
+printf '%s' "$sum" > "$mark"
+echo ran
 "#;
 
 /// The tree's work as one commit on top of what the job committed:
@@ -435,7 +444,16 @@ const LIST: &str = r#"for mirror in "$root"/repos/*.git; do
     t=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo 0)
     [ "$t" -le "$used" ] || used=$t
   done
-  origin=$(git -C "$mirror" config --get remote.origin.url 2>/dev/null || :)
+  # Older mirrors can contain userinfo. Filter locally, before hc sees
+  # anything. Feed the value on stdin, never through an argument.
+  origin=$(git -C "$mirror" config --local --get remote.origin.url 2>/dev/null | LC_ALL=C awk '
+    NR == 1 { url=$0 }
+    END {
+      if (NR != 1 || tolower(url) ~ /secret|token|password|credential|api[-_]?key|gh[pso]_|github_pat_|[\/:]sk-|glpat-|xox[bp]-/) exit
+      if (url ~ /^(https:\/\/|ssh:\/\/(git@)?)[a-zA-Z0-9._-]+(:[0-9]+)?\/[a-zA-Z0-9._\/-]+$/ ||
+          url ~ /^git@[a-zA-Z0-9._-]+:[a-zA-Z0-9._\/-]+$/ ||
+          url ~ /^\/[a-zA-Z0-9._ \/-]+$/) print url
+    }')
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$key" "$mkb" "$tkb" "$n" "$used" "$origin"
 done
 "#;
@@ -520,7 +538,7 @@ pub fn ship(hc: &mut Hc, m: &Machine, repo: &Repo, job: &str, snap: &str, env: &
         let src = repo.root.to_string_lossy();
         return run(hc, m, LOCAL_PREPARE, &[root, key, &src, job], env, 600.0).map(|_| 0);
     }
-    let origin = repo.origin.as_deref().unwrap_or("");
+    let origin = repo.origin.as_deref().filter(|url| crate::git::safe_origin(url)).unwrap_or("");
     let said = run(hc, m, PREPARE, &[root, key, origin, snap], env, 600.0)?;
     let mut lines = said.lines();
     if lines.next() == Some("have") {
@@ -569,11 +587,21 @@ pub enum Setup {
 }
 
 pub fn setup(hc: &mut Hc, m: &Machine, key: &str, slot: u32, cmd: &str, files: &[String], env: &Env) -> Result<Setup> {
+    crate::transfer::check_setup(cmd, files)?;
     let slot = slot.to_string();
     let mut args = vec![m.root(), key, &slot, cmd];
     args.extend(files.iter().map(String::as_str));
-    let out = run(hc, m, SETUP, &args, env, 600.0).map_err(|e| e.context(&format!("setup ({cmd}) on {}", m.name)))?;
-    Ok(if out.trim() == "warm" { Setup::Warm } else { Setup::Ran })
+    let out = hc.sh(m.on.as_deref(), &script(SETUP), &args, env, 600.0)
+        .map_err(|_| Error::new(format!("couldn't run dependency setup on {}", m.name)))?;
+    match (out.ok() && !out.truncated, out.stdout.as_slice()) {
+        (true, b"warm\n") => Ok(Setup::Warm),
+        (true, b"ran\n") => Ok(Setup::Ran),
+        _ if out.timed_out => fail!("dependency setup timed out on {}", m.name),
+        _ => {
+            let status = out.code.filter(|c| *c != 0).map(|c| format!(" (exit {c})")).unwrap_or_default();
+            fail!("dependency setup failed on {}{status}. Check the dependencies and setup command there", m.name);
+        }
+    }
 }
 
 /// The dependency install a tree needs, from the lockfile at its root.
@@ -710,6 +738,31 @@ mod tests {
         assert_eq!(default_setup(&files(&["package-lock.json", "src"])).unwrap().0.split(' ').next(), Some("npm"));
         assert_eq!(default_setup(&files(&["pnpm-lock.yaml", "package-lock.json"])).unwrap().0.split(' ').next(), Some("pnpm"));
         assert!(default_setup(&files(&["Cargo.lock"])).is_none());
+    }
+
+    #[test]
+    fn a_private_instead_of_rule_skips_fetch_and_uses_the_bundle() {
+        let dir = std::env::temp_dir().join(format!("herdr-pool-rewrite-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let config = dir.join("gitconfig");
+        std::fs::write(&config, "[url \"https://SYNTHETIC_SECRET@example.invalid/\"]\n\tinsteadOf = https://example.invalid/\n").unwrap();
+        let public = "https://example.invalid/org/repo.git";
+        let out = Command::new("sh")
+            .args(["-c", &script(PREPARE), "sh", "~/pool", "org-repo", public, &"1".repeat(40)])
+            .env("HOME", &dir)
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"need\n");
+        assert!(out.stderr.is_empty(), "a fetch would have failed and emitted a warning");
+        let mirror = dir.join("pool/repos/org-repo.git");
+        let saved = std::fs::read_to_string(mirror.join("config")).unwrap();
+        assert!(saved.contains(public) && !saved.contains("SYNTHETIC_SECRET"));
+        assert!(!mirror.join("FETCH_HEAD").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The scripts themselves, run with plain sh against real repositories:

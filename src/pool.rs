@@ -152,7 +152,7 @@ impl World {
                 host: m["host"].as_str().unwrap_or_default().into(),
                 ssh: m["target"].as_str().filter(|_| m["via"] != true).map(String::from),
                 state: m["state"].as_str().unwrap_or("unknown").into(),
-                why: m["why"].as_str().map(String::from),
+                why: m["why"].as_str().map(crate::transfer::diagnostic),
                 version: m["version"].as_str().unwrap_or_default().into(),
                 conf: cfg.machine(&name),
                 name,
@@ -340,13 +340,26 @@ const LOGIN_PATH: &str = r#"s=${SHELL:-}
 [ -n "$s" ] || s=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7)
 [ -x "$s" ] || s=/bin/sh
 p='printf "\n__HERDR_POOL_PATH__%s__\n" "$PATH"'
-"$s" -lic "$p" </dev/null 2>/dev/null || "$s" -lc "$p" </dev/null 2>/dev/null"#;
+# Startup files can print banners, diagnostics and even account details.
+# Extract the path on the host. A caller never needs the rest of stdout.
+{ "$s" -lic "$p" </dev/null 2>/dev/null || "$s" -lc "$p" </dev/null 2>/dev/null; } |
+  LC_ALL=C awk '
+    /^__HERDR_POOL_PATH__.*__$/ {
+      sub(/^__HERDR_POOL_PATH__/, ""); sub(/__$/, "")
+      n=split($0, paths, ":"); path=""
+      for (i=1; i<=n; i++) {
+        p=paths[i]
+        if (p !~ /^\// || p ~ /[[:cntrl:]=]/ || tolower(p) ~ /secret|token|password|credential|api[-_]?key/) continue
+        path=path (path ? ":" : "") p
+      }
+    }
+    END { if (path && length(path)<=32768) print "__HERDR_POOL_PATH__" path "__" }'"#;
 
 pub fn parse_login_path(text: &str) -> Option<String> {
     let start = text.rfind("__HERDR_POOL_PATH__")? + "__HERDR_POOL_PATH__".len();
     let rest = &text[start..];
-    let end = rest.rfind("__")?;
-    Some(rest[..end].to_string()).filter(|p| !p.is_empty())
+    let path = rest.lines().next()?.strip_suffix("__")?;
+    crate::transfer::valid_path(path).then(|| path.to_string())
 }
 
 /// The environment work runs with on `m`: here, ours; there, its login PATH
@@ -360,14 +373,14 @@ pub fn env_for(hc: &mut Hc, m: &Machine) -> Env {
         return env;
     }
     let known = crate::state::load().machines.get(&m.id).and_then(|k| k.path.clone());
-    if let Some(path) = known.or_else(|| capture_path(hc, m)) {
+    if let Some(path) = known.filter(|p| crate::transfer::valid_path(p)).or_else(|| capture_path(hc, m)) {
         env.insert("PATH".into(), path);
     }
     env
 }
 
 pub fn capture_path(hc: &mut Hc, m: &Machine) -> Option<String> {
-    let out = hc.sh(m.on.as_deref(), LOGIN_PATH, &[], &Env::new(), 30.0).ok()?;
+    let out = hc.sh(m.on.as_deref(), LOGIN_PATH, &[], &Env::new(), 30.0).ok().filter(|o| o.ok() && !o.truncated)?;
     let path = parse_login_path(&out.text())?;
     let id = m.id.clone();
     let saved = path.clone();

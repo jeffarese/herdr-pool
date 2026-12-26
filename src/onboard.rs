@@ -618,7 +618,7 @@ fn join(hc: &mut Hc, cfg: &Config, mut joining: Vec<Joining>, yes: bool) -> Resu
         config::add_machine(&j.name, j.max_agents, j.max_jobs, &j.tags)?;
         s.set(format!("Asking {} for its login PATH", j.name));
         let world = World::discover(hc, cfg)?;
-        let ready = world.find(&j.name).and_then(|i| fleet::prepare(hc, &world.machines[i], &templates));
+        let ready = world.find(&j.name).and_then(|i| fleet::prepare(hc, &world.machines[0], &world.machines[i], &templates));
         let what = match j.found.summary() {
             s if s == "?" => String::new(),
             s => format!("  {}", ui::dim(s)),
@@ -695,7 +695,7 @@ fn join_plainly(hc: &mut Hc, cfg: &Config, j: Joining) -> Result<Vec<String>> {
     }
     let world = World::discover(hc, cfg)?;
     let i = world.find(&j.name)?;
-    let msg = fleet::prepare(hc, &world.machines[i], &fleet::local_templates())?;
+    let msg = fleet::prepare(hc, &world.machines[0], &world.machines[i], &fleet::local_templates())?;
     println!("{}: {msg}", j.name);
     Ok(vec![j.name])
 }
@@ -727,7 +727,7 @@ pub fn tune(hc: &mut Hc, world: &World, cfg: &Config, yes: bool, only: Option<&[
     s.clear();
     let mut fine = true;
     let me = fleet::git_identity();
-    let nameless: Vec<&Machine> = reports.iter().filter(|(_, r)| r.as_ref().is_ok_and(|h| h.email.is_empty())).map(|(m, _)| *m).collect();
+    let nameless: Vec<&Machine> = reports.iter().filter(|(_, r)| r.as_ref().is_ok_and(|h| h.hosts_agents && !h.has_identity)).map(|(m, _)| *m).collect();
     if !nameless.is_empty() {
         fine = false;
         let names: Vec<String> = nameless.iter().map(|m| m.name.clone()).collect();
@@ -776,7 +776,7 @@ pub fn tune(hc: &mut Hc, world: &World, cfg: &Config, yes: bool, only: Option<&[
                 fine = false;
                 ui::step(Tone::Bad, &format!("{} has no git on its login PATH", m.name), &[ui::dim(git_hint(&h.os))]);
             }
-            Ok(h) if h.agents().is_empty() => {
+            Ok(h) if h.hosts_agents && h.agents().is_empty() => {
                 fine = false;
                 ui::step(
                     Tone::Warn,

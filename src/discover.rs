@@ -42,7 +42,6 @@ pub struct Probe {
     pub wsl: bool,
     pub hc: Option<String>,
     pub git: bool,
-    pub email: String,
 }
 
 impl Probe {
@@ -436,7 +435,6 @@ esac
 p=$(command -v herdr-core 2>/dev/null) || p=$HOME/.local/bin/herdr-core
 [ -x "$p" ] && echo "hc=$("$p" --version 2>/dev/null | head -n 1)"
 command -v git >/dev/null 2>&1 && echo "git=1"
-echo "email=$(git config --global user.email 2>/dev/null)"
 "#;
 
 /// This machine, the way `probe` sees another.
@@ -555,7 +553,6 @@ fn parse_probe(text: &str) -> Probe {
             "hc" => p.hc = v.split_whitespace().last().map(String::from),
             "git" => p.git = true,
             "wsl" => p.wsl = v == "1",
-            "email" => p.email = v.into(),
             _ => {}
         }
     }
@@ -654,7 +651,7 @@ mod tests {
         assert_eq!(p.reach, Reach::Ready);
         assert_eq!(p.summary(), "macOS · M2 Max · 12 cores · 32 GB");
         assert_eq!(p.hc.as_deref(), Some("0.1.14"));
-        assert!(p.git && p.email.is_empty());
+        assert!(p.git);
         let linux = parse_probe("os=Linux\narch=x86_64\ncpus=8\nmodel=Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz\n");
         assert_eq!(linux.summary(), "Linux · Core i7-8700K · 8 cores");
         assert!(!linux.wsl);

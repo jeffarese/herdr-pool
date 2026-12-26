@@ -35,10 +35,8 @@ pub struct HcError {
 
 impl From<HcError> for Error {
     fn from(e: HcError) -> Error {
-        match e.hint.is_empty() {
-            true => Error::new(e.message),
-            false => Error::new(format!("{} ({})", e.message, e.hint)),
-        }
+        let message = if e.hint.is_empty() { e.message } else { format!("{} ({})", e.message, e.hint) };
+        Error::new(crate::transfer::diagnostic(&message))
     }
 }
 
@@ -101,7 +99,7 @@ impl ExecOut {
         match (tail.is_empty(), self.code) {
             (true, Some(c)) => format!("exit {c}"),
             (true, None) => "killed by a signal".into(),
-            (false, _) => tail,
+            (false, _) => crate::transfer::diagnostic(&tail),
         }
     }
 }
@@ -184,7 +182,8 @@ impl Hc {
         input: Option<&[u8]>,
         timeout: f64,
     ) -> std::result::Result<ExecOut, HcError> {
-        let mut p = json!({"argv": argv, "env": env, "timeout": timeout.min(600.0)});
+        let safe = on.map(|_| crate::transfer::remote_env(env));
+        let mut p = json!({"argv": argv, "env": safe.as_ref().unwrap_or(env), "timeout": timeout.min(600.0)});
         if let Some(on) = on {
             p["on"] = on.into();
         }

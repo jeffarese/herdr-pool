@@ -341,16 +341,18 @@ pub fn each(argv: &[String]) -> Result<i32> {
     Ok(code)
 }
 
-/// What a machine has: git and the agents (with versions), who git commits
-/// as, and free disk.
+/// Reduce version output and Git identity on the target. Neither a CLI's
+/// arbitrary first line nor personal author details belong in a reply.
 const CHECK: &str = r#"for c in "$@"; do
   if command -v "$c" >/dev/null 2>&1; then
-    v=$("$c" --version </dev/null 2>/dev/null | head -n 1)
+    v=$("$c" --version </dev/null 2>/dev/null | awk 'NR==1 {
+      for (i=1; i<=NF; i++) if ($i ~ /^v?[0-9]+(\.[0-9]+)+$/ && length($i)<32) {print $i; exit}
+      exit
+    }')
     printf '%s\t%s\n' "$c" "${v:-?}"
   fi
 done
-printf '@email\t%s\n' "$(git config --global user.email 2>/dev/null)"
-printf '@name\t%s\n' "$(git config --global user.name 2>/dev/null)"
+if git config --global user.email 2>/dev/null | grep -q .; then printf '@identity\t1\n'; fi
 printf '@disk\t%s\n' "$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2{printf "%d", $4/1048576}')"
 printf '@os\t%s\n' "$(uname -s 2>/dev/null)"
 "#;
@@ -358,8 +360,8 @@ printf '@os\t%s\n' "$(uname -s 2>/dev/null)"
 pub struct Health {
     /// Programs found, with their versions: git first, then the agents.
     pub tools: Vec<(String, String)>,
-    pub email: String,
-    pub user: String,
+    pub has_identity: bool,
+    pub hosts_agents: bool,
     pub disk_gb: Option<u64>,
     /// `uname -s` there: `Darwin`, `Linux`.
     pub os: String,
@@ -376,14 +378,14 @@ impl Health {
 }
 
 fn parse_health(text: &str) -> Health {
-    let mut h = Health { tools: Vec::new(), email: String::new(), user: String::new(), disk_gb: None, os: String::new() };
+    let mut h = Health { tools: Vec::new(), has_identity: false, hosts_agents: true, disk_gb: None, os: String::new() };
     for line in text.lines() {
         let Some((k, v)) = line.split_once('\t') else { continue };
         match k {
-            "@email" => h.email = v.trim().into(),
+            "@identity" => h.has_identity = v == "1",
             "@os" => h.os = v.trim().into(),
-            "@name" => h.user = v.trim().into(),
             "@disk" => h.disk_gb = v.trim().parse().ok(),
+            _ if k.starts_with('@') => {}
             _ => h.tools.push((k.into(), version_of(v))),
         }
     }
@@ -406,12 +408,18 @@ pub fn health_of<'m>(ms: &[&'m Machine], cfg: &Config, refresh: bool) -> Vec<(&'
                         pool::capture_path(&mut hc, m);
                     }
                     let env = pool::env_for(&mut hc, m);
-                    let args: Vec<&str> = programs.iter().map(String::as_str).collect();
-                    let o = hc.sh(m.on.as_deref(), CHECK, &args, &env, 60.0)?;
-                    match o.ok() {
-                        true => Ok(parse_health(&o.text())),
-                        false => Err(Error::new(o.why())),
+                    let roles = crate::policy::Snapshot::read(&mut hc, m)?;
+                    let hosts_agents = roles.policy().is_none_or(|p| !p.agents.is_empty());
+                    let args: Vec<&str> = programs.iter().map(String::as_str)
+                        .filter(|&p| p == "git" || hosts_agents).collect();
+                    let o = hc.sh(m.on.as_deref(), CHECK, &args, &env, 60.0)
+                        .map_err(|_| Error::new("couldn't run the machine check"))?;
+                    if !o.ok() || o.truncated {
+                        fail!("machine check failed");
                     }
+                    let mut health = parse_health(&o.text());
+                    health.hosts_agents = hosts_agents;
+                    Ok(health)
                 }))
             })
             .collect();
@@ -423,7 +431,8 @@ pub fn health_of<'m>(ms: &[&'m Machine], cfg: &Config, refresh: bool) -> Vec<(&'
 pub fn git_identity() -> Option<(String, String)> {
     let get = |k: &str| {
         let out = std::process::Command::new("git").args(["config", "--global", k]).output().ok()?;
-        Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|v| !v.is_empty())
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|v| !v.is_empty() && !v.chars().any(char::is_control) && !crate::transfer::sensitive(v))
     };
     Some((get("user.name")?, get("user.email")?))
 }
@@ -508,7 +517,7 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
         if !h.has_git() {
             f.push(Finding { tone: Tone::Bad, what: "git is missing (or not on its login PATH)".into(), fix: Some("install git there".into()) });
         }
-        if h.agents().is_empty() {
+        if h.hosts_agents && h.agents().is_empty() {
             let names = cfg.defaults.agents.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
             f.push(Finding {
                 tone: Tone::Bad,
@@ -516,7 +525,7 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
                 fix: Some("install one there and log in once; doctor --refresh if it is installed".into()),
             });
         }
-        if h.email.is_empty() {
+        if h.hosts_agents && !h.has_identity {
             f.push(Finding {
                 tone: Tone::Bad,
                 what: "git user.email is unset there, so agents can't commit".into(),
@@ -646,12 +655,11 @@ fn version_of(text: &str) -> String {
         .to_string()
 }
 
-/// Gets machines ready again: their login PATH asked, your hc templates
-/// copied over (a template runs from the machine's own copy).
+/// Ask for the login PATH again and copy eligible templates to agent hosts.
 pub fn refresh(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &[], &["on", "needs"], false)?;
     if a.flag("help") {
-        println!("herdr-pool refresh [--on M,N]: asks each machine's login PATH again and copies your hc templates there");
+        println!("herdr-pool refresh [--on M,N]: refresh login PATH and copy eligible hc templates to agent hosts");
         return Ok(0);
     }
     let cfg = config::load()?;
@@ -661,7 +669,7 @@ pub fn refresh(argv: &[String]) -> Result<i32> {
     let mut code = 0;
     for m in chosen(&world, &a)?.into_iter().filter(|m| m.on.is_some()) {
         let s = ui::spin(format!("Refreshing {}", m.name));
-        match prepare(&mut hc, m, &templates) {
+        match prepare(&mut hc, &world.machines[0], m, &templates) {
             Ok(msg) if ui::live() => s.ok(format!("{}  {}", m.name, ui::dim(msg))),
             Ok(msg) => println!("{}: {msg}", m.name),
             Err(e) => {
@@ -676,38 +684,112 @@ pub fn refresh(argv: &[String]) -> Result<i32> {
     Ok(code)
 }
 
-pub fn prepare(hc: &mut Hc, m: &Machine, templates: &[(String, Vec<u8>)]) -> Result<String> {
+pub struct Template {
+    name: String,
+    agent: String,
+    body: Vec<u8>,
+}
+
+pub fn prepare(hc: &mut Hc, local: &Machine, m: &Machine, templates: &[Template]) -> Result<String> {
     let path = pool::capture_path(hc, m).ok_or("couldn't read its login shell's PATH")?;
+    let mut count = 0;
+    let mut skipped = "no hc templates to copy";
     if !templates.is_empty() {
-        // Where hc reads templates there: its core's config home, not always ~/.config.
-        let dir = hc.sh(m.on.as_deref(), r#"printf '%s' "${XDG_CONFIG_HOME:-$HOME/.config}/herdr-core/templates""#, &[], &Env::new(), 30.0)?;
-        let dir = dir.text();
-        if !dir.starts_with('/') {
-            fail!("couldn't tell where hc keeps templates there");
+        let target = crate::policy::Snapshot::read(hc, m)?;
+        // Keep legacy copies only between two unconfigured computers.
+        // An unknown role or document error must never grant access.
+        let legacy = target.policy().is_none() && crate::policy::Snapshot::read(hc, local)?.policy().is_none();
+        if target.policy().is_some_and(|p| p.agents.is_empty() && p.lend_compute) {
+            skipped = "compute only, no templates copied";
         }
-        for (name, body) in templates {
-            hc.write_file(m.on.as_deref(), &format!("{dir}/{name}"), body)?;
+        let selected: Vec<_> = templates.iter().filter(|t| {
+            legacy || target.policy().is_some_and(|p| p.agents.contains(&t.agent))
+        }).collect();
+        if !selected.is_empty() {
+            let names: Vec<_> = selected.iter().map(|t| t.name.as_str()).collect();
+            let check = r#"dir="${XDG_CONFIG_HOME:-$HOME/.config}/herdr-core/templates"
+[ ! -L "$dir" ] || exit 1
+for name do [ ! -L "$dir/$name" ] || exit 1; done
+printf '%s' "$dir""#;
+            let out = hc.sh(m.on.as_deref(), check, &names, &Env::new(), 30.0)
+                .map_err(|_| Error::new("couldn't check the template destination"))?;
+            let dir = out.text();
+            if !out.ok() || out.truncated || !dir.starts_with('/') || dir.chars().any(char::is_control)
+                || crate::transfer::sensitive(&dir) {
+                fail!("couldn't safely locate hc templates there");
+            }
+            for t in selected {
+                hc.write_file(m.on.as_deref(), &format!("{dir}/{}", t.name), &t.body)
+                    .map_err(|_| Error::new("couldn't copy the hc template"))?;
+                count += 1;
+            }
         }
     }
-    let copied = match templates.len() {
-        0 => "no hc templates to copy".to_string(),
+    let copied = match count {
+        0 => skipped.to_string(),
         n => format!("{} copied", plural(n, "hc template")),
     };
     Ok(format!("login PATH has {} entries {} {copied}", path.split(':').count(), ui::sep()))
 }
 
-pub fn local_templates() -> Vec<(String, Vec<u8>)> {
+fn template(name: String, body: Vec<u8>) -> Option<Template> {
+    let text = std::str::from_utf8(&body).ok()?;
+    if !crate::policy::valid_name(&name) || !name.ends_with(".md")
+        || crate::transfer::sensitive(&name) || crate::transfer::sensitive(text) || text.contains('\0') {
+        return None;
+    }
+    // Only copy simple declarative templates. Do not copy environment
+    // assignments, profile selectors, a second command or unknown metadata.
+    let mut lines = text.lines();
+    if lines.next()? != "---" {
+        return None;
+    }
+    let mut agent = None;
+    loop {
+        let line = lines.next()?.trim();
+        if line == "---" { break; }
+        if line.is_empty() || line.starts_with('#') { continue; }
+        match line.split_once(':')? {
+            ("description", _) | ("name", _) => {}
+            ("command", cmd) if agent.is_none() => {
+                if cmd.contains(['=', '$', ';', '|', '&', '>', '<', '\x60'])
+                    || cmd.contains("--profile") || cmd.contains("--session") || cmd.contains("--resume") {
+                    return None;
+                }
+                let prog = cmd.split_whitespace().find(|p| !matches!(*p, "exec" | "env"))?;
+                let base = std::path::Path::new(prog).file_name()?.to_str()?;
+                if !crate::policy::valid_name(base) { return None; }
+                agent = Some(base.to_string());
+            }
+            _ => return None,
+        }
+    }
+    Some(Template { name, agent: agent?, body })
+}
+
+pub fn local_templates() -> Vec<Template> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| config::home().join(".config"));
-    let Ok(dir) = std::fs::read_dir(base.join("herdr-core/templates")) else { return Vec::new() };
-    let mut out: Vec<(String, Vec<u8>)> = dir
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
-        .filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).ok()?)))
-        .collect();
-    out.sort();
+    let dir = base.join("herdr-core/templates");
+    if dir.is_symlink() { return Vec::new(); }
+    let Ok(dir) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<_> = dir.flatten().filter_map(|e| {
+        let name = e.file_name().into_string().ok()?;
+        if !name.ends_with(".md") || !e.file_type().ok()?.is_file() { return None; }
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(e.path()).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > 65536 { return None; }
+        let mut bytes = vec![];
+        file.take(65537).read_to_end(&mut bytes).ok()?;
+        if bytes.len() > 65536 { return None; }
+        template(name, bytes)
+    }).collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
@@ -785,12 +867,12 @@ mod tests {
 
     #[test]
     fn health_reads_tools_and_identity() {
-        let h = parse_health("git\tgit version 2.39.5\nclaude\t2.1.314 (Claude Code)\n@email\tme@x.io\n@name\tMe\n@disk\t120\n");
+        let h = parse_health("git\tgit version 2.39.5\nclaude\t2.1.314 (Claude Code)\n@identity\t1\n@disk\t120\n");
         assert!(h.has_git());
         assert_eq!(h.agents(), vec![("claude".to_string(), "2.1.314".to_string())]);
-        assert_eq!((h.email.as_str(), h.user.as_str(), h.disk_gb), ("me@x.io", "Me", Some(120)));
-        let bare = parse_health("@email\t\n@disk\t\n");
-        assert!(!bare.has_git() && bare.email.is_empty() && bare.disk_gb.is_none());
+        assert!(h.has_identity && h.disk_gb == Some(120));
+        let bare = parse_health("@disk\t\n");
+        assert!(!bare.has_git() && !bare.has_identity && bare.disk_gb.is_none());
         assert_eq!(parse_health("@os\tLinux\n").os, "Linux");
     }
 
@@ -808,5 +890,23 @@ mod tests {
         assert!(SKILL.starts_with("---\nname: herdr-pool\n"));
         assert!(skill_body().starts_with("# herdr-pool"));
         assert!(SKILL.len() < 6000, "the skill stays small: it costs context in every session that loads it");
+    }
+
+    #[test]
+    fn only_declarative_host_templates_are_copied() {
+        let make = |cmd, body| {
+            let text = format!("---\ndescription: Check work\ncommand: {cmd}\n---\n{body}\n");
+            template("reviewer.md".into(), text.into_bytes())
+        };
+        assert_eq!(make("/opt/tools/claude --model opus", "Review the changes").unwrap().agent, "claude");
+        assert_eq!(make("codex --model gpt-5", "Check the diff").unwrap().agent, "codex");
+        for cmd in ["env A=private claude", "claude --resume session", "claude --profile local",
+                    "codex\nsettings: account", "codex; cat data", "codex --key sk-example12345"] {
+            assert!(make(cmd, "Review changes").is_none(), "{cmd}");
+        }
+        for text in ["API_KEY: private", "https://me:opaque@example.org", "Authorization: Bearer abc",
+                     "-----BEGIN OPENSSH PRIVATE KEY-----", "ghp_example1234"] {
+            assert!(make("codex", text).is_none());
+        }
     }
 }
