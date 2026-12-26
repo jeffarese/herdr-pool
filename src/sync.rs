@@ -33,7 +33,7 @@ pub struct Doc {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Lease {
     pub job: String,
-    /// agent, cmd or shard.
+    /// agent, cmd, shard, preparation or check.
     pub kind: String,
     /// Its terminal on that machine (`t7`), once started.
     pub terminal: Option<String>,
@@ -49,6 +49,21 @@ pub struct Lease {
     /// The result last brought back, if any.
     #[serde(default)]
     pub pulled: Option<String>,
+    /// A check can finish and release compute before its results arrive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckLease>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CheckLease {
+    pub pid: u32,
+    pub root: String,
+    pub outputs: bool,
+    pub pending: bool,
+    /// While a checkout RPC may be mutating this slot, gc also observes
+    /// its own timeout after the client exits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_until: Option<u64>,
 }
 
 impl Doc {
@@ -139,17 +154,17 @@ pub fn update(hc: &mut Hc, m: &Machine, key: &str, slot: u32, job: &str, f: impl
 }
 
 /// What a slot becomes in a `swap`.
-pub enum Then {
+pub enum Then<'a> {
     /// Free: the tree stays on disk, warm for the next job.
     Free,
-    Held(Lease),
+    Held(&'a Lease),
     /// No slot any more (its tree was deleted).
     Gone,
 }
 
 /// If `job` holds `slot` (None: if it is free), makes it `then`, in one step
 /// nobody can come between. Says whether it did.
-pub fn swap(hc: &mut Hc, m: &Machine, key: &str, slot: u32, job: Option<&str>, then: Then) -> Result<bool> {
+pub fn swap(hc: &mut Hc, m: &Machine, key: &str, slot: u32, job: Option<&str>, then: Then<'_>) -> Result<bool> {
     let slot = slot.to_string();
     edit(hc, m, |doc| {
         let Some(slots) = doc.trees.get_mut(key) else { return Ok(false) };
@@ -160,7 +175,7 @@ pub fn swap(hc: &mut Hc, m: &Machine, key: &str, slot: u32, job: Option<&str>, t
         if holds {
             match &then {
                 Then::Free => slots.insert(slot.clone(), None),
-                Then::Held(l) => slots.insert(slot.clone(), Some(l.clone())),
+                Then::Held(l) => slots.insert(slot.clone(), Some((*l).clone())),
                 Then::Gone => slots.remove(&slot),
             };
         }

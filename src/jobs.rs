@@ -247,6 +247,7 @@ impl Launch<'_> {
                 since: now_ms(),
                 by: world.me.id.clone(),
                 pulled: None,
+                check: None,
             };
             let s = ui::spin(format!("Sending the snapshot to {}", m.name));
             let prepared = sync::ship(hc, m, repo, self.job, &snap.sha, &env).and_then(|sent| {
@@ -1143,11 +1144,11 @@ fn remove(hc: &mut Hc, world: &World, here: Option<&Repo>, name: &str, force: bo
     // The tree is ours alone from here: no other rm or gc cleans it, and no
     // new job checks out into it until it is given back.
     let me = sync::cleaner(&tree.lease, &world.me.id);
-    if !sync::swap(hc, m, &tree.key, tree.slot, Some(&j.job), Then::Held(me.clone()))? {
+    if !sync::swap(hc, m, &tree.key, tree.slot, Some(&j.job), Then::Held(&me))? {
         fail!("{}'s tree changed hands just now (another rm or gc?): herdr-pool ls", j.job);
     }
     if let Err(e) = end(hc, world, &terminals) {
-        let _ = sync::swap(hc, m, &tree.key, tree.slot, Some(&me.job), Then::Held(tree.lease.clone()));
+        let _ = sync::swap(hc, m, &tree.key, tree.slot, Some(&me.job), Then::Held(&tree.lease));
         return Err(e);
     }
     let dropped = sync::drop_tree(hc, m, &tree.key, tree.slot, &j.job, purge, &env);
@@ -1203,7 +1204,7 @@ pub fn gc(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["force", "purge"], &[], false)?;
     if a.flag("help") {
         println!(
-            "herdr-pool gc [--force] [--purge]\n\nGives back trees of jobs that ended and whose work is pulled or empty, and\nremoves finished pool terminals. --force also drops unpulled work; --purge\nalso deletes free trees (their dependencies with them) to free disk. The\nrepositories' mirrors stay: herdr-pool repos rm deletes those."
+            "herdr-pool gc [--force] [--purge]\n\nGives back trees of jobs that ended and whose work is pulled or empty, and\nremoves finished pool terminals. --force also drops unpulled work; --purge\nalso deletes free trees (their dependencies with them) to free disk. The\nrepositories' mirrors stay. Use herdr-pool repos rm to delete those.\nPending check results stay protected even with --force."
         );
         return Ok(0);
     }
@@ -1214,6 +1215,7 @@ pub fn gc(argv: &[String]) -> Result<i32> {
     let (purge, force) = (a.flag("purge"), a.flag("force"));
     let s = ui::spin("Cleaning up finished work");
     let (mut freed, mut purged) = (0, 0);
+    let mut pending = Vec::new();
     let (mut kept, mut unsure, mut keep) = (Vec::new(), Vec::new(), HashSet::new());
     for m in world.machines.iter().filter(|m| m.reachable()) {
         let Ok((doc, _)) = sync::leases(&mut hc, m) else { continue };
@@ -1229,7 +1231,16 @@ pub fn gc(argv: &[String]) -> Result<i32> {
                 };
                 match give_back(&mut hc, &world, m, key, slot, l, force, purge, &env, here.as_ref()) {
                     GaveBack::Freed(_) => freed += 1,
+                    GaveBack::Busy(job) if l.check.is_some() => {
+                        // The caller can still need this terminal to confirm
+                        // exit even after capacity has been reconciled.
+                        keep.insert(job);
+                    }
                     GaveBack::Busy(_) => {}
+                    GaveBack::Pending(job) => {
+                        pending.push(format!("{job} ({})", m.name));
+                        keep.insert(job);
+                    }
                     GaveBack::Kept(job) => {
                         kept.push(format!("{job} ({})", m.name));
                         keep.insert(job);
@@ -1266,6 +1277,9 @@ pub fn gc(argv: &[String]) -> Result<i32> {
     if !ui::pretty() {
         s.clear();
         println!("{msg}");
+        if !pending.is_empty() {
+            println!("kept pending check results for {}", pending.join(", "));
+        }
         if !kept.is_empty() {
             println!("kept, with unpulled work: {} (herdr-pool pull <job>, or gc --force)", kept.join(", "));
         }
@@ -1281,6 +1295,9 @@ pub fn gc(argv: &[String]) -> Result<i32> {
         parts.push(format!("deleted {}", count(purged, "free tree")));
     }
     println!("{} {}", ui::good(g.ok), capitalised(&parts.join(&format!(" {} ", g.sep))));
+    if !pending.is_empty() {
+        println!("{} Kept pending check results for {}", ui::warn(g.warn), pending.join(", "));
+    }
     if !kept.is_empty() {
         println!("{} Kept, with work you haven't pulled: {}", ui::warn(g.warn), kept.join(", "));
         println!("  {} {}  {}", ui::accent(g.arrow), ui::accent("herdr-pool pull <job>"), ui::dim("or gc --force to drop it"));
@@ -1310,6 +1327,20 @@ fn active(hc: &mut Hc, world: &World, m: &pool::Machine, l: &Lease) -> bool {
     if protected(hc, m, l).unwrap_or(true) {
         return true;
     }
+    // A check releases compute on exit, before its caller finishes
+    // draining streams and collecting results. Keep that caller's tree.
+    if let Some(check) = l.check.as_ref().filter(|_| l.kind == "check") {
+        let owner = world.machines.iter().find(|peer| peer.id == l.by && peer.reachable());
+        if check.root != m.root() || check.pid == 0
+            || !owner.is_some_and(|peer| capacity::Monitor::process_gone(hc, peer, check.pid))
+        {
+            return true;
+        }
+        // A checkout sent just before a disconnect can run for 300s.
+        if l.terminal.is_none() {
+            return check.checkout_until.is_some_and(|until| now_ms() < until);
+        }
+    }
     match &l.terminal {
         Some(t) => match hc.call("terminal.get", json!({"terminal": pool::address_on(m, t)})) {
             Ok(t) => pool::is_live(&t) && pool::belongs(&t, &l.job),
@@ -1334,6 +1365,8 @@ pub enum GaveBack {
     Busy(String),
     /// The job ended with work you haven't pulled.
     Kept(String),
+    /// A check still needs collection, even under --force.
+    Pending(String),
     /// The job ended; whether you pulled its work couldn't be told.
     Unsure(String, String),
 }
@@ -1362,7 +1395,17 @@ pub fn give_back(
     if active(hc, world, m, l) {
         return GaveBack::Busy(job);
     }
-    if !matches!(l.kind.as_str(), "shard" | "preparation" | "cleanup") && !force {
+    if let Some(check) = l.check.as_ref().filter(|_| l.kind == "check") {
+        if let Some(op) = &l.operation {
+            let _ = crate::exec::clean_spool(hc, m, op, env);
+        }
+        let pending = check.pending || check.outputs
+            || !matches!(sync::bring_back(hc, m, None, key, slot, &job, &l.base, "", false, env), Ok(Outcome::Same));
+        crate::exec::reconcile(hc, world, m, l, pending);
+        if pending {
+            return GaveBack::Pending(job);
+        }
+    } else if !matches!(l.kind.as_str(), "shard" | "preparation" | "cleanup") && !force {
         match sync::bring_back(hc, m, None, key, slot, &job, &l.base, "", false, env) {
             Ok(Outcome::Same) => {}
             Ok(Outcome::Changed(res)) if l.pulled.as_deref() == Some(res.as_str()) => {}
@@ -1371,7 +1414,7 @@ pub fn give_back(
         }
     }
     let me = sync::cleaner(l, &world.me.id);
-    if !matches!(sync::swap(hc, m, key, slot, Some(&l.job), Then::Held(me.clone())), Ok(true)) {
+    if !matches!(sync::swap(hc, m, key, slot, Some(&l.job), Then::Held(&me)), Ok(true)) {
         return GaveBack::Busy(job); // someone else is at it
     }
     let dropped = sync::drop_tree(hc, m, key, slot, &job, purge, env);
@@ -1399,9 +1442,10 @@ fn purge_free(hc: &mut Hc, world: &World, m: &pool::Machine, key: &str, slot: u3
         since: 0,
         by: String::new(),
         pulled: None,
+        check: None,
     };
     let me = sync::cleaner(&free, &world.me.id); // job `-`: no job's refs to drop
-    if !matches!(sync::swap(hc, m, key, slot, None, Then::Held(me.clone())), Ok(true)) {
+    if !matches!(sync::swap(hc, m, key, slot, None, Then::Held(&me)), Ok(true)) {
         return false;
     }
     let dropped = sync::drop_tree(hc, m, key, slot, "", true, env).is_ok();

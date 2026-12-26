@@ -1,0 +1,161 @@
+//! One admission clock. An unknown tool deadline allows a single pass.
+//! The execution and stream readers have no aggregate 600-second limit.
+use super::{Call, Failure, Project};
+use crate::activity::{Outcome, Reason, State};
+use crate::capacity::{self, Permit, Request};
+use crate::context::RepoRules;
+use crate::error::Result;
+use crate::hc::{Deadline, Env, Hc};
+use crate::policy::{Limits, Work};
+use crate::prepare::{self, Plan};
+use crate::{readiness, signal, transfer};
+use std::time::{Duration, Instant};
+
+pub(super) struct Budget {
+    pub admission: Deadline,
+    pub report: Deadline,
+    pub start: Option<Deadline>,
+    queue: bool,
+}
+
+impl Budget {
+    pub fn new(now: Instant, timeout: Option<Duration>) -> Self {
+        // Leave time for a definitive non-start and final activity write.
+        let end = timeout.map(|limit| now + limit.min(Duration::from_secs(86_400)));
+        let margin = (timeout.unwrap_or_default() / 4).min(Duration::from_millis(650));
+        let admission = end.map_or(Duration::from_millis(2400), |end| (end - now - margin).min(Duration::from_secs(4)));
+        Self {
+            admission: Deadline::new(now + admission),
+            report: Deadline::new(now + admission + timeout.map_or(Duration::from_millis(200), |_| margin / 2)),
+            start: end.map(|limit| Deadline::new(limit - margin / 2)),
+            queue: timeout.is_some(),
+        }
+    }
+
+    pub fn transport(&self) -> Result<Hc> {
+        match &self.start {
+            Some(limit) => Hc::connect_until(&limit.capped(Duration::from_secs(30))),
+            None => Hc::with_timeout(Duration::from_secs(30)),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Snapshot {
+    pub sha: String,
+    pub plan: Plan,
+    pub outputs: bool,
+}
+
+impl Call<'_> {
+    pub(super) fn snapshot(&self, project: &Project) -> std::result::Result<Snapshot, Reason> {
+        // Explicit exec is an approved argv, never a request to transport
+        // session state, a host profile, another agent or a nested pool.
+        let executable = &self.argv[0];
+        let name = readiness::basename(executable);
+        if matches!(name, "herdr-pool" | "hc" | "herdr-core")
+            || self.cfg.defaults.agents.iter().any(|a| a == name)
+            || self.argv.iter().any(|arg| transfer::sensitive(arg))
+            || transfer::sensitive(&project.relative)
+        {
+            return Err(Reason::LocalOnly);
+        }
+        let mut settings = self.job.repo.clone().ok_or(Reason::MissingInput)?;
+        let current = RepoRules::read(&project.repo.root).map_err(|_| Reason::LocalOnly)?;
+        settings.rules.local_only |= current.local_only;
+        settings.rules.local_commands.extend(current.local_commands);
+        settings.rules.requires.extend(current.requires);
+        if settings.rules.requires_local(executable) {
+            return Err(Reason::LocalOnly);
+        }
+        let sha = project.repo.snapshot(false).map_err(|_| Reason::MissingInput)?.sha;
+        let mut plan = Plan::new(&project.repo, &sha, &settings, Some(executable))?;
+        plan.tools.insert("python3".into());
+        Ok(Snapshot { sha, plan, outputs: !settings.rules.outputs.is_empty() || !current.outputs.is_empty() })
+    }
+
+    fn local_permit(&self) -> std::result::Result<Permit, Reason> {
+        let limit = &self.budget.admission;
+        let mut hc = Hc::connect_until(limit).map_err(|_| Reason::TimedOut)?;
+        let report = readiness::fresh(&mut hc, self.host, &readiness::Request::default(), &Env::new(), limit)
+            .map_err(|_| Reason::Disconnected)?;
+        let request = Request {
+            work: Work::Compute,
+            caller: Limits::for_caller(&self.cfg.defaults, &self.host.conf),
+            needs: &[],
+            pinned: false,
+            report: &report,
+        };
+        capacity::reserve(&mut hc, self.host, &self.job, request).map_err(|_| {
+            if hc.disconnected() {
+                if let Ok(mut hc) = Hc::connect_until(&self.budget.report) {
+                    let _ = capacity::abandon_unsent(&mut hc, self.host, &self.job);
+                }
+                Reason::LostReply
+            } else {
+                Reason::NoCapacity
+            }
+        })
+    }
+
+    pub(super) fn place(&self, project: &Project) -> std::result::Result<Outcome, Failure> {
+        let mut backoff = 0.06_f64;
+        let mut reported = false;
+        loop {
+            let limit = &self.budget.admission;
+            if limit.remaining().is_zero() {
+                return Err(self.stopped(Reason::TimedOut));
+            }
+            self.parent.check().map_err(|r| self.stopped(r))?;
+            let reason = match self.snapshot(project) {
+                Ok(snapshot) => {
+                    let mut targets = self.job.clone();
+                    let mut why = Reason::NoHelper;
+                    while targets.targets.len() > 1 {
+                        // Give the host a chance if a helper's link stalls.
+                        let remaining = limit.remaining();
+                        let probe = limit.capped(remaining - (remaining / 4).min(Duration::from_millis(450)));
+                        let dest = match prepare::reserve(&targets, &snapshot.plan, self.cfg, &probe) {
+                            Ok(d) => d,
+                            Err(Reason::LostReply) => return Err(self.stopped(Reason::LostReply)),
+                            Err(e) => {
+                                if why == Reason::NoHelper {
+                                    why = e;
+                                }
+                                break;
+                            }
+                        };
+                        targets.targets.remove(&dest.machine.id);
+                        match self.remote(project, &snapshot, dest)? {
+                            super::remote::Attempt::Done(outcome) => return Ok(outcome),
+                            super::remote::Attempt::Unavailable(r) => why = r,
+                        }
+                    }
+                    why
+                }
+                Err(reason) => reason,
+            };
+            if signal::stopped() {
+                return Err(self.stopped(Reason::Cancelled));
+            }
+            match self.local_permit() {
+                Ok(permit) => return self.local(permit, reason, project),
+                Err(Reason::NoCapacity) => {}
+                Err(why) => return Err(self.stopped(why)),
+            }
+            if !self.budget.queue {
+                return Err(self.stopped(Reason::NoCapacity));
+            }
+            if !reported {
+                self.during_admission(self.entry(State::Waiting).because(Reason::NoCapacity));
+                reported = true;
+            }
+            if limit.remaining() <= Duration::from_millis(50) {
+                return Err(self.stopped(Reason::TimedOut));
+            }
+            let wait = backoff.min(limit.remaining().as_secs_f64() * 0.75);
+            self.parent.wait(wait).map_err(|r| self.stopped(r))?;
+            backoff = (2.0 * backoff).min(0.25);
+        }
+    }
+}
