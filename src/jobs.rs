@@ -3,6 +3,7 @@
 //! `diff`, `cat` look at them; `pull` brings their work back; `rm` and `gc`
 //! clean up.
 
+use crate::activity;
 use crate::args;
 use crate::capacity;
 use crate::context::JobContext;
@@ -31,7 +32,7 @@ Agents get a footer on their task saying where they are and how to report.
 Claude Code is told to trust the repository's pool trees on that machine
 first, so it doesn't stop to ask (trust = false in the config: it asks).
 
-  --name N         job name (default: from the task)
+  --name N         job name (shared jobs default to the agent name or job)
   --on M           this machine (`local` is this one)
   --needs T        only machines tagged T (repeatable)
   --count N        N copies (name-1..N), each placed on its own
@@ -94,7 +95,11 @@ pub fn run(argv: &[String]) -> Result<i32> {
     let pins: Vec<_> = on.into_iter().map(str::to_string).collect();
     let source = Source { repo: repo.as_ref(), fresh: a.flag("fresh"), setup: !a.flag("no-setup") };
     let mut planner = Planner::new(&cfg, Some(&resolved), &pins, &needs, source, until);
-    let stem = git_safe(a.value("name").map(String::from).unwrap_or_else(|| job_name(&program)));
+    let explicit = a.value("name");
+    if explicit.is_some_and(crate::transfer::sensitive) {
+        return Err(Error::usage("choose a short --name without credential or account details"));
+    }
+    let agent = (kind == Kind::Agent).then_some(resolved.name()).filter(|name| activity::safe_name(name));
     let mut started = Vec::new();
     let result = (1..=count).try_for_each(|n| -> Result<()> {
         let mut place = place(&mut planner, &mut world, n > 1)?;
@@ -105,11 +110,18 @@ pub fn run(argv: &[String]) -> Result<i32> {
             s.ok(format!("Snapshot {}{with}", out::short(&taken.sha)));
             snap = Some(taken);
         }
-        let wanted = if count == 1 { stem.clone() } else { format!("{stem}-{n}") };
+        // Never derive a shared terminal label or tree lease from a prompt.
+        let stem = git_safe(match (explicit, place.context()) {
+            (Some(name), _) => name.into(),
+            (None, Some(_)) => agent.unwrap_or("job").into(),
+            (None, None) => job_name(&program),
+        });
+        let wanted = if count == 1 { stem } else { format!("{stem}-{n}") };
         let job = unique(&wanted, &planner.taken);
         planner.taken.insert(job.clone());
         let launch = Launch {
             job: &job,
+            agent,
             kind,
             claude,
             program: &program,
@@ -185,6 +197,7 @@ fn place(planner: &mut Planner<'_>, world: &mut World, mut refresh: bool) -> Res
 
 struct Launch<'a> {
     job: &'a str,
+    agent: Option<&'a str>,
     kind: Kind,
     /// It runs Claude Code: its tree gets trusted first.
     claude: bool,
@@ -216,6 +229,9 @@ impl Launch<'_> {
         let env = pool::env_for(hc, m);
         let reply = hc::caller().and_then(|c| pool::reply_address(hc, world, m, &c));
         let mut labels = json!({JOB: self.job, KIND: self.kind.label()});
+        if let Some(agent) = self.agent {
+            labels[pool::AGENT] = agent.into();
+        }
         let mut tree = None;
         let mut trust_warning = None;
         let mut cwd = self.cwd.clone();
@@ -288,6 +304,10 @@ impl Launch<'_> {
         }
         if let Some(caller) = hc::caller() {
             params["caller"] = caller.into();
+        }
+        if let Some(job) = place.context().filter(|_| self.kind == Kind::Agent) {
+            let leased = tree.as_ref().map(|(_, slot, dir)| (*slot, dir.as_str()));
+            let _ = activity::begin(hc, m, job, leased, &env);
         }
         let s = ui::spin(format!("Starting {} on {}", self.job, m.name));
         let r = match place.launch(hc, m, params, &env, capacity::AfterExit::Release) {
@@ -561,7 +581,7 @@ fn terminal_of(hc: &mut Hc, m: &pool::Machine, local: &str, job: &str) -> Option
 
 /// Finds `name` (a job name or a terminal address) on any machine.
 pub fn find(hc: &mut Hc, world: &World, name: &str) -> Result<JobRef> {
-    let ours = |t: &&Value| pool::label(t, JOB).is_some() && pool::label(t, PROBE_LABEL).is_none();
+    let ours = |t: &&Value| pool::label(t, JOB).is_some() && pool::label(t, PROBE_LABEL).is_none() && !activity::child(t);
     let by_address = world.terminals.iter().filter(ours).find(|t| t["address"] == name);
     let by_job = || {
         let mut all: Vec<&Value> = world.terminals.iter().filter(ours).filter(|t| pool::label(t, JOB) == Some(name)).collect();
@@ -593,7 +613,7 @@ pub fn find(hc: &mut Hc, world: &World, name: &str) -> Result<JobRef> {
         let Ok((doc, _)) = sync::leases(hc, m) else { continue };
         for (key, slots) in &doc.trees {
             for (slot, lease) in slots {
-                if let Some(l) = lease.as_ref().filter(|l| l.job == name) {
+                if let Some(l) = lease.as_ref().filter(|l| l.job == name && !nested_lease(l)) {
                     // hc's list leaves out a machine that answers slowly: ask it.
                     let terminal = l.terminal.as_ref().and_then(|t| terminal_of(hc, m, t, &l.job))
                         .filter(|t| l.operation.as_deref().is_none_or(|op| Some(op) == pool::label(t, pool::OPERATION)));
@@ -606,40 +626,70 @@ pub fn find(hc: &mut Hc, world: &World, name: &str) -> Result<JobRef> {
     Err(Error::new(format!("no job {name:?} (herdr-pool ls lists them)")))
 }
 
+fn nested_lease(lease: &Lease) -> bool {
+    lease.parent.is_some() && matches!(lease.kind.as_str(), "preparation" | "prepare" | "check" | "install" | "fallback")
+}
+
 pub fn ls(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["all", "json"], &[], false)?;
     if a.flag("help") {
-        println!("herdr-pool ls [--all] [--json]: pool jobs on every machine (--all: finished ones too)");
+        println!("herdr-pool ls [--all] [--json]\n\nList agents with their checks, commands and test lanes. Include finished jobs\nand earlier activity with --all.");
         return Ok(0);
     }
     let cfg = config::load()?;
-    let mut hc = Hc::connect()?;
-    let world = World::discover(&mut hc, &cfg)?;
-    let mut held: Vec<(usize, String, String, Lease)> = Vec::new();
-    for (i, m) in world.machines.iter().enumerate().filter(|(_, m)| m.reachable()) {
-        if let Ok((doc, _)) = sync::leases(&mut hc, m) {
+    let limit = crate::readiness::deadline();
+    let mut hc = Hc::connect_until(&limit)?;
+    let mut world = World::discover(&mut hc, &cfg)?;
+    // A stalled lease read must not starve other hosts' history.
+    let (held, missed, mut view) = std::thread::scope(|s| {
+        let worker = s.spawn(|| activity::View::collect(&world, &limit, false));
+        let mut held = Vec::new();
+        let mut missed = Vec::new();
+        for (i, m) in world.machines.iter().enumerate().filter(|(_, m)| m.reachable()) {
+            let Ok((doc, _)) = sync::leases(&mut hc, m) else { continue };
             for (key, slots) in doc.trees {
                 for (slot, lease) in slots {
-                    if let Some(l) = lease.filter(|l| l.kind != "cleanup") {
-                        held.push((i, key.clone(), slot, l));
+                    let Some(l) = lease.filter(|l| l.kind != "cleanup" && !nested_lease(l)) else { continue };
+                    // hc can omit slow peers or reuse an address. Check the
+                    // operation as well as the name before restoring a row.
+                    if let Some(local) = &l.terminal {
+                        let address = pool::address_on(m, local);
+                        if !world.terminals.iter().any(|t| t["address"] == address) {
+                            if let Some(mut t) = terminal_of(&mut hc, m, local, &l.job)
+                                .filter(|t| l.operation.as_deref().is_none_or(|op| pool::label(t, pool::OPERATION) == Some(op)))
+                            {
+                                t["address"] = address.into();
+                                missed.push(t);
+                            }
+                        }
                     }
+                    held.push((i, key.clone(), slot, l));
                 }
             }
         }
+        (held, missed, worker.join().expect("activity worker"))
+    });
+    if !missed.is_empty() {
+        world.terminals.extend(missed);
+        view = activity::View::collect(&world, &limit, false);
     }
     let mut rows = vec![["JOB", "ADDRESS", "MACHINE", "KIND", "STATE", "AGE", "TREE"].map(String::from).to_vec()];
     let mut json_rows = Vec::new();
     let (mut shown, mut shown_jobs) = (HashSet::new(), HashSet::new());
-    for t in world.terminals.iter().filter(|t| pool::label(t, JOB).is_some() && pool::label(t, PROBE_LABEL).is_none()) {
+    for t in &world.terminals {
+        let Some(task) = t["address"].as_str().and_then(|a| view.at(a)) else { continue };
         let job = pool::label(t, JOB).unwrap_or_default();
         let machine = world.machine_of(t["address"].as_str().unwrap_or_default()).map(|m| m.name.as_str()).unwrap_or("?");
-        let lease = held.iter().find(|(i, _, _, l)| world.machines[*i].name == machine && l.job == job).map(|h| &h.3);
+        let lease = held.iter().find(|(i, _, _, l)| world.machines[*i].name == machine && l.job == job
+            && l.operation.as_deref().is_none_or(|op| Some(op) == task.operation_id.as_deref())).map(|h| &h.3);
         if !pool::is_live(t) && lease.is_none() && !a.flag("all") {
             continue;
         }
-        shown.insert(t["address"].as_str().unwrap_or_default().to_string());
+        if !shown.insert(task.address.clone()) {
+            continue;
+        }
         shown_jobs.insert((machine.to_string(), job.to_string()));
-        let (row, json) = terminal_row(&world, t, lease);
+        let (row, json) = terminal_row(task, t, lease);
         rows.push(row);
         json_rows.push(json);
     }
@@ -652,28 +702,36 @@ pub fn ls(argv: &[String]) -> Result<i32> {
         if shown_jobs.contains(&(m.name.clone(), l.job.clone())) || address.is_some_and(|a| shown.contains(&a)) {
             continue;
         }
-        if let Some(t) = l.terminal.as_ref().and_then(|t| terminal_of(&mut hc, m, t, &l.job)) {
-            let (row, json) = terminal_row(&world, &t, Some(l));
-            rows.push(row);
-            json_rows.push(json);
-            continue;
-        }
         let state = match l.terminal {
+            _ if limit.remaining().is_zero() => "unknown",
             None if now_ms().saturating_sub(l.since) < 3_600_000 => "starting",
             _ => "gone",
         };
         let tree = describe_tree(Some(&format!("{key}/{slot}")), Some(&l.base), Some(l));
-        json_rows.push(json!({"job": l.job, "address": null, "machine": m.name, "kind": l.kind, "state": state, "tree": tree}));
-        rows.push(vec![l.job.clone(), "-".into(), m.name.clone(), l.kind.clone(), state.into(), out::ago(l.since), tree]);
+        let job = activity::name(&l.job);
+        let kind = match l.kind.as_str() { k @ ("agent" | "shard" | "cmd") => k, _ => "?" };
+        json_rows.push(json!({"job": job, "address": null, "machine": m.name, "kind": kind, "state": state, "tree": tree,
+            "parent_id": l.parent.as_deref().filter(|s| crate::context::is_id(s)),
+            "operation_id": l.operation.as_deref().filter(|s| crate::context::is_id(s)), "activity": []}));
+        rows.push(vec![job.into(), "-".into(), m.name.clone(), kind.into(), state.into(), out::ago(l.since), tree]);
     }
     if a.flag("json") {
         println!("{}", Value::Array(json_rows));
     } else if ui::pretty() {
-        ls_pretty(&json_rows, &rows, a.flag("all"));
+        ls_pretty(&json_rows, &rows, a.flag("all"), &view);
     } else if rows.len() == 1 {
         println!("no pool jobs{}", if a.flag("all") { "" } else { " running (--all for finished ones)" });
     } else {
+        if json_rows.iter().any(|j| j["agent"].is_string() && j["parent_id"].is_string()) {
+            rows[0].push("AGENT".into());
+            for (row, task) in rows.iter_mut().skip(1).zip(&json_rows) {
+                row.push(task["agent"].as_str().unwrap_or("-").into());
+            }
+        }
         print!("{}", out::table(&rows));
+        for task in json_rows.iter().filter_map(|row| row["address"].as_str().and_then(|a| view.at(a))) {
+            task.details(2, a.flag("all"));
+        }
     }
     Ok(0)
 }
@@ -692,57 +750,68 @@ fn state_mark(state: &str) -> (String, String) {
     }
 }
 
-fn ls_pretty(json_rows: &[Value], rows: &[Vec<String>], all: bool) {
+fn ls_pretty(json_rows: &[Value], rows: &[Vec<String>], all: bool, view: &activity::View) {
     if json_rows.is_empty() {
         let more = if all { String::new() } else { ui::dim(" (--all shows finished ones)") };
         println!("{} No pool jobs running{more}", ui::dim(ui::g().ring));
         println!("  {} {}", ui::accent(ui::g().arrow), ui::dim("herdr-pool run claude \"<task>\""));
         return;
     }
-    let mut t = ui::Table { flex: Some(5), ..ui::Table::default() };
-    t.rows.push(["", "JOB", "MACHINE", "STATE", "AGE", "TREE", "ADDRESS"].map(ui::dim).to_vec());
+    let mut t = ui::Table { flex: Some(6), ..ui::Table::default() };
+    t.rows.push(["", "JOB", "KIND", "MACHINE", "STATE", "AGE", "TREE", "ADDRESS"].map(ui::dim).to_vec());
     for (j, row) in json_rows.iter().zip(rows.iter().skip(1)) {
-        let state = j["state"].as_str().unwrap_or_default();
-        let (glyph, word) = state_mark(state);
+        let (glyph, word) = if j["stale"] == true {
+            (ui::warn(ui::g().ring), ui::warn(&row[4]))
+        } else {
+            state_mark(&row[4])
+        };
         let kind = j["kind"].as_str().unwrap_or_default();
         let job = match kind {
             "agent" => ui::bold(j["job"].as_str().unwrap_or_default()),
             _ => j["job"].as_str().unwrap_or_default().to_string(),
         };
         let tree = j["tree"].as_str().unwrap_or("-");
-        t.rows.push(vec![glyph, job, row[2].clone(), word, ui::dim(&row[5]), ui::dim(tree), ui::dim(&row[1])]);
+        let work = j["agent"].as_str().unwrap_or(kind);
+        t.rows.push(vec![glyph, job, work.into(), row[2].clone(), word, ui::dim(&row[5]), ui::dim(tree), ui::dim(&row[1])]);
     }
-    t.print();
-    let live = json_rows.iter().filter(|j| matches!(j["state"].as_str(), Some("working" | "running" | "starting" | "blocked" | "idle"))).count();
-    println!(
-        "{}",
-        ui::dim(format!(
-            "  {live} live {} hc attach <address> to watch one {} herdr-pool pull <job> brings its work",
-            ui::g().sep,
-            ui::g().sep
-        ))
-    );
+    if view.tasks.iter().all(|task| task.activity.is_empty() && task.activity_known != Some(false)) {
+        t.print();
+    } else {
+        let width = ui::columns().saturating_sub(1);
+        for (i, line) in t.render(width).into_iter().enumerate() {
+            println!("{}", ui::fit(&line, width));
+            if i > 0 {
+                if let Some(task) = json_rows[i-1]["address"].as_str().and_then(|a| view.at(a)) {
+                    task.details(4, all);
+                }
+            }
+        }
+    }
+    let live = json_rows.iter().filter(|j| j["live"] == true && j["stale"] != true).count();
+    let sep = ui::g().sep;
+    let hint = format!("{} live {sep} hc attach <address> {sep} herdr-pool pull <job>", out::plural(live, "job"));
+    for line in ui::wrap(&hint, ui::columns().saturating_sub(3)) {
+        println!("  {}", ui::dim(line));
+    }
 }
 
-fn terminal_row(world: &World, t: &Value, lease: Option<&Lease>) -> (Vec<String>, Value) {
-    let job = pool::label(t, JOB).unwrap_or_default();
-    let address = t["address"].as_str().unwrap_or_default();
-    let machine = world.machine_of(address).map(|m| m.name.clone()).unwrap_or_else(|| "?".into());
+fn terminal_row(task: &activity::Task, t: &Value, lease: Option<&Lease>) -> (Vec<String>, Value) {
     // A finished job without a lease gave its tree back: it isn't its tree now.
     let tree = match lease.is_none() && !pool::is_live(t) {
         true => "-".into(),
         false => describe_tree(pool::label(t, TREE), pool::label(t, BASE), lease),
     };
-    let (kind, word) = (pool::label(t, KIND).unwrap_or("?"), pool::word(t));
-    let json = json!({"job": job, "address": address, "machine": machine, "kind": kind, "state": word, "tree": tree});
+    let mut json = json!(task);
+    json["tree"] = tree.clone().into();
     let age = out::ago(t["created_ms"].as_u64().unwrap_or(0));
-    (vec![job.into(), address.into(), machine, kind.into(), word, age, tree], json)
+    (vec![task.job.clone(), task.address.clone(), task.machine.clone(), task.kind.clone(), task.state_label(), age, tree], json)
 }
 
 fn describe_tree(tree: Option<&str>, base: Option<&str>, lease: Option<&Lease>) -> String {
     let Some(tree) = tree else { return "-".into() };
-    let mut s = tree.replacen('/', "#", 1);
-    if let Some(base) = base.filter(|b| !b.is_empty()) {
+    let Some((key, slot)) = tree.rsplit_once('/').filter(|(k, s)| activity::safe_name(k) && s.parse::<u32>().is_ok()) else { return "-".into() };
+    let mut s = format!("{key}#{slot}");
+    if let Some(base) = base.filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_hexdigit())) {
         s += &format!(" @{}", out::short(base));
     }
     if lease.is_some_and(|l| l.pulled.is_some()) {
@@ -765,7 +834,7 @@ pub fn wait(argv: &[String]) -> Result<i32> {
     let mut targets: Vec<(String, String)> = Vec::new();
     if a.rest.is_empty() {
         for t in world.terminals.iter().filter(|t| pool::is_live(t) && pool::label(t, JOB).is_some()) {
-            if pool::label(t, KIND) != Some("shard") && pool::label(t, PROBE_LABEL).is_none() {
+            if pool::label(t, KIND) != Some("shard") && pool::label(t, PROBE_LABEL).is_none() && !activity::child(t) {
                 targets.push((pool::label(t, JOB).unwrap_or_default().into(), t["address"].as_str().unwrap_or_default().into()));
             }
         }
@@ -1060,7 +1129,8 @@ fn remove(hc: &mut Hc, world: &World, here: Option<&Repo>, name: &str, force: bo
     let j = find(hc, world, name)?;
     let m = &world.machines[j.machine];
     // All of them: a test run leaves a terminal per failed shard, anywhere.
-    let mut terminals: Vec<Value> = world.terminals.iter().filter(|t| pool::label(t, JOB) == Some(j.job.as_str())).cloned().collect();
+    let mut terminals: Vec<Value> = world.terminals.iter()
+        .filter(|t| pool::label(t, JOB) == Some(j.job.as_str()) && !activity::child(t)).cloned().collect();
     if let Some(t) = j.terminal.as_ref().filter(|t| !terminals.iter().any(|x| x["address"] == t["address"])) {
         terminals.push(t.clone());
     }

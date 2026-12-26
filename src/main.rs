@@ -7,6 +7,7 @@
 
 #[macro_use]
 mod error;
+pub mod activity;
 mod args;
 pub mod capacity;
 mod config;
@@ -142,6 +143,7 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
         }
     };
     match cmd {
+        "__activity" => activity::command(rest),
         "__sharing-check" => sharing::check_here(rest),
         "init" => onboard::init(rest),
         "status" | "st" => fleet::status(rest),

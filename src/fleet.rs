@@ -1,6 +1,7 @@
 //! The machines themselves: how much room each has, a command on all of them,
 //! getting them ready, and checking that they are.
 
+use crate::activity::{MachineInfo, View};
 use crate::args;
 use crate::config::{self, Config};
 use crate::error::{Error, Result};
@@ -16,41 +17,77 @@ use std::path::PathBuf;
 pub fn status(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["json"], &[], false)?;
     if a.flag("help") {
-        println!("herdr-pool status [--json]: every machine's state, CPU load, free memory and room");
+        println!("herdr-pool status [--json]\n\nShow roles, load, memory, live and reserved slots, and where each agent's checks run.");
         return Ok(0);
     }
     let cfg = config::load()?;
-    let mut hc = Hc::connect()?;
+    let limit = readiness::deadline();
+    let mut hc = Hc::connect_until(&limit)?;
     let mut world = World::discover(&mut hc, &cfg)?;
     let s = ui::spin("Asking every machine how busy it is");
-    world.probe(|_| true);
+    let (view, loads) = std::thread::scope(|s| {
+        let worker = s.spawn(|| View::collect(&world, &limit, true));
+        let mut loads = std::collections::BTreeMap::new();
+        let candidates: Vec<_> = world.machines.iter().collect();
+        readiness::Cache::default().probe(&candidates, &Default::default(), &limit, |m, r| {
+            loads.insert(m.name.clone(), r);
+        });
+        (worker.join().expect("activity worker"), loads)
+    });
     s.clear();
     let d = &cfg.defaults;
-    let live_jobs = world.terminals.iter().filter(|t| pool::is_live(t) && pool::label(t, JOB).is_some()).count();
+    let shared = view.shared(&world.me.id);
+    for m in &mut world.machines {
+        m.load = loads.get(&m.name).and_then(|r| r.fresh_load()).cloned();
+        if let Some(cap) = view.peers.get(&m.id).and_then(|p| p.capacity.as_ref()).filter(|_| m.reachable()) {
+            m.agents = cap.agents.live;
+            m.jobs = cap.jobs.live;
+        }
+        // hc error text and ssh targets can contain private diagnostics.
+        // Expose only the connection category and a local recovery command.
+        if m.host.contains('@') || m.host.chars().any(char::is_control) || crate::transfer::sensitive(&m.host) {
+            m.host = "unknown".into();
+        }
+        if m.why.is_some() {
+            m.why = Some(match m.state.as_str() {
+                "needs_login" => "hc needs login", "connecting" => "connecting", _ => "connection unavailable",
+            }.into());
+        }
+    }
+    let info: Vec<_> = world.machines.iter().map(|m| view.machine(m, d, shared)).collect();
+    let live_jobs = world.terminals.iter().filter(|t| pool::is_live(t) && pool::label(t, JOB).is_some())
+        .filter_map(|t| t["address"].as_str())
+        .filter_map(|addr| world.machine_of(addr).filter(|m| m.reachable()).map(|m| (&m.id, pool::split_address(addr).1)))
+        .collect::<std::collections::BTreeSet<_>>().len();
     if a.flag("json") {
         let machines: Vec<Value> = world
             .machines
             .iter()
-            .map(|m| {
+            .zip(&info)
+            .map(|(m, detail)| {
                 let l = m.load.as_ref();
-                json!({
+                let mut row = json!({
                     "name": m.name, "host": m.host, "state": m.state, "why": m.why, "hc": m.version,
                     "disabled": m.conf.disabled, "tags": m.conf.tags,
                     "cpus": l.map(|l| l.ncpu), "load": l.map(|l| l.load1), "mem_free": l.map(|l| l.mem_free),
                     "mem_gb": l.map(|l| l.mem_gb), "model": l.map(|l| l.model.clone()),
                     "agents": m.agents, "max_agents": m.cap(Kind::Agent, d), "jobs": m.jobs, "max_jobs": m.cap(Kind::Job, d),
-                })
+                });
+                if let (Value::Object(row), Value::Object(extra)) = (&mut row, json!(detail)) {
+                    row.extend(extra);
+                }
+                row
             })
             .collect();
-        println!("{}", json!({"machines": machines, "live_jobs": live_jobs}));
+        println!("{}", json!({"machines": machines, "live_jobs": live_jobs, "tasks": view.tasks}));
         return Ok(0);
     }
     if ui::pretty() {
-        status_cards(&world, d, live_jobs);
+        status_cards(&world, &info, &view, live_jobs);
         return Ok(0);
     }
     let mut rows = vec![["MACHINE", "STATE", "CPU", "MEM FREE", "AGENTS", "JOBS", "TAGS"].map(String::from).to_vec()];
-    for m in &world.machines {
+    for (m, detail) in world.machines.iter().zip(&info) {
         let state = match () {
             _ if !m.reachable() => m.state.clone(),
             _ if m.conf.disabled => "disabled".into(),
@@ -68,12 +105,19 @@ pub fn status(argv: &[String]) -> Result<i32> {
             state,
             cpu,
             mem,
-            format!("{}/{}", m.agents, m.cap(Kind::Agent, d)),
-            format!("{}/{}", m.jobs, m.cap(Kind::Job, d)),
+            detail.slots(true, m.agents),
+            detail.slots(false, m.jobs),
             tags,
         ]);
     }
     print!("{}", out::table(&rows));
+    for (m, detail) in world.machines.iter().zip(&info).filter(|(m,_)| m.reachable()) {
+        let message = detail.summary();
+        if !message.is_empty() {
+            println!("{}  {message}", m.name);
+        }
+    }
+    show_tasks(&view);
     for m in world.machines.iter().filter(|m| !m.reachable()) {
         println!("{}: {}{}", m.name, m.state, m.why.as_ref().map(|w| format!(" ({w})")).unwrap_or_default());
     }
@@ -105,18 +149,25 @@ pub fn about(m: &Machine) -> String {
 }
 
 /// A card per machine: what it is, its CPU and memory as meters, its room.
-fn status_cards(world: &World, d: &config::Defaults, live_jobs: usize) {
+fn status_cards(world: &World, info: &[MachineInfo], view: &View, live_jobs: usize) {
     let cols = ui::columns();
     let name_w = world.machines.iter().map(|m| ui::width(&m.name)).max().unwrap_or(5).max(5);
     let g = ui::g();
     println!();
-    for m in &world.machines {
+    for (m, detail) in world.machines.iter().zip(info) {
         let (glyph, state) = match () {
             _ if !m.reachable() => (ui::bad(g.ring), m.state.replace('_', " ")),
             _ if m.conf.disabled => (ui::dim(g.ring), "disabled: only with --on".into()),
+            _ if detail.paused || detail.stale_load || !detail.capacity_known => (ui::warn(g.ring), String::new()),
             _ => (ui::good(g.dot), String::new()),
         };
         let mut what = Vec::new();
+        if m.reachable() {
+            let summary = detail.summary();
+            if !summary.is_empty() {
+                what.push(summary);
+            }
+        }
         if m.on.is_none() {
             what.push(format!("this machine ({})", m.host));
         }
@@ -144,14 +195,9 @@ fn status_cards(world: &World, d: &config::Defaults, live_jobs: usize) {
         }
         let lead = " ".repeat(4 + name_w + 2);
         if !m.reachable() {
-            let why = m.why.clone().unwrap_or_default();
-            if !why.is_empty() {
-                println!("{lead}{}", ui::fit(&ui::dim(&why), cols.saturating_sub(lead.len() + 1)));
-            }
-            let (fix, more) = remedy(m);
-            let text = match more {
-                Some(more) => format!("{fix}  {}", ui::dim(more)),
-                None => fix,
+            let text = match m.state.as_str() {
+                "needs_login" => format!("hc machine login {}", m.name),
+                _ => "Check the connection with hc machine ls".into(),
             };
             for (i, l) in ui::wrap(&text, cols.saturating_sub(lead.len() + 3)).iter().enumerate() {
                 let arrow = if i == 0 { ui::accent(g.arrow) } else { " ".into() };
@@ -160,20 +206,7 @@ fn status_cards(world: &World, d: &config::Defaults, live_jobs: usize) {
             println!();
             continue;
         }
-        let room = |used: u32, cap: u32, what: &str| {
-            let text = format!("{used}/{cap} {what}");
-            match (used, used >= cap) {
-                (_, true) => ui::warn(text),
-                (0, _) => ui::dim(text),
-                _ => text,
-            }
-        };
-        let rooms = format!(
-            "{} {} {}",
-            room(m.agents, m.cap(Kind::Agent, d), "agents"),
-            ui::dim(g.sep),
-            room(m.jobs, m.cap(Kind::Job, d), "jobs")
-        );
+        let rooms = format!("{} {} {}", detail.slots(true, m.agents), ui::dim(g.sep), detail.slots(false, m.jobs));
         // The widest meters that leave the line on one row.
         let line = |w: usize| {
             let mut line = Vec::new();
@@ -195,17 +228,22 @@ fn status_cards(world: &World, d: &config::Defaults, live_jobs: usize) {
         println!("{lead}{}", shown.unwrap_or_else(|| ui::fit(&line(0), cols.saturating_sub(lead.len() + 1))));
         println!();
     }
+    show_tasks(view);
     let up: Vec<&Machine> = world.machines.iter().filter(|m| m.reachable() && !m.conf.disabled).collect();
     let cores: u32 = up.iter().filter_map(|m| m.load.as_ref()).map(|l| l.ncpu).sum();
     let mem: f64 = up.iter().filter_map(|m| m.load.as_ref()).map(|l| l.mem_gb).sum();
     let mut foot = vec![format!("{} up", plural(up.len(), "machine"))];
+    let reporting = up.iter().filter(|m| m.load.is_some()).count();
+    if reporting < up.len() {
+        foot.push(format!("{reporting} reporting"));
+    }
     if cores > 0 {
         foot.push(format!("{cores} cores"));
     }
     if mem > 0.0 {
         foot.push(format!("{mem:.0} GB"));
     }
-    foot.push(format!("{} running", plural(live_jobs, "job")));
+    foot.push(format!("{} running", plural(live_jobs, "terminal")));
     println!("  {}", ui::dim(foot.join(&format!(" {} ", g.sep))));
     if world.machines.len() == 1 {
         println!("  {} add your other machines: {}", ui::accent(g.arrow), ui::bold("herdr-pool init"));
@@ -213,6 +251,26 @@ fn status_cards(world: &World, d: &config::Defaults, live_jobs: usize) {
         println!("  {} {}", ui::accent(g.arrow), ui::dim("herdr-pool ls"));
     }
     println!();
+}
+
+fn show_tasks(view: &View) {
+    let mut tasks: Vec<_> = view.tasks.iter().filter(|t| t.live || t.activity.iter().any(|a| !a.entry.state.complete())).collect();
+    if tasks.is_empty() {
+        return;
+    }
+    tasks.sort_by_key(|t| t.kind != "agent");
+    for task in tasks {
+        let title = task.title();
+        if ui::pretty() {
+            println!("  {}", ui::fit(&title, ui::columns().saturating_sub(3)));
+        } else {
+            println!("{title}");
+        }
+        task.details(4, false);
+    }
+    if ui::pretty() {
+        println!();
+    }
 }
 
 /// What to do about a machine the pool can't use, and a note on it.
