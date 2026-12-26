@@ -20,7 +20,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub(crate) const LABEL: &str = "herdr-pool.slot";
-const DOC: &str = "herdr-pool-slots";
+pub(super) const DOC: &str = "herdr-pool-slots";
 const TTL: u64 = 24;
 const LIMIT: Duration = Duration::from_secs(3);
 // Leave time for a slow reply and for the one-second clock granularity.
@@ -53,8 +53,7 @@ fn read(hc: &mut Hc, on: Option<&str>) -> Result<(Document, u64)> {
 
 fn write(hc: &mut Hc, on: Option<&str>, doc: &Document, version: u64) -> Result<bool> {
     match hc.doc_set(on, DOC, &json!(doc), version) {
-        Ok(next) if next > version => Ok(true),
-        Ok(_) => Err("missing slot acknowledgement".into()),
+        Ok(_) => Ok(true),
         Err(e) if e.kind == "conflict" => Ok(false),
         Err(e) => Err(e.into()),
     }
@@ -62,19 +61,19 @@ fn write(hc: &mut Hc, on: Option<&str>, doc: &Document, version: u64) -> Result<
 
 /// All writers and readers use the same clock, including when a worker is
 /// local to one caller and remote to another. Never guess a remote time.
-fn now(hc: &mut Hc, on: Option<&str>) -> Result<u64> {
+pub(super) fn now(hc: &mut Hc, on: Option<&str>) -> Result<u64> {
     if on.is_none() {
         return Ok(crate::state::now_ms() / 1000);
     }
     let out = hc.exec(on, &["/bin/date".into(), "+%s".into()], None, &Env::new(), None, 1.5)?;
     if out.ok() {
-        if let Ok(seconds) = out.text().trim().parse::<u64>() {
-            if seconds > 0 && seconds <= u64::MAX - TTL {
-                return Ok(seconds);
-            }
-        }
+        return seconds(out.text().trim());
     }
     Err("worker clock unavailable".into())
+}
+
+pub(super) fn seconds(value: &str) -> Result<u64> {
+    value.parse().ok().filter(|s| *s > 0 && *s <= u64::MAX - TTL).ok_or_else(|| "worker clock unavailable".into())
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -156,16 +155,19 @@ pub fn held(m: &Machine, id: &str) -> Result<bool> {
 impl Machine {
     /// Read-only, for status, previews and scheduling. A successful claim
     /// still requires a new live count inside the compare-and-swap loop.
-    pub fn refresh_capacity(&mut self, terminals: &[Value]) {
+    pub(crate) fn read_capacity(&mut self, hc: &mut Hc, terminals: &[Value]) -> Result<()> {
         let on = self.on.as_deref();
-        let result = bounded(|hc| {
-            let (doc, _) = read(hc, on)?;
-            let clock = if doc.claims.is_empty() { 0 } else { now(hc, on)? };
-            Ok(usage(&self.name, terminals, &doc, clock))
-        });
-        match result {
-            Ok(used) => used.set(self),
-            Err(_) => self.issue = Some("slot check unavailable".into()),
+        let (doc, _) = read(hc, on)?;
+        let clock = if doc.claims.is_empty() { 0 } else { now(hc, on)? };
+        usage(&self.name, terminals, &doc, clock).set(self);
+        Ok(())
+    }
+
+    pub fn refresh_capacity(&mut self, terminals: &[Value]) {
+        if bounded(|hc| self.read_capacity(hc, terminals)).is_err() {
+            self.state = "usage_unknown".into();
+            self.why = Some("Could not check slot reservations.".into());
+            self.issue = Some("slot check unavailable".into());
         }
     }
 
@@ -193,14 +195,13 @@ fn take(m: &Machine, kind: Kind, cap: u32) -> Result<(Usage, Option<Slot>)> {
     let mut random = [0; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
     let id: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    let owner = Owner { on: m.on.clone(), core: m.id.clone(), cap, id };
+    let owner = Owner { on: m.on.clone(), core: m.id.clone(), scoped: m.scoped, cap, id };
     let on = owner.on.as_deref();
     let began = Instant::now();
     let (used, held) = bounded(|hc| {
         for _ in 0..24 {
             let (mut doc, version) = read(hc, on)?;
-            let clock = now(hc, on)?;
-            let mut used = owner.current(hc, &doc, clock, None)?;
+            let (clock, mut used) = owner.current(hc, &doc, None)?;
             if used.used(kind) >= cap {
                 return Ok((used, false));
             }
@@ -220,6 +221,7 @@ fn take(m: &Machine, kind: Kind, cap: u32) -> Result<(Usage, Option<Slot>)> {
 struct Owner {
     on: Option<String>,
     core: String,
+    scoped: bool,
     cap: u32,
     id: String,
 }
@@ -232,19 +234,8 @@ enum Edit<'a> {
 }
 
 impl Owner {
-    fn current(&self, hc: &mut Hc, doc: &Document, clock: u64, name: Option<&str>) -> Result<Usage> {
-        let list = hc.call("terminal.list", json!({"all": name.is_some()}))?;
-        if let Some(host) = &self.on {
-            let connected = list["machines"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|t| t["name"] == *host && t["id"] == self.core && t["state"] == "connected");
-            if !connected {
-                fail!("machine changed while reserving a slot");
-            }
-        }
-        let terminals = list["terminals"].as_array().ok_or("missing terminal list")?;
+    fn current(&self, hc: &mut Hc, doc: &Document, name: Option<&str>) -> Result<(u64, Usage)> {
+        let (clock, terminals) = super::snapshot::current(hc, self.on.as_deref(), &self.core, self.scoped, name.is_some())?;
         let host = self.on.as_deref().unwrap_or(super::LOCAL);
         if let Some(name) = name {
             let exists = terminals.iter().any(|t| {
@@ -255,7 +246,7 @@ impl Owner {
                 fail!("{name} is already in use on {host}. Choose a different --name");
             }
         }
-        Ok(usage(host, terminals, doc, clock))
+        Ok((clock, usage(host, &terminals, doc, clock)))
     }
 
     /// Only touch our own entry. An expired or removed claim is never
@@ -265,23 +256,30 @@ impl Owner {
         bounded(|hc| {
             for _ in 0..24 {
                 let (mut doc, version) = read(hc, on)?;
-                let Some(claim) = doc.claims.get_mut(&self.id) else { return Ok(false) };
+                let Some(held) = doc.claims.get(&self.id) else { return Ok(false) };
                 if matches!(edit, Edit::Release) {
                     doc.claims.remove(&self.id);
                 } else {
-                    let clock = now(hc, on)?;
-                    if claim.until <= clock {
-                        return Ok(false);
-                    }
-                    claim.until = clock + TTL;
                     // Manual agents can become busy during a long install.
                     // Our own claim already occupies one of these places.
-                    let kind = claim.kind;
+                    let clock = match edit {
+                        Edit::Name(name) => self.current(hc, &doc, Some(name))?.0,
+                        Edit::Confirm => {
+                            let (clock, used) = self.current(hc, &doc, None)?;
+                            if used.used(held.kind) > self.cap {
+                                fail!("machine reached its limit during preparation");
+                            }
+                            clock
+                        }
+                        _ => now(hc, on)?,
+                    };
+                    if held.until <= clock {
+                        return Ok(false);
+                    }
+                    let claim = doc.claims.get_mut(&self.id).expect("checked above");
+                    claim.until = clock + TTL;
                     if let Edit::Name(name) = edit {
                         claim.name = Some(name.into());
-                        self.current(hc, &doc, clock, Some(name))?;
-                    } else if matches!(edit, Edit::Confirm) && self.current(hc, &doc, clock, None)?.used(kind) > self.cap {
-                        fail!("machine reached its limit during preparation");
                     }
                 }
                 if write(hc, on, &doc, version)? {
