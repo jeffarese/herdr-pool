@@ -9,7 +9,7 @@ use crate::args::Args;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::fleet;
-use crate::hc::{Env, Hc};
+use crate::hc::{Deadline, Env, Hc};
 use crate::policy::{self, Documents, Policy, Snapshot};
 use crate::pool::{Machine, World};
 use crate::readiness::{self, AgentState, Request};
@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Reuse verbatim in the panel before saving a new sharing choice.
 pub const DISCLOSURE: &[&str] = &[
     "Hosts and helpers may keep Git history, edits, untracked files and builds.",
-    "New hosts accept installs, local checks and direct pool commands.",
+    "Hosts lending compute accept installs, checks and direct pool commands.",
     "Trusted helpers may run setup, tests, lint, type checks and pool commands.",
     "Output and declared files can return. Keep secrets out of code and output.",
     "Only hosts get templates. Logins and profiles stay on the signed-in host.",
@@ -78,9 +78,9 @@ pub fn cold_install_note(policy: &Policy, max_jobs: u32) -> Option<&'static str>
         return None;
     }
     if !policy.lend_compute {
-        Some("Compute is off. A cold install needs compute on this host. Ready trees still work.")
+        Some("Compute is off. A cold install needs compute here. Ready trees still work.")
     } else if max_jobs == 0 || policy.limits.max_jobs == 0 {
-        Some("max_jobs is 0. A cold install needs a job slot on this host. Ready trees still work.")
+        Some("max_jobs is 0. A cold install needs a slot here. Ready trees still work.")
     } else {
         None
     }
@@ -188,7 +188,7 @@ fn guided(hc: &mut Hc, world: &World, cfg: &Config) -> Result<Selection> {
     Ok(selection)
 }
 
-fn prerequisites(m: &Machine, request: &Request, caller_version: &str) -> Result<Vec<String>> {
+pub(crate) fn prerequisites(m: &Machine, request: &Request, caller_version: &str, limit: &Deadline) -> Result<Vec<String>> {
     if m.version != caller_version {
         let fix = if crate::onboard::older(&m.version, caller_version) {
             format!("run hc machine update {}", m.name)
@@ -197,10 +197,9 @@ fn prerequisites(m: &Machine, request: &Request, caller_version: &str) -> Result
         };
         fail!("{} has a different hc version. {fix} and retry", m.name);
     }
-    let limit = readiness::deadline();
-    let mut hc = Hc::connect_until(&limit)?;
-    let report = readiness::fresh(&mut hc, m, request, &Env::new(), &limit)
-        .map_err(|_| Error::new(format!("couldn't check {}. Run herdr-pool doctor --refresh --on {}", m.name, m.name)))?;
+    let check = || Error::new(format!("couldn't check {}. Run herdr-pool doctor --refresh --on {}", m.name, m.name));
+    let mut hc = Hc::connect_until(limit).map_err(|_| check())?;
+    let report = readiness::fresh(&mut hc, m, request, &Env::new(), limit).map_err(|_| check())?;
     for (name, installed) in &report.tools {
         if !installed {
             let remedy = match (name.as_str(), report.os) {
@@ -243,7 +242,7 @@ fn review(world: &World, cfg: &Config, selection: &Selection, changes: &[Change<
             }
             let agents = selection.hosts.get(&change.index).cloned().unwrap_or_default();
             let request = Request { agents, tools, refresh: true };
-            agents_by_machine.insert(change.index, prerequisites(change.machine, &request, &world.me.version)?);
+            agents_by_machine.insert(change.index, prerequisites(change.machine, &request, &world.me.version, &readiness::deadline())?);
         }
     }
     let width = if ui::live() { ui::columns().saturating_sub(6).max(20) } else { usize::MAX };
