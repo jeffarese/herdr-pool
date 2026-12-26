@@ -7,7 +7,10 @@ use crate::hc::{Env, ExecOut, Hc};
 use serde_json::{json, Value};
 
 pub mod agent;
+mod placement;
+pub mod reservation;
 use agent::Readiness;
+pub use placement::Decision;
 
 pub const LOCAL: &str = "local";
 
@@ -45,6 +48,8 @@ pub struct Machine {
     /// Only for the agent requested in this run. Never cached between runs.
     pub readiness: Readiness,
     pub launch_env: Option<Env>,
+    /// A failed check that prevents scheduling during this placement only.
+    pub issue: Option<String>,
     pub agents: u32,
     pub jobs: u32,
 }
@@ -61,11 +66,13 @@ pub struct Load {
     pub model: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     /// Mostly waits on a model: limited by count and memory.
+    #[serde(rename = "agent")]
     Agent,
     /// Commands and test shards: limited by CPU.
+    #[serde(rename = "cmd")]
     Job,
 }
 
@@ -125,6 +132,10 @@ pub fn word(t: &Value) -> String {
 }
 
 impl World {
+    pub fn for_placement(cfg: &Config) -> Result<Self> {
+        Hc::probe(std::time::Duration::from_secs(3), |hc| Self::discover(hc, cfg)).ok_or("pool discovery timed out")?
+    }
+
     pub fn discover(hc: &mut Hc, cfg: &Config) -> Result<World> {
         let status = hc.call("server.status", json!({}))?;
         let me = Me {
@@ -149,6 +160,7 @@ impl World {
             load: None,
             readiness: Readiness::Unknown,
             launch_env: None,
+            issue: None,
             agents: 0,
             jobs: 0,
         }];
@@ -167,6 +179,7 @@ impl World {
                 load: None,
                 readiness: Readiness::Unknown,
                 launch_env: None,
+                issue: None,
                 agents: 0,
                 jobs: 0,
             });
@@ -179,14 +192,13 @@ impl World {
     /// What each machine runs now: pool work by its kind, and anyone's agent
     /// that is working (yours, started by hand, share the machine too).
     fn count(&mut self) {
-        for t in self.terminals.iter().filter(|t| is_live(t)) {
+        for t in &self.terminals {
+            let Some(kind) = reservation::live_kind(t) else { continue };
             let (machine, _) = split_address(t["address"].as_str().unwrap_or_default());
             let Some(m) = self.machines.iter_mut().find(|m| m.name == machine) else { continue };
-            match label(t, JOB) {
-                Some(_) if label(t, KIND) == Some("agent") => m.agents += 1,
-                Some(_) => m.jobs += 1,
-                None if t["status"]["state"] == "working" => m.agents += 1,
-                None => {}
+            match kind {
+                Kind::Agent => m.agents += 1,
+                Kind::Job => m.jobs += 1,
             }
         }
     }
@@ -204,7 +216,17 @@ impl World {
         self.machines.iter().find(|m| m.name == name)
     }
 
-    /// Ask every machine `pick` keeps how loaded it is, all at once.
+    pub fn refresh_capacity(&mut self, pick: impl Fn(&Machine) -> bool) {
+        let terminals = &self.terminals;
+        std::thread::scope(|s| {
+            for m in self.machines.iter_mut().filter(|m| m.reachable() && pick(m)) {
+                m.issue = None;
+                s.spawn(move || m.refresh_capacity(terminals));
+            }
+        });
+    }
+
+    /// Ask for load and outstanding reservations on independent hc lines.
     pub fn probe(&mut self, pick: impl Fn(&Machine) -> bool) {
         let loads: Vec<(usize, Option<Load>)> = std::thread::scope(|s| {
             let handles: Vec<_> = self
@@ -217,65 +239,42 @@ impl World {
                     (i, s.spawn(move || probe(on.as_deref())))
                 })
                 .collect();
+            self.refresh_capacity(&pick);
             handles.into_iter().map(|(i, h)| (i, h.join().ok().flatten())).collect()
         });
         for (i, load) in loads {
-            self.machines[i].load = load;
+            let m = &mut self.machines[i];
+            m.load = load;
+            if m.load.is_none() && m.issue.is_none() {
+                m.issue = Some("load check unavailable".into());
+            }
         }
     }
 
     /// The best machine for one more `kind`, among those with room.
     pub fn pick(&self, kind: Kind, needs: &[String], d: &Defaults) -> Result<usize> {
-        match self.spread(kind, needs, 1, d).first() {
-            Some(i) => Ok(*i),
-            None => Err(Error::new(self.why_full(kind, needs, d))),
-        }
+        let decision = self.decision(kind, needs, d, None);
+        decision.pick.ok_or_else(|| Error::new(decision.reason))
     }
 
-    /// Up to `n` places for `kind`, best first, a machine again only while it
-    /// has room: the lanes a sharded run spreads over.
+    /// Keep a lane on its machine for the entire queue. Its slot covers
+    /// setup and the gaps between consecutive shard terminals too.
     pub fn spread(&self, kind: Kind, needs: &[String], n: usize, d: &Defaults) -> Vec<usize> {
+        let choices = self
+            .machines
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.eligible(needs) && m.issue.is_none() && (kind != Kind::Agent || m.readiness.usable()))
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
         let mut extra = vec![0u32; self.machines.len()];
         let mut lanes = Vec::new();
         while lanes.len() < n {
-            let best = self
-                .machines
-                .iter()
-                .enumerate()
-                .filter(|(i, m)| m.eligible(needs) && m.used(kind) + extra[*i] < m.cap(kind, d))
-                .filter(|(_, m)| kind != Kind::Agent || m.readiness.usable())
-                .map(|(i, m)| (i, if kind == Kind::Agent { m.readiness.rank() } else { 0 }, m.score(kind, d, extra[i])))
-                .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
-            let Some((i, _, _)) = best else { break };
+            let Some(i) = self.best(&choices, kind, d, &extra) else { break };
             extra[i] += 1;
             lanes.push(i);
         }
         lanes
-    }
-
-    fn why_full(&self, kind: Kind, needs: &[String], d: &Defaults) -> String {
-        let what = match kind {
-            Kind::Agent => "agents",
-            Kind::Job => "jobs",
-        };
-        let rows: Vec<String> = self
-            .machines
-            .iter()
-            .map(|m| {
-                let state = match () {
-                    _ if m.conf.disabled => "disabled".to_string(),
-                    _ if !m.reachable() => m.state.clone(),
-                    _ if !needs.iter().all(|t| m.conf.tags.contains(t)) => "lacks a tag".into(),
-                    _ if kind == Kind::Agent && !m.readiness.usable() => m.readiness.label().into(),
-                    _ => format!("{what} {}/{}", m.used(kind), m.cap(kind, d)),
-                };
-                format!("{} {state}", m.name)
-            })
-            .collect();
-        format!(
-            "no machine has room ({}). Free some (herdr-pool ls; herdr-pool rm <job>), raise max_{what} in the config, or wait with --wait-slot",
-            rows.join(", ")
-        )
     }
 }
 
@@ -303,8 +302,7 @@ impl Machine {
     }
 
     /// Lower is better: how full it is against its cap, how busy its CPUs and
-    /// memory are, favouring this machine a little (nothing to copy) and
-    /// following the configured weight.
+    /// memory are, remaining room and the configured weight.
     pub fn score(&self, kind: Kind, d: &Defaults, extra: u32) -> f64 {
         let cpu = self.load.as_ref().map_or(0.5, |l| l.load1 / f64::from(l.ncpu.max(1)));
         let mem = self.load.as_ref().map_or(0.5, |l| f64::from(100 - l.mem_free.min(100)) / 100.0);
@@ -313,8 +311,10 @@ impl Machine {
             Kind::Agent => fill + 0.5 * cpu + 0.3 * mem,
             Kind::Job => cpu + 0.5 * fill + 0.3 * mem,
         };
-        let raw = if self.on.is_none() { (raw - 0.05).max(0.0) } else { raw };
-        raw / self.conf.weight.unwrap_or(1.0).max(0.01)
+        // A busy initiating laptop has no automatic head start. Prefer
+        // more remaining slots at similar loads, without changing any cap.
+        let spare = self.cap(kind, d).saturating_sub(self.used(kind) + extra).max(1);
+        (raw + 0.1 / f64::from(spare)) / self.conf.weight.unwrap_or(1.0).max(0.01)
     }
 
     pub fn root(&self) -> &str {
@@ -332,8 +332,7 @@ Linux) echo "$(nproc) $(cut -d' ' -f1 /proc/loadavg) $(awk '/^MemTotal/{t=$2}/^M
 esac"#;
 
 fn probe(on: Option<&str>) -> Option<Load> {
-    let mut hc = Hc::connect().ok()?;
-    load(&mut hc, on, 15.0)
+    Hc::probe(std::time::Duration::from_secs(2), |hc| load(hc, on, 1.5)).flatten()
 }
 
 fn load(hc: &mut Hc, on: Option<&str>, timeout: f64) -> Option<Load> {
@@ -466,6 +465,7 @@ mod tests {
             load,
             readiness: Readiness::Unknown,
             launch_env: None,
+            issue: None,
             agents,
             jobs,
         }
@@ -506,6 +506,78 @@ mod tests {
         w.machines[0].agents += 1;
         let problem = w.pick(Kind::Agent, &[], &d).unwrap_err();
         assert!(problem.msg.contains("local agents 8/8") && problem.msg.contains("studio template missing"));
+    }
+
+    #[test]
+    fn provider_permission_is_for_one_native_agent_on_one_host() {
+        use agent::Method::{Provider, Subscription, Unknown};
+        let mut local = machine("local", true, 7, 0, Some(Load { ncpu: 4, load1: 8., mem_free: 8, ..Load::default() }));
+        local.readiness = Readiness::Ready(Subscription);
+        local.conf.allow_provider_agents = vec!["codex".into()];
+        let mut studio = machine("studio", false, 0, 0, Some(Load { ncpu: 16, load1: 1., mem_free: 80, ..Load::default() }));
+        studio.readiness = Readiness::Ready(Provider);
+        studio.conf.tags = vec!["fast".into()];
+        studio.conf.allow_provider_agents = vec!["claude".into()];
+        let mut w = world(vec![local, studio]);
+        let d = Defaults::default();
+        let tagged = ["fast".into()];
+        let codex = |w: &World| w.decision(Kind::Agent, &tagged, &d, Some("codex"));
+        let claude = |w: &World| w.decision(Kind::Agent, &[], &d, Some("claude"));
+        assert_eq!(claude(&w).pick, Some(0), "busy subscription beats allowed API");
+        let refused = codex(&w);
+        assert_eq!(refused.pick, None);
+        assert!(!refused.waitable && refused.reason.contains("allow_provider_agents = [\"codex\"] under [machine.studio]"));
+        assert_eq!(w.placement(Kind::Agent, &tagged, &d, Some("codex"), Some(1)).pick, Some(1));
+        w.machines[0].readiness = Readiness::Ready(Unknown);
+        assert_eq!(claude(&w).pick, Some(0));
+        assert!(claude(&w).reason.contains("signed in · method unknown"));
+        w.machines[0].readiness = Readiness::Unknown;
+        assert_eq!(claude(&w).pick, Some(1));
+        assert!(claude(&w).reason.contains("charges may apply"));
+        assert!(claude(&w).reasons[0].contains("unverified"));
+        w.machines[0].readiness = Readiness::Ready(Provider);
+        w.machines[0].conf.disabled = true;
+        assert_eq!(codex(&w).pick, Some(1), "same method on an excluded caller");
+        w.machines[1].agents = 8;
+        assert!(codex(&w).waitable && codex(&w).pick.is_none());
+    }
+
+    #[test]
+    fn a_pin_overrides_participation_only() {
+        let mut local = machine("local", true, 0, 0, None);
+        local.conf.disabled = true;
+        let mut w = world(vec![local, machine("mini", false, 0, 0, None)]);
+        let d = Defaults::default();
+        let here = |w: &World| w.placement(Kind::Agent, &[], &d, Some("claude"), Some(0));
+        assert_eq!(here(&w).pick, Some(0));
+        assert_eq!(w.placement(Kind::Agent, &["gpu".into()], &d, Some("claude"), Some(0)).pick, None);
+        w.machines[0].readiness = Readiness::SignedOut;
+        assert!(!here(&w).waitable && here(&w).pick.is_none());
+        w.machines[0].readiness = Readiness::Ready(agent::Method::Subscription);
+        w.machines[0].conf.max_agents = Some(0);
+        assert!(!here(&w).waitable && here(&w).pick.is_none());
+        w.machines[0].conf.max_agents = Some(1);
+        w.machines[0].agents = 1;
+        assert!(here(&w).waitable && here(&w).pick.is_none());
+    }
+
+    #[test]
+    fn room_and_memory_break_ties_without_lowering_a_limit() {
+        let even = Load { ncpu: 8, load1: 1., mem_free: 40, ..Load::default() };
+        let mut w = world(vec![machine("local", true, 0, 0, Some(even.clone())), machine("mini", false, 0, 0, Some(even))]);
+        let d = Defaults::default();
+        w.machines[1].conf.max_jobs = Some(3);
+        assert_eq!(w.pick(Kind::Job, &[], &d).unwrap(), 1);
+        w.machines[0].load.as_mut().unwrap().mem_free = 8;
+        w.machines[1].jobs = 2;
+        let choice = w.decision(Kind::Job, &[], &d, None);
+        assert_eq!(choice.pick, Some(1));
+        assert!(choice.reason.contains("local is busy"));
+        assert_eq!(w.spread(Kind::Job, &[], 6, &d), [1, 0, 0]);
+        assert!(w.worker_decision(&[], &d, &[true, false]).pick.is_none());
+        assert_eq!(w.worker_decision(&[], &d, &[false, true]).pick, Some(1));
+        w.machines[1].issue = Some("slot check unavailable".into());
+        assert!(w.worker_decision(&[], &d, &[true, true]).pick.is_none());
     }
 
     #[test]

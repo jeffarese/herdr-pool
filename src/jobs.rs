@@ -9,8 +9,10 @@ use crate::error::{Error, Result};
 use crate::git::{Repo, Snap};
 use crate::hc::{self, Hc};
 use crate::out;
-use crate::pool::agent::{Agent, Readiness};
+use crate::pool::agent::{Agent, Method, Readiness};
+use crate::pool::reservation::Slot;
 use crate::pool::{self, Kind, World, BASE, JOB, KIND, PROBE_LABEL, TREE};
+use crate::signal;
 use crate::state::now_ms;
 use crate::sync::{self, Lease, Outcome, Setup, Then};
 use crate::ui::{self, Tone};
@@ -51,10 +53,11 @@ pub fn run(argv: &[String]) -> Result<i32> {
         return Ok(if a.flag("help") { 0 } else { 2 });
     }
     let cfg = config::load()?;
-    let mut hc = Hc::connect()?;
-    let mut world = World::discover(&mut hc, &cfg)?;
+    signal::install();
+    let mut world = World::for_placement(&cfg)?;
     // Each template's name and the command it runs.
-    let templates: Vec<(String, String)> = hc.call("templates.list", json!({}))?["templates"]
+    let templates: Vec<(String, String)> = Hc::probe(Duration::from_secs(3), |hc| hc.call("templates.list", json!({})))
+        .ok_or("template check timed out")??["templates"]
         .as_array()
         .into_iter()
         .flatten()
@@ -101,7 +104,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
         None
     };
     let mut route = Route { kind, needs: a.list("needs"), on, wait_slot, agent: agent.as_ref(), slow_paths: HashSet::new() };
-    let first = route.place(&mut hc, &mut world, &cfg, true)?;
+    let mut first = Some(route.place(&mut world, &cfg)?);
     let snap = match &repo {
         Some(r) => {
             let s = ui::spin("Taking a snapshot of your work tree");
@@ -112,13 +115,27 @@ pub fn run(argv: &[String]) -> Result<i32> {
         }
         None => None,
     };
-    let mut taken = taken_names(&mut hc, &world);
-    let mut started = Vec::new();
+    let mut taken = taken_names(&world);
+    let mut hc = Hc::connect()?;
+    let mut started: Vec<Started> = Vec::new();
     for n in 1..=count {
+        let partial = |mut e: Error| {
+            if !started.is_empty() {
+                let jobs = started.iter().map(|j| format!("{} on {} ({})", j.job, j.machine, j.address)).collect::<Vec<_>>();
+                e.msg += &format!("\nAlready started: {}. Check herdr-pool ls before retrying.", jobs.join(", "));
+            }
+            e
+        };
         let wanted = if count == 1 { stem.clone() } else { format!("{stem}-{n}") };
         let job = unique(&wanted, &taken);
         taken.insert(job.clone());
-        let i = if n == 1 { first } else { route.place(&mut hc, &mut world, &cfg, false)? };
+        let (i, slot) = match first.take() {
+            Some(first) => first,
+            None => {
+                world = World::for_placement(&cfg).map_err(partial)?;
+                route.place(&mut world, &cfg).map_err(partial)?
+            }
+        };
         let launch = Launch {
             job: &job,
             kind,
@@ -133,11 +150,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
             keep: a.flag("keep"),
             outlive: a.flag("outlive"),
         };
-        let done = launch.start(&mut hc, &world, i, &cfg)?;
-        match kind {
-            Kind::Agent => world.machines[i].agents += 1,
-            Kind::Job => world.machines[i].jobs += 1,
-        }
+        let done = launch.start(&mut hc, &world, i, &cfg, slot).map_err(partial)?;
         match (a.flag("json"), ui::pretty()) {
             (true, _) => {}
             (false, true) => done.card(kind),
@@ -164,17 +177,26 @@ struct Route<'a> {
 impl Route<'_> {
     /// Capacity may change while we wait. A missing executable or login
     /// won't be fixed by a free slot, so report those before starting a wait.
-    fn place(&mut self, hc: &mut Hc, world: &mut World, cfg: &Config, mut fresh: bool) -> Result<usize> {
+    fn place(&mut self, world: &mut World, cfg: &Config) -> Result<(usize, Slot)> {
         let began = Instant::now();
         let mut waiting: Option<ui::Spin> = None;
+        let native = self.agent.filter(|a| a.has_login()).map(Agent::name);
         loop {
+            if signal::stopped() {
+                return Err(Error::cancelled());
+            }
             let pin = self.on.map(|name| world.find(name)).transpose()?;
             if let Some(i) = pin {
                 let m = &world.machines[i];
                 if !m.reachable() {
                     fail!("{} is {}{}", m.name, m.state, m.why.as_ref().map(|w| format!(": {w}")).unwrap_or_default());
                 }
+                if !self.needs.iter().all(|t| m.conf.tags.contains(t)) {
+                    fail!("{} needs {} to match --needs", m.name, self.needs.join(", "));
+                }
             }
+            let pinned = pin.map(|i| world.machines[i].name.clone());
+            let candidate = |m: &pool::Machine| pinned.as_ref().map_or_else(|| m.eligible(&self.needs), |name| m.name == *name);
             if let Some(agent) = self.agent {
                 let s = waiting.is_none().then(|| ui::spin(format!("Checking {} on the pool", agent.name())));
                 let checked = world.probe_agent(agent, &self.needs, pin, &self.slow_paths);
@@ -194,66 +216,85 @@ impl Route<'_> {
                         }
                     }
                 }
-            } else if fresh && pin.is_none() {
+                world.refresh_capacity(candidate);
+            } else if pin.is_none() {
                 let s = waiting.is_none().then(|| ui::spin("Looking for room"));
-                world.probe(|m| m.eligible(&self.needs));
+                world.probe(candidate);
                 if let Some(s) = s {
                     s.clear();
                 }
+            } else {
+                world.refresh_capacity(candidate);
             }
-            if let Some(i) = pin {
-                self.explain(world, i);
-                return Ok(i);
-            }
-            let err = match world.pick(self.kind, &self.needs, &cfg.defaults) {
-                Ok(i) => {
+            // Only rerank before any work is sent. A lost race has updated
+            // the live count (or marked the slot check unavailable).
+            let decision = loop {
+                if signal::stopped() {
+                    return Err(Error::cancelled());
+                }
+                let decision = world.placement(self.kind, &self.needs, &cfg.defaults, native, pin);
+                let Some(i) = decision.pick else { break decision };
+                if let Some(slot) = world.machines[i].reserve(self.kind, &cfg.defaults) {
                     if let Some(s) = waiting.take() {
                         s.ok(format!("Room on {}", world.machines[i].name));
                     }
-                    self.explain(world, i);
-                    return Ok(i);
+                    self.explain(world, i, &decision);
+                    return Ok((i, slot));
                 }
-                Err(e) => e,
             };
             let left = self.wait_slot.unwrap_or_default().saturating_sub(began.elapsed());
-            let can_wait = self.agent.is_none() || world.machines.iter().any(|m| {
-                m.eligible(&self.needs) && m.readiness.usable() && m.cap(self.kind, &cfg.defaults) > 0
-            });
-            if left.is_zero() || !can_wait {
-                return Err(err);
+            if left.is_zero() || !decision.waitable {
+                let mut reason = decision.reason;
+                if decision.waitable {
+                    if let Some(duration) = self.wait_slot {
+                        reason += &format!("\nNo slot opened within {}s. Check running work with herdr-pool ls.", duration.as_secs_f64());
+                    } else {
+                        reason += "\nCheck running work with herdr-pool ls, or wait with --wait-slot.";
+                    }
+                }
+                return Err(Error::new(reason));
             }
             if waiting.is_none() {
-                waiting = Some(ui::spin(format!("Waiting for room: {err}")));
+                waiting = Some(ui::spin(format!("Waiting for room · {}", decision.reason.lines().next().unwrap_or_default())));
             }
-            std::thread::sleep(left.min(Duration::from_secs(10)));
-            *world = World::discover(hc, cfg)?;
-            fresh = true;
+            std::thread::sleep(left.min(Duration::from_millis(350)));
+            *world = World::for_placement(cfg)?;
         }
     }
 
-    fn explain(&self, world: &World, selected: usize) {
-        let Some(agent) = self.agent.filter(|a| a.has_login()) else { return };
+    fn explain(&self, world: &World, selected: usize, decision: &pool::Decision) {
         let m = &world.machines[selected];
-        if m.readiness == Readiness::TimedOut {
-            let msg = format!("{} login check timed out on {} · starting unverified", agent.name(), m.name);
-            if ui::live() {
-                ui::step(Tone::Warn, &msg, &[]);
-            } else {
+        let Some(agent) = self.agent.filter(|a| a.has_login()) else {
+            if ui::live() && self.on.is_none() {
+                ui::step(Tone::Good, &ui::fit(&decision.reason, ui::columns().saturating_sub(4)), &[]);
+            }
+            return;
+        };
+        let provider = m.readiness == Readiness::Ready(Method::Provider);
+        let msg = if m.readiness == Readiness::TimedOut {
+            format!("{} login check timed out on {} · starting unverified", agent.name(), m.name)
+        } else {
+            format!("{} on {} · {}", agent.name(), m.name, m.login_reason())
+        };
+        if !ui::live() {
+            if self.on.is_some() || provider || m.readiness == Readiness::TimedOut {
                 eprintln!("herdr-pool: {msg}");
             }
             return;
         }
-        if !ui::live() || self.on.is_some() {
-            return;
+        let width = ui::columns().saturating_sub(4);
+        let mut reasons = Vec::new();
+        if self.on.is_none() {
+            for (i, other) in world.machines.iter().enumerate().filter(|(i, o)| *i != selected && o.eligible(&self.needs)) {
+                let blocked = other.readiness == Readiness::Ready(Method::Provider) && !world.provider_allowed(other, agent.name());
+                let skipped = !other.readiness.usable() || other.readiness == Readiness::TimedOut || other.issue.is_some() || blocked;
+                if skipped && other.readiness != Readiness::SlowPath {
+                    reasons.push(ui::dim(ui::fit(&format!("{} · {}", other.name, decision.reasons[i]), width)));
+                }
+            }
         }
-        let mut reasons = vec![format!("{} {} on {}", agent.name(), m.readiness.label(), m.name)];
-        for other in world.machines.iter().filter(|o| {
-            o.eligible(&self.needs) && !matches!(o.readiness, Readiness::Ready(_) | Readiness::Unknown | Readiness::SlowPath)
-        }) {
-            reasons.push(format!("{} {}", other.name, other.readiness.label()));
-        }
-        let tone = if m.readiness.verified() { Tone::Good } else { Tone::Warn };
-        ui::step(tone, &ui::fit(&reasons.join(" · "), ui::columns().saturating_sub(4)), &[]);
+        let tone = if m.readiness.verified() && !provider { Tone::Good } else { Tone::Warn };
+        ui::step(tone, &ui::fit(&msg, width), &reasons);
     }
 }
 
@@ -284,9 +325,13 @@ struct Started {
 }
 
 impl Launch<'_> {
-    fn start(&self, hc: &mut Hc, world: &World, i: usize, cfg: &Config) -> Result<Started> {
+    fn start(&self, hc: &mut Hc, world: &World, i: usize, cfg: &Config, mut claim: Slot) -> Result<Started> {
+        claim.check()?;
         let m = &world.machines[i];
-        let terminal_env = m.launch_env.clone().unwrap_or_else(|| pool::env_for(hc, m));
+        let terminal_env = match &m.launch_env {
+            Some(env) => env.clone(),
+            None => claim.prepare(|line| Ok(pool::env_for(line, m)))?,
+        };
         let mut env = terminal_env.clone();
         env.retain(|key, _| key == "PATH");
         let claude = self.agent.filter(|a| a.name() == "claude");
@@ -295,6 +340,7 @@ impl Launch<'_> {
         let mut tree = None;
         let mut cwd = self.cwd.clone();
         if let (Some(repo), Some(snap)) = (self.repo, self.snap) {
+            claim.check()?;
             repo.pin(self.job, &snap.sha)?;
             let lease = Lease {
                 job: self.job.into(),
@@ -306,15 +352,17 @@ impl Launch<'_> {
                 pulled: None,
             };
             let s = ui::spin(format!("Sending the snapshot to {}", m.name));
-            let prepared = sync::ship(hc, m, repo, self.job, &snap.sha, &env).and_then(|sent| {
+            let prepared = claim.prepare(|line| sync::ship(line, m, repo, self.job, &snap.sha, &env)).and_then(|sent| {
                 match (m.on.is_some(), sent) {
                     (false, _) => s.clear(),
                     (true, 0) => s.ok(format!("{} has the snapshot already", m.name)),
                     (true, n) => s.ok(format!("Sent the snapshot to {}  {}", m.name, ui::dim(out::bytes(n)))),
                 }
                 let s = ui::spin(format!("Getting a work tree on {}", m.name));
+                claim.check()?;
                 let slot = sync::take(hc, m, &repo.key, &lease)?;
-                match self.prepare(hc, m, repo, snap, slot, cfg, &env, s) {
+                let prepared = claim.prepare(|line| self.prepare(line, m, repo, snap, slot, cfg, &env, s, &claim));
+                match prepared {
                     Ok(dir) => Ok((slot, dir)),
                     Err(e) => {
                         let _ = sync::release(hc, m, &repo.key, slot, self.job);
@@ -330,7 +378,9 @@ impl Launch<'_> {
                         ui::done(&format!("Claude Code on {} trusts this repository's trees now", m.name))
                     }
                     Ok(_) => {}
-                    Err(e) if ui::live() => ui::step(Tone::Warn, &format!("Couldn't tell Claude Code on {} to trust the tree: {e}", m.name), &[]),
+                    Err(e) if ui::live() => {
+                        ui::step(Tone::Warn, &format!("Couldn't tell Claude Code on {} to trust the tree: {e}", m.name), &[])
+                    }
                     Err(_) => {}
                 }
             }
@@ -356,26 +406,26 @@ impl Launch<'_> {
         if let Some(caller) = hc::caller() {
             params["caller"] = caller.into();
         }
-        let s = ui::spin(format!("Starting {} on {}", self.job, m.name));
-        let r = match hc.call("terminal.run", params) {
-            Ok(r) => {
-                s.clear();
-                r
-            }
-            Err(e) => {
-                // Without a terminal the error says it all, once.
-                match ui::live() {
-                    true => s.fail(format!("{} didn't start on {}", self.job, m.name)),
-                    false => s.clear(),
-                }
-                if let (Some(repo), Some((key, slot, _))) = (self.repo, &tree) {
-                    let _ = sync::release(hc, m, key, *slot, self.job);
-                    repo.unpin(self.job);
-                }
-                return Err(Error::from(e).context(&format!("starting {} on {}", self.job, m.name)));
+        let undo = |hc: &mut Hc| {
+            if let (Some(repo), Some((key, slot, _))) = (self.repo, &tree) {
+                let _ = sync::release(hc, m, key, *slot, self.job);
+                repo.unpin(self.job);
             }
         };
-        let local = r["address"].as_str().unwrap_or_default().to_string();
+        let s = ui::spin(format!("Starting {} on {}", self.job, m.name));
+        let launched = claim.launch(params);
+        s.clear();
+        let launched = match launched {
+            Ok(r) => r,
+            Err(_) if claim.is_uncertain() => {
+                fail!("{} on {} may have started. Check herdr-pool ls --all before retrying", self.job, m.name);
+            }
+            Err(e) => {
+                undo(hc);
+                return Err(e.context(&format!("starting {} on {}", self.job, m.name)));
+            }
+        };
+        let local = launched.address;
         let address = match (&m.on, local.contains('/')) {
             (Some(on), false) => format!("{on}/{local}"),
             _ => local.clone(),
@@ -389,7 +439,7 @@ impl Launch<'_> {
         }
         // Claude Code didn't take its task: if it is asking about trust after
         // all (its config was reset), the next run looks again.
-        if claude.is_some() && r["first_message"]["sent"] == false {
+        if claude.is_some() && launched.first_message["sent"] == false {
             if let Some(repo) = self.repo {
                 crate::trust::forget(m, &repo.key);
             }
@@ -402,7 +452,7 @@ impl Launch<'_> {
             base: self.snap.map(|s| s.sha.clone()),
             dirty: self.snap.is_some_and(|s| s.dirty),
             reply,
-            first_message: r["first_message"].clone(),
+            first_message: launched.first_message,
         })
     }
 
@@ -418,9 +468,11 @@ impl Launch<'_> {
         cfg: &Config,
         env: &hc::Env,
         spin: ui::Spin,
+        claim: &Slot,
     ) -> Result<String> {
         let branch = (self.kind == Kind::Agent).then(|| format!("pool/{}", self.job));
         let dir = sync::checkout(hc, m, &repo.key, slot, &snap.sha, branch.as_deref(), self.fresh, self.job, env)?;
+        claim.check()?;
         spin.ok(format!("Work tree {}#{slot} on {}", repo.key, m.name));
         if self.setup {
             if let Some((cmd, files)) = setup_for(cfg, repo, &snap.sha) {
@@ -586,7 +638,7 @@ fn unique(wanted: &str, taken: &HashSet<String>) -> String {
 
 /// Names in use: live terminals' names, past pool jobs hc still lists, and
 /// jobs that still hold a tree anywhere.
-fn taken_names(hc: &mut Hc, world: &World) -> HashSet<String> {
+fn taken_names(world: &World) -> HashSet<String> {
     let mut taken = HashSet::new();
     for t in &world.terminals {
         if let Some(n) = t["name"].as_str().filter(|_| pool::is_live(t)) {
@@ -596,11 +648,19 @@ fn taken_names(hc: &mut Hc, world: &World) -> HashSet<String> {
             taken.insert(j.to_string());
         }
     }
-    for m in world.machines.iter().filter(|m| m.reachable()) {
-        if let Ok((doc, _)) = sync::leases(hc, m) {
-            taken.extend(doc.trees.values().flat_map(|s| s.values()).flatten().map(|l| l.job.clone()));
+    std::thread::scope(|s| {
+        let lines: Vec<_> = world
+            .machines
+            .iter()
+            .filter(|m| m.reachable() && m.issue.is_none())
+            .map(|m| s.spawn(move || Hc::probe(Duration::from_secs(2), |hc| sync::leases(hc, m).ok()).flatten()))
+            .collect();
+        for line in lines {
+            if let Ok(Some((doc, _))) = line.join() {
+                taken.extend(doc.trees.values().flat_map(|s| s.values()).flatten().map(|l| l.job.clone()));
+            }
         }
-    }
+    });
     taken
 }
 
@@ -798,7 +858,7 @@ fn ls_pretty(json_rows: &[Value], rows: &[Vec<String>], all: bool) {
     println!(
         "{}",
         ui::dim(format!(
-            "  {live} live {} hc attach <address> to watch one {} herdr-pool pull <job> brings its work",
+            "  {live} live {} hc attach <address> to watch {} herdr-pool pull <job> for changes",
             ui::g().sep,
             ui::g().sep
         ))

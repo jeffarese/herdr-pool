@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+"""cargo build --locked && python3 tests/capacity.py [race|cancel|lanes|faults|routing|manual|late]
+
+Two independent hc callers both reach a single worker. Reuse exec.py's
+disposable cores, fixture repository and clean environments. No ssh, live
+logins or host load assumptions. Pipes synchronize competing operations.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import runpy
+import select
+import signal
+import subprocess as sp
+import sys
+import tempfile
+import threading
+import time
+
+fixtures = runpy.run_path(str(Path(__file__).with_name("exec.py")))
+script = fixtures["script"]
+SLOTS = "herdr-pool-slots"
+HOLD = 'echo ready > "$HOME/ready"; read -r line < "$HOME/gate"'
+CONFIG = """[defaults]
+max_agents = 1
+max_jobs = 1
+[machine.mini]
+tags = ["fast"]
+"""
+
+
+# Keep real target persistence, transport and launches. Control load or
+# corrupt exactly one class of response. Never inspect a login result.
+RELAY = r"""
+import base64, json, os, subprocess, sys, time
+from pathlib import Path
+mode = os.environ["MODE"]
+home = Path(os.environ["HOME"])
+
+def event(text):
+    with (home / "observe").open("w") as f:
+        print(text, file=f)
+
+def reply(result):
+    print(json.dumps({"id": r["id"], "result": result}), flush=True)
+
+with subprocess.Popen(["hc", "connect"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as hc:
+    for line in sys.stdin.buffer:
+        r = json.loads(line)
+        method, p = r["method"], r["params"]
+        on = p.get("on", "local")
+        slots = method == "doc.set" and p["name"] == "herdr-pool-slots"
+        launch = method == "terminal.run" and "herdr-pool" in p["labels"]
+        if method == "machine.exec" and b"kern.memorystatus_level" in line:
+            if mode == "slow" and on == "mini":
+                sys.stdin.read()
+                sys.exit(1)
+            load = b"2 5.2 7\n" if on == "local" else b"12 0.6 80\n"
+            reply({"code": 0, "stdout": base64.b64encode(load).decode()})
+            continue
+        if mode == "advanced" and method == "machine.exec" and p["argv"] == ["/bin/date", "+%s"]:
+            reply({"code": 0, "stdout": base64.b64encode(str(int(time.time()) + 120).encode()).decode()})
+            continue
+        if mode == "conflict" and slots and not (home / "conflict").exists():
+            (home / "conflict").touch()
+            print(json.dumps({"id": r["id"], "error": {"data": {"kind": "conflict"}}}), flush=True)
+            continue
+        if mode == "refused" and launch:
+            print(json.dumps({"id": r["id"], "error": {"message": "refused", "data": {"kind": "spawn_failed"}}}), flush=True)
+            continue
+        hc.stdin.write(line)
+        hc.stdin.flush()
+        for data in hc.stdout:
+            response = json.loads(data)
+            if response.get("id") != r["id"]:
+                continue
+            if mode == "late" and launch and "result" in response:
+                sys.stdin.read()
+                sys.exit(0)
+            if (mode == "lost" and launch and on == "mini") or (mode == "lost-slot" and slots):
+                sys.exit(0)
+            if mode == "renew" and slots and p["value"]["claims"]:
+                event(next(iter(p["value"]["claims"].values()))["until"])
+            if mode == "wait" and method == "terminal.list" and p.get("all"):
+                event("discovered")
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+            break
+"""
+
+
+@contextmanager
+def pipe(path):
+    os.mkfifo(path)
+    fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+        path.unlink()
+
+
+def event(fd, timeout=12):
+    assert select.select([fd], [], [], timeout)[0], "no event before deadline"
+    return os.read(fd, 4096).strip()
+
+
+class Pool(fixtures["Lab"]):
+    def config_for_both(self, text=CONFIG):
+        for caller in ("laptop", "studio"):
+            (self.base / caller / ".config/herdr-pool/config.toml").write_text(text)
+
+    def call(self, method, host="mini", **params):
+        with sp.Popen(["hc", "connect"], stdin=sp.PIPE, stdout=sp.PIPE, cwd=self.base, env=self.env[host]) as hc:
+            hc.stdin.write(json.dumps(dict(id=1, jsonrpc="2.0", method=method, params=params)).encode() + b"\n")
+            hc.stdin.flush()
+            assert select.select([hc.stdout], [], [], 5)[0]
+            response = json.loads(hc.stdout.readline())
+            assert "result" in response, response
+            return response["result"]
+
+    def claims(self, host="mini"):
+        return (self.call("doc.get", host, name=SLOTS)["value"] or {}).get("claims", {})
+
+    @contextmanager
+    def gates(self, host="mini"):
+        home = self.base / host
+        with pipe(home / "ready") as ready, pipe(home / "gate") as gate:
+            yield ready, gate
+
+    @contextmanager
+    def process(self, *args, host="laptop", extra=None, cwd=None):
+        with sp.Popen(["herdr-pool", *args], env={**self.env[host], **(extra or {})},
+                      cwd=cwd or self.repo, stdout=sp.PIPE, stderr=sp.PIPE) as p:
+            try:
+                yield p
+            finally:
+                if p.poll() is None:
+                    p.terminate()
+                    try:
+                        p.communicate(timeout=6)
+                    except sp.TimeoutExpired:
+                        p.kill()
+                        p.communicate()
+
+    def cancel(self):
+        for host, target in [("mini", "mini"), ("laptop", "local")]:
+            home = self.base / host
+            setup = HOLD + '; echo late > "$HOME/late"'
+            (self.repo / ".herdr-pool.toml").write_text("setup = " + json.dumps(setup) + "\n")
+            with self.gates(host) as (ready, gate):
+                with self.process("run", "--on", target, "--name", "cancel", "sh", "-c", "touch $HOME/launched") as p:
+                    assert event(ready) == b"ready"
+                    assert len(self.claims(host)) == 1
+                    full = self.run("herdr-pool", "run", "--on", target, "--cwd", self.base, "true", code=1)
+                    assert b"jobs 1/1" in full.stderr
+                    p.send_signal(signal.SIGTERM)
+                    out, err = p.communicate(timeout=6)
+                    assert p.returncode == 130, (out, err)
+                    os.write(gate, b"release\n")
+            # An interrupted setup must not continue writing to a reused tree.
+            assert not self.claims(host)
+            assert not self.run("git", "for-each-ref", "refs/herdr-pool").stdout
+            self.run("herdr-pool", "run", "--on", target, "--no-setup", "--name", "retry", "true")
+            self.run("herdr-pool", "rm", "--force", "retry")
+            assert not (home / "late").exists() and not (home / "launched").exists(), host
+            print(f"ok  {target} interrupted setup, no late write or launch, tree and slot reused", flush=True)
+
+        # Simulate a replaced claim during a blocked install. The next
+        # heartbeat must cancel setup without erasing someone else's slot.
+        with self.gates() as (ready, gate):
+            with self.process("run", "--on", "mini", "--name", "lost", "sh", "-c", "touch $HOME/launched") as p:
+                assert event(ready) == b"ready"
+                doc = self.call("doc.get", name=SLOTS)
+                replacement = {"other": next(iter(doc["value"]["claims"].values()))}
+                self.call("doc.set", name=SLOTS, value={"claims": replacement}, version=doc["version"])
+                out, err = p.communicate(timeout=12)
+                assert p.returncode == 1 and b"lost the reserved slot" in err, (out, err)
+                os.write(gate, b"release\n")
+        assert self.claims() == replacement
+        assert not (self.base / "mini/late").exists() and not (self.base / "mini/launched").exists()
+        print("ok  lost lease stopped setup, replacement unaffected", flush=True)
+
+        # A foreground local command has no terminal to count. Its parent
+        # must retain the slot until the child exits, including on Ctrl-C.
+        with self.gates("laptop") as (ready, _):
+            with self.process("exec", "--", "sh", "-c", HOLD, cwd=self.base) as p:
+                assert event(ready) == b"ready"
+                self.run("herdr-pool", "run", "--here", "true", code=1)
+                p.send_signal(signal.SIGINT)
+                p.communicate(timeout=5)
+                assert p.returncode == 130
+        assert not self.claims("laptop")
+        self.run("herdr-pool", "exec", "--", "true", cwd=self.base)
+        print("ok  local foreground slot held through interruption, then released", flush=True)
+
+    def race(self):
+        def start(caller):
+            sync.wait(timeout=5)
+            return sp.run(["herdr-pool", "run", "--on", "mini", "--name", caller, "sh", "-c", HOLD],
+                          env=self.env[caller], cwd=self.base, capture_output=True, timeout=15)
+
+        with self.gates() as (ready, gate):
+            sync = threading.Barrier(2)
+            with ThreadPoolExecutor(max_workers=2) as threads:
+                race = list(threads.map(start, ("laptop", "studio")))
+            won, lost = sorted(race, key=lambda p: p.returncode)
+            assert won.returncode == 0 and lost.returncode == 1 and b"mini jobs 1/1" in lost.stderr, race
+            assert event(ready) == b"ready"
+            assert not self.claims(), "a live detached job has taken over the slot"
+            assert len(self.call("terminal.list")["terminals"]) == 1
+            self.run("herdr-pool", "run", "--on", "mini", "--wait-slot=0.25", "true", cwd=self.base, code=1)
+            os.write(gate, b"done\n")
+            self.run("herdr-pool", "wait", won.args[5], "--timeout", "8")
+            self.run("herdr-pool", "rm", won.args[5])
+            failed = self.run("herdr-pool", "run", "--name", "batch", "--count", "2", "--on", "mini",
+                              "sh", "-c", HOLD, cwd=self.base, code=1)
+            assert b"Already started: batch-1" in failed.stderr and b"mini jobs 1/1" in failed.stderr, failed
+            assert event(ready) == b"ready"
+            os.write(gate, b"done\n")
+            self.run("herdr-pool", "wait", "batch-1", "--timeout", "8")
+            self.run("herdr-pool", "rm", "batch-1")
+        print("ok  two callers, one pinned no-tree job, bounded wait and partial count", flush=True)
+
+    def relay(self, mode):
+        path = self.base / "relay"
+        if not path.exists():
+            script(path, f"#!{sys.executable}\n" + RELAY)
+        return {"HERDR_POOL_HC": str(path), "MODE": mode}
+
+    def lanes(self):
+        # One lane owns the last slot across setup and all three shards.
+        # Observe a real refresh, then compete for that same slot from a
+        # different hc core. Nothing should run locally without permission.
+        self.config_for_both("[defaults]\nlocal = false\nmax_jobs = 1\n")
+        setup = HOLD + '; echo installed >> "$HOME/setups"'
+        (self.repo / ".herdr-pool.toml").write_text("setup = " + json.dumps(setup) + "\n")
+        command = 'echo {shard}/{total} >> "$HOME/shards"; if test {shard} = 1; then ' + HOLD + '; fi'
+        with self.gates() as (ready, gate), pipe(self.base / "laptop/observe") as renew:
+            with self.process("test", "--shards", "3", "--", command, extra=self.relay("renew")) as lanes:
+                initial = int(event(renew))
+                assert event(ready) == b"ready"
+                assert int(event(renew)) > initial, "setup must renew its slot"
+                assert len(self.claims()) == 1
+                for args in [("run", "--on", "mini", "true"), ("test", "--each", "--", "true"),
+                             ("exec", "--", "true"), ("exec", "--check")]:
+                    blocked = self.run("herdr-pool", *args, host="studio", code=1)
+                    assert b"mini jobs 1/1" in blocked.stderr, blocked
+                assert not (self.base / "mini/shards").exists()
+                os.write(gate, b"start\n")
+                assert event(ready) == b"ready"
+                # A lane and its live terminal count only once.
+                self.config_for_both("[defaults]\nlocal = false\nmax_jobs = 2\n")
+                self.run("herdr-pool", "exec", "--check", host="studio")
+                self.config_for_both("[defaults]\nlocal = false\nmax_jobs = 1\n")
+                with pipe(self.base / "studio/observe") as checked:
+                    with self.process("run", "--wait-slot=15", "--name", "next", "--on", "mini", "true",
+                                      host="studio", cwd=self.base, extra=self.relay("wait")) as waiter:
+                        assert event(checked) == b"discovered"
+                        assert event(checked) == b"discovered", "a full target caused a fresh discovery"
+                        os.write(gate, b"resume\n")
+                        out, err = lanes.communicate(timeout=20)
+                        assert lanes.returncode == 0, (out, err)
+                        out, err = waiter.communicate(timeout=15)
+                        assert waiter.returncode == 0 and out.startswith(b"next ") and b"on mini" in out, (out, err)
+        assert not self.claims()
+        assert (self.base / "mini/setups").read_text().splitlines() == ["installed"]
+        assert (self.base / "mini/shards").read_text().splitlines() == ["1/3", "2/3", "3/3"]
+        print("ok  one lane, renewed through setup, deduplicated against live shard, waiter took freed slot", flush=True)
+
+    def faults(self):
+        # Failed starts release capacity, including a refused terminal
+        # after setup and an orphaned CAS whose acknowledgement was lost.
+        args = ["herdr-pool", "run", "--on", "mini", "--name", "build"]
+        (self.repo / ".herdr-pool.toml").write_text('setup = "exit 7"\n')
+        p = self.run(*args, "true", code=1)
+        assert b"setup" in p.stderr and not self.claims(), p
+        for mode in ("refused", "lost-slot"):
+            self.run(*args, "--no-setup", "true", code=1, extra=self.relay(mode))
+            assert not self.run("git", "for-each-ref", "refs/herdr-pool").stdout
+            if mode == "refused":
+                assert not self.claims()
+        doc = self.call("doc.get", name=SLOTS)
+        claims = doc["value"]["claims"]
+        assert len(claims) == 1
+        self.run(*args, "--no-setup", "true", code=1)
+        next(iter(claims.values()))["until"] = 1
+        self.call("doc.set", name=SLOTS, value=doc["value"], version=doc["version"])
+        self.run(*args, "--no-setup", "true", extra=self.relay("conflict"))
+        assert (self.base / "laptop/conflict").exists() and not self.claims()
+        self.run("herdr-pool", "rm", "--force", "build")
+        print("ok  failed setup, refused start, missed claim reply, expired orphan, CAS conflict", flush=True)
+
+        # A lost terminal.run response is not a refusal. Retain the tree
+        # and pin. Even with a second lane available, never rerun the shard.
+        with self.gates() as (ready, gate), self.gates("laptop") as (local, resume):
+            with self.process("test", "--on", "mini,local", "--no-setup", "--shards", "2", "--",
+                              'echo {shard} >> "$HOME/once"; ' + HOLD, extra=self.relay("lost")) as p:
+                assert event(ready) == event(local) == b"ready"
+                os.write(resume, b"done\n")
+                out, err = p.communicate(timeout=10)
+                assert p.returncode == 1 and b"may have started" in out, (out, err)
+                assert len(self.claims()) == 1 and not self.claims("laptop")
+                assert self.run("git", "for-each-ref", "refs/herdr-pool").stdout
+                assert sorted((self.base / h / "once").read_text().strip() for h in ("mini", "laptop")) == ["1", "2"]
+                os.write(gate, b"done\n")
+        print("ok  lost shard reply kept the claim, tree and pin without replay", flush=True)
+
+    def manual(self):
+        # A manual agent can report working between reservation and
+        # terminal.run. Refresh at dispatch as well as when taking a slot.
+        home = self.base / "mini"
+        script(home / "bin/codex", """#!/bin/sh
+if [ "$1" = login ]; then echo "Logged in using ChatGPT"; else touch "$HOME/launched"; fi
+""")
+        (self.repo / ".herdr-pool.toml").write_text("setup = " + json.dumps(HOLD) + "\n")
+        with self.gates() as (ready, gate), pipe(home / "working") as working:
+            with self.process("run", "--on", "mini", "--name", "review", "codex", "Review") as p:
+                assert event(ready) == b"ready"
+                command = r'''printf '\033]7501;state=working\033\\'; echo working > "$HOME/working"; read -r line'''
+                t = self.call("terminal.run", argv=["sh", "-c", command], name="manual")
+                assert event(working) == b"working"
+                assert self.call("terminal.get", terminal=t["address"])["status"]["state"] == "working"
+                os.write(gate, b"done\n")
+                out, err = p.communicate(timeout=10)
+                assert p.returncode == 1 and b"reached its limit" in err, (out, err)
+                assert not (home / "launched").exists() and not self.claims()
+                blocked = self.run("herdr-pool", "run", "--on", "mini", "codex", "Task", host="studio", code=1)
+                assert b"agents 1/1" in blocked.stderr
+                self.call("terminal.kill", terminal=t["address"])
+        print("ok  a manual agent became busy during setup, no overbooking at dispatch", flush=True)
+
+    def late(self):
+        # The target has launched a real job. The transport withholds
+        # only its acknowledgement for the full production deadline.
+        with self.gates() as (ready, gate):
+            start = time.monotonic()
+            job = 'echo once >> "$HOME/once"; echo result > proof; ' + HOLD
+            with self.process("run", "--on", "mini", "--name", "durable", "sh", "-c", job,
+                              extra=self.relay("late")) as p:
+                assert event(ready) == b"ready"
+                first = next(iter(self.claims().values()))["until"]
+                compete = ("herdr-pool", "run", "--on", "mini", "--name", "other", "true")
+                self.run(*compete, host="studio", cwd=self.base, code=1)
+                out, err = p.communicate(timeout=55)
+                assert p.returncode == 1 and b"durable on mini may have started" in err, (out, err)
+                assert 45 <= time.monotonic() - start < 60
+                last = next(iter(self.claims().values()))["until"]
+                assert last > first + 24 and last > time.time(), (first, last)
+                # The second caller sees the target clock after expiration.
+                # It must still count the live terminal. Finishing the job
+                # releases capacity, independently of its unpulled result.
+                advanced = self.relay("advanced")
+                denied = self.run(*compete, host="studio", cwd=self.base, code=1, extra=advanced)
+                assert b"mini jobs 1/1" in denied.stderr
+                assert len(self.call("terminal.list")["terminals"]) == 1
+                os.write(gate, b"done\n")
+                self.run("herdr-pool", "wait", "durable", "--timeout", "8")
+                self.run(*compete, host="studio", cwd=self.base, extra=advanced)
+                assert not self.claims()
+                assert self.run("git", "for-each-ref", "refs/herdr-pool/durable").stdout
+                assert self.run("herdr-pool", "cat", "durable", "proof").stdout.strip() == b"result"
+                assert (self.base / "mini/once").read_text().splitlines() == ["once"]
+                self.run("herdr-pool", "pull", "--apply", "durable")
+                assert (self.repo / "proof").read_text() == "result\n"
+                self.run("herdr-pool", "rm", "durable")
+        print("ok  45s lost acknowledgement, lease renewed, live after expiry, one launch, result recovered", flush=True)
+
+    def routing(self):
+        def place(name, *args, mode="normal", code=0):
+            p = self.run("herdr-pool", "run", "--json", "--name", name, *args, extra=self.relay(mode),
+                         cwd=self.base, code=code)
+            assert b"PRIVATE_" not in p.stdout + p.stderr
+            if code:
+                return None, p.stderr
+            machine = json.loads(p.stdout)[0]["machine"]
+            self.run("herdr-pool", "wait", name, "--timeout", "8")
+            self.run("herdr-pool", "rm", "--force", name)
+            return machine, p.stderr
+
+        # No copying or running real tools. The relay supplies each host's
+        # CPU and free memory in the normal machine.exec response.
+        for mode, expected in [("normal", "mini"), ("slow", "local")]:
+            start = time.monotonic()
+            assert place("probe", "true", mode=mode)[0] == expected
+            seconds = time.monotonic() - start
+            assert seconds < 6, seconds
+            print(f"ok  {mode} worker, chose {expected} in {seconds:.2f}s including wait and removal", flush=True)
+        _, err = place("none", "--needs", "fast", "--wait-slot=20", "true", mode="slow", code=1)
+        assert b"load check unavailable" in err, err
+        self.run("herdr-pool", "test", "--shards", "3", "--", 'echo {shard} >> "$HOME/where"', extra=self.relay("normal"))
+        assert (self.base / "mini/where").read_text().splitlines() == ["1", "2", "3"]
+        assert not (self.base / "laptop/where").exists()
+        self.run("herdr-pool", "test", "--each", "--", 'echo each >> "$HOME/where"', extra=self.relay("normal"))
+        assert (self.base / "laptop/where").read_text().strip() == "each"
+        self.config_for_both(CONFIG + "disabled = true\n")
+        assert place("pin", "--on", "mini", "--needs", "fast", "true")[0] == "mini"
+        _, err = place("tag", "--on", "mini", "--needs", "gpu", "--wait-slot=20", "true", code=1)
+        assert b"needs gpu" in err
+        self.config_for_both(CONFIG + "max_jobs = 0\n")
+        _, err = place("zero", "--on", "mini", "--wait-slot=20", "true", code=1)
+        assert b"jobs 0/0" in err
+        print("ok  no responsive target, laptop spared, each, disabled pin, tags and zero cap", flush=True)
+
+        for host in ("mini", "laptop"):
+            script(self.base / host / "bin/codex", """#!/bin/sh
+if test "$1" = login; then
+  case $(cat "$HOME/login") in
+    subscription) echo "Logged in using ChatGPT" ;;
+    provider) echo "API key configured - PRIVATE_CANARY" ;;
+    out) echo "Not logged in"; exit 1 ;;
+    *) echo "Signed in PRIVATE_CANARY" ;;
+  esac
+fi
+""")
+        local = self.base / "laptop/login"
+        remote = self.base / "mini/login"
+        local.write_text("subscription")
+        remote.write_text("provider")
+        self.config_for_both(CONFIG + 'allow_provider_agents = ["codex"]\n')
+        assert place("prefer", "codex", "Review")[0] == "local"
+        local.write_text("unknown")
+        assert place("unknown", "codex", "Review")[0] == "local"
+        local.write_text("out")
+        self.config_for_both(CONFIG + 'allow_provider_agents = ["claude"]\n')
+        _, err = place("blocked", "--wait-slot=20", "codex", "Review", code=1)
+        assert b'allow_provider_agents = ["codex"]' in err, err
+        machine, err = place("pinned", "--on", "mini", "codex", "Review")
+        assert machine == "mini" and b"charges may apply" in err
+        self.config_for_both(CONFIG + 'allow_provider_agents = ["codex"]\n')
+        machine, err = place("allowed", "--needs", "fast", "codex", "Review")
+        assert machine == "mini" and b"charges may apply" in err
+        local.write_text("provider")
+        self.config_for_both(CONFIG.replace("[defaults]", "[defaults]\nlocal = false"))
+        assert place("same", "--needs", "fast", "codex", "Review")[0] == "mini"
+        print("ok  subscription, unknown method, refused provider, pin, named permission and same class", flush=True)
+
+
+def main():
+    for name in sys.argv[1:] or ["race", "cancel", "lanes", "faults", "routing", "manual", "late"]:
+        with tempfile.TemporaryDirectory(prefix="hpc.", dir="/tmp") as work:
+            lab = Pool(Path(work))
+            try:
+                lab.config_for_both()
+                lab.add("laptop", "mini")
+                lab.add("studio", "mini")
+                getattr(lab, name)()
+            finally:
+                lab.stop()
+
+
+if __name__ == "__main__":
+    main()
