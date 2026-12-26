@@ -121,6 +121,11 @@ def rpc(method, args):
                 row.update(created_ms=time.time_ns() // 1_000_000, status={"state": "idle"})
         return result
     if os.environ.get("CORE") and method == "terminal.wait":
+        if (p["timeout"] == 600 and "/" not in args["terminal"]
+                and os.environ.get("HC_TERMINAL_ID", "").startswith("w")):
+            # This fixture ends the worker connection after preparation.
+            # wrappers.py separately exercises the full terminal lifetime.
+            raise pool.Refused("disconnected")
         exchange("wait", address=p["terminal"], timeout=p["timeout"])
     if os.environ.get("CORE") and method == "terminal.kill":
         exchange("kill", address=p["terminal"])

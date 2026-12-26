@@ -62,7 +62,7 @@ Use a private per-job directory of wrappers on the signed-in host, prepended
 to the host's resolved PATH only for the agent's hc terminal. Keep the existing
 agent argv, template delivery and approval UI. Check actual precedence in
 the target shell, including login startup. A shadowed wrapper leaves the
-native command in control. A short task footer can mention the planned
+native command in control. The task footer can mention the
 `herdr-pool exec -- <argv…>` path that the wrappers call.
 
 1. Require setup consent for the specific trusted helpers, command forms,
@@ -85,6 +85,22 @@ native command in control. A short task footer can mention the planned
    Avoid global shell edits, permission changes and background brokers.
    Any future agent-specific tool needs separate explicit consent, the same
    scope and approval checks, and a lifetime bounded by the job.
+
+### Checking the integrated path
+
+Run `cargo test --locked --test wrappers` for the integrated fixture.
+It uses real Git, login-shell lookup, worktrees, check subprocesses and
+activity files with stand-ins for hc, agents and project tools. A plain
+`run codex` starts with no prompt. The login shell checks every wrapped
+name and honors an earlier installed Make. The Cargo stand-in sees the
+latest edit on the helper. Where Make is installed, a real `make test`
+recipe also verifies the helper's home and that edit in a non-login shell.
+Further cases cover the laptop hosting the agent, Claude trust, template
+prompts, rejection, a sandbox blocking hc before any request, uncertain
+launch, a full pool and cleanup.
+
+These tests exercise [automatic routing](sharing.md#running-a-check)
+without an account. They leave the signed-in trial below outstanding.
 
 ### Time budget
 
