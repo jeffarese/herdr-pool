@@ -436,6 +436,7 @@ impl Lane<'_> {
             since: now_ms(),
             by: self.world.me.id.clone(),
             pulled: None,
+            check: None,
         };
         let key = &self.repo.key;
         if signal::stopped() {

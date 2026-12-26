@@ -60,6 +60,8 @@ pub enum Reason {
     SandboxBlocked,
     NoHelper,
     HelperBusy,
+    Cold,
+    SnapshotChanged,
     NoCapacity,
     TimedOut,
     MissingTool,
@@ -83,6 +85,8 @@ impl Reason {
             Self::SandboxBlocked => "sandbox blocked hc, outside pool limits",
             Self::NoHelper => "no ready helper",
             Self::HelperBusy => "helper busy",
+            Self::Cold => "helper needs setup",
+            Self::SnapshotChanged => "edits during transfer",
             Self::NoCapacity => "no free slot",
             Self::TimedOut => "time limit reached",
             Self::MissingTool => "tool missing",
@@ -196,19 +200,36 @@ impl Entry {
     /// Best effort only. Callers must never retry execution on a report
     /// error. Re-read after a concurrent writer and keep unrelated updates.
     pub fn record_with(&self, hc: &mut impl Documents) -> Result<()> {
+        self.write(hc, None)
+    }
+
+    /// After its caller dies, a confirmed terminal exit can finish an
+    /// existing check on the agent's core. Never create a report remotely.
+    pub(crate) fn confirm_check(&self, hc: &mut impl Documents, host: &Machine) -> Result<()> {
+        if self.host_id != host.id || self.kind != Kind::Check || self.state != State::Finished {
+            return Err(unavailable());
+        }
+        self.write(hc, Some(host))
+    }
+
+    fn write(&self, hc: &mut impl Documents, recover: Option<&Machine>) -> Result<()> {
+        let on = recover.and_then(|m| m.on.as_deref());
         if !self.valid() {
             fail!("invalid activity update");
         }
         let name = document(&self.parent_id);
         for _ in 0..16 {
-            let (mut book, version) = Book::read(hc, None, &self.host_id, &self.parent_id)?;
+            let (mut book, version) = Book::read(hc, on, &self.host_id, &self.parent_id)?;
+            if recover.is_some() && !book.entries.iter().any(|e| e.operation_id == self.operation_id && e.kind == self.kind) {
+                return Ok(());
+            }
             if self.operation_id == book.agent_operation {
                 fail!("child activity needs its own operation ID");
             }
             if !merge(&mut book.entries, self.clone())? {
                 return Ok(());
             }
-            if hc.set(None, &name, &book.encode()?, version).map_err(|_| unavailable())? {
+            if hc.set(on, &name, &book.encode()?, version).map_err(|_| unavailable())? {
                 return Ok(());
             }
         }

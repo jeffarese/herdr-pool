@@ -21,6 +21,14 @@ const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STA
 
 pub const INSTALL_HINT: &str = "install herdr-core: curl -fsSL https://releases.herdr.dev/core/install.sh | sh";
 
+/// Only a local permission error before writing the first request can
+/// permit a wrapper to fall back within the original sandbox.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CheckConnect {
+    Blocked,
+    Unavailable,
+}
+
 pub struct Hc {
     child: Child,
     stdin: Option<Pipe<ChildStdin>>,
@@ -227,9 +235,27 @@ impl Hc {
     }
 
     pub(crate) fn open(bin: &Path, deadline: Option<Deadline>) -> Result<Hc> {
+        Self::open_io(bin, deadline).map_err(|e| Error::new(format!("cannot run {} connect: {e}; {INSTALL_HINT}", bin.display())))
+    }
+
+    pub(crate) fn for_check(limit: &Deadline) -> std::result::Result<Hc, CheckConnect> {
+        Self::open_io(&binary(), Some(limit.clone())).map_err(|e| match e.raw_os_error() {
+            Some(libc::EPERM | libc::EACCES) => CheckConnect::Blocked,
+            _ => CheckConnect::Unavailable,
+        })
+    }
+
+    /// The caller finished admission. Subsequent reads watch an active
+    /// command and have individual transport limits.
+    pub(crate) fn supervise(&mut self) {
+        debug_assert!(self.stdout.get_ref().deadline.is_some());
+        self.per_call = Some(Duration::from_secs(3));
+    }
+
+    fn open_io(bin: &Path, deadline: Option<Deadline>) -> io::Result<Hc> {
         use std::os::unix::process::CommandExt;
         if deadline.as_ref().is_some_and(|d| d.remaining().is_zero()) {
-            fail!("hc deadline reached");
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "hc deadline reached"));
         }
         let mut child = Command::new(bin)
             .arg("connect")
@@ -239,8 +265,7 @@ impl Hc {
             // A timed probe never forwards raw diagnostics. Draining stderr
             // after a timeout could itself block on the failed transport.
             .stderr(if deadline.is_some() { Stdio::null() } else { Stdio::piped() })
-            .spawn()
-            .map_err(|e| Error::new(format!("cannot run {} connect: {e}; {INSTALL_HINT}", bin.display())))?;
+            .spawn()?;
         let stdin = child.stdin.take().map(|inner| Pipe { inner, deadline: deadline.clone() });
         let stdout = BufReader::new(Pipe { inner: child.stdout.take().expect("piped"), deadline });
         let hc = Hc { child, stdin, stdout, next: 0, per_call: None };

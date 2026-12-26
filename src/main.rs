@@ -13,6 +13,7 @@ pub mod capacity;
 mod config;
 pub mod context;
 mod discover;
+mod exec;
 mod fleet;
 mod git;
 mod hc;
@@ -46,6 +47,7 @@ const GROUPS: &[(&str, &[Command])] = &[
         "Start work",
         &[
             ("run", "<prog> [task]", "start an agent or a command where there is room"),
+            ("exec", "-- <cmd> [args...]", "run a check from a shared agent worktree"),
             ("test", "[-- cmd]", "one test suite split across machines"),
             ("each", "-- <cmd>", "a command on every machine"),
         ],
@@ -153,6 +155,7 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
         "panel" => panel::run(rest),
         "status" | "st" => fleet::status(rest),
         "run" => jobs::run(rest),
+        "exec" => exec::command(rest),
         "ls" | "list" => jobs::ls(rest),
         "wait" => jobs::wait(rest),
         "diff" => jobs::diff(rest),
