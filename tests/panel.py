@@ -230,6 +230,10 @@ def exercise():
     print(f"ok  first frame {first:.3f}s, quit during a blocked peer {normal:.3f}s, Ctrl-C during discovery {ctrl:.3f}s")
 
     assert not (pool.root / "errors").exists(), (pool.root / "errors").read_text()
+    check_connections()
+
+
+def check_connections():
     for pid in set((pool.root / "connections").read_text().splitlines()):
         try:
             os.kill(int(pid), 0)
@@ -239,13 +243,17 @@ def exercise():
     print("ok  all hc fixture processes stopped")
 
 
+def serve(handler):
+    pool.root = Path(os.environ["FIXTURE"])
+    with (pool.root / "connections").open("a") as out:
+        print(os.getpid(), file=out)
+    pool.rpc = handler
+    pool.connect()
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "connect":
-        pool.root = Path(os.environ["FIXTURE"])
-        with (pool.root / "connections").open("a") as out:
-            print(os.getpid(), file=out)
-        pool.rpc = rpc
-        pool.connect()
+        serve(rpc)
     else:
         with tempfile.TemporaryDirectory(prefix="pool-panel-") as work:
             setup(Path(work).resolve(), Path(sys.argv[1]).resolve())
