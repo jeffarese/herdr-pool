@@ -23,6 +23,7 @@ mod panel;
 mod placement;
 pub mod policy;
 mod pool;
+mod prepare;
 pub mod readiness;
 mod repos;
 mod shards;
@@ -145,6 +146,7 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
         }
     };
     match cmd {
+        "__prepare" => prepare::command(rest),
         "__activity" => activity::command(rest),
         "__sharing-check" => sharing::check_here(rest),
         "init" => onboard::init(rest),

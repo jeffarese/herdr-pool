@@ -243,12 +243,7 @@ pub(super) fn inspect(job: &JobContext, token: Token, clear: bool) -> Result<Vec
 }
 
 fn tree(job: &JobContext, slot: u32) -> Result<PathBuf> {
-    let root = &job.targets.get(&job.host_id).ok_or_else(unavailable)?.root;
-    let root = match root.as_str() {
-        "~" => crate::config::home(),
-        path if path.starts_with("~/") => crate::config::home().join(&path[2..]),
-        path => PathBuf::from(path),
-    };
+    let root = job.targets.get(&job.host_id).ok_or_else(unavailable)?.local_root();
     Ok(root.join("trees").join(&job.repo.as_ref().ok_or_else(unavailable)?.key).join(slot.to_string()))
 }
 

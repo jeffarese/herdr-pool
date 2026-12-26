@@ -26,6 +26,7 @@ pub struct Hc {
     stdin: Option<Pipe<ChildStdin>>,
     stdout: BufReader<Pipe<ChildStdout>>,
     next: u64,
+    per_call: Option<Duration>,
 }
 
 /// One budget for a batch of calls, including the transport, with a way for
@@ -217,6 +218,14 @@ impl Hc {
         Self::open(&binary(), Some(deadline.clone()))
     }
 
+    /// For a long-running supervisor, each RPC needs its own bound. A
+    /// stalled peer must not hide a parent exit for the install's lifetime.
+    pub(crate) fn with_timeout(timeout: Duration) -> Result<Hc> {
+        let mut hc = Self::connect_until(&Deadline::new(Instant::now() + timeout))?;
+        hc.per_call = Some(timeout);
+        Ok(hc)
+    }
+
     pub(crate) fn open(bin: &Path, deadline: Option<Deadline>) -> Result<Hc> {
         use std::os::unix::process::CommandExt;
         if deadline.as_ref().is_some_and(|d| d.remaining().is_zero()) {
@@ -234,7 +243,7 @@ impl Hc {
             .map_err(|e| Error::new(format!("cannot run {} connect: {e}; {INSTALL_HINT}", bin.display())))?;
         let stdin = child.stdin.take().map(|inner| Pipe { inner, deadline: deadline.clone() });
         let stdout = BufReader::new(Pipe { inner: child.stdout.take().expect("piped"), deadline });
-        let hc = Hc { child, stdin, stdout, next: 0 };
+        let hc = Hc { child, stdin, stdout, next: 0, per_call: None };
         if hc.stdout.get_ref().deadline.is_some() {
             hc.stdin.as_ref().expect("piped").nonblocking()?;
             hc.stdout.get_ref().nonblocking()?;
@@ -243,6 +252,13 @@ impl Hc {
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> std::result::Result<Value, HcError> {
+        if let Some(timeout) = self.per_call {
+            let limit = Deadline::new(Instant::now() + timeout);
+            if let Some(stdin) = &mut self.stdin {
+                stdin.deadline = Some(limit.clone());
+            }
+            self.stdout.get_mut().deadline = Some(limit);
+        }
         self.next += 1;
         let id = self.next;
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
@@ -275,11 +291,18 @@ impl Hc {
         }
     }
 
+    pub(crate) fn disconnected(&self) -> bool {
+        self.stdin.is_none()
+    }
+
     /// A remote error can leave our local connect process healthy. Keep
     /// that session for reconciliation unless the transport itself closed.
     pub(crate) fn reconnect_if_closed(&mut self) -> Result<()> {
-        if self.stdin.is_none() {
-            *self = Self::connect()?;
+        if self.disconnected() {
+            *self = match self.per_call {
+                Some(timeout) => Self::with_timeout(timeout)?,
+                None => Self::connect()?,
+            };
         }
         Ok(())
     }

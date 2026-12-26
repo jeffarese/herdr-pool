@@ -16,7 +16,7 @@ use crate::readiness::{self, AgentState, Request};
 use crate::ui::{self, Item, Tone};
 pub(crate) use plan::validate_flags;
 use plan::{Change, Selection};
-pub(crate) use routes::check_here;
+pub(crate) use routes::{check_here, direct};
 pub use routes::{routes, Route};
 use std::collections::{BTreeMap, BTreeSet};
 
