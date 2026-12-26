@@ -55,8 +55,10 @@ pub enum Trust {
 
 /// Makes sure Claude Code on `m` trusts repository `key`'s trees.
 pub fn ensure(hc: &mut Hc, m: &Machine, key: &str, env: &Env) -> Result<Trust> {
-    let done = crate::state::load().machines.get(&m.id).is_some_and(|k| k.trusted.contains(&record(m, key)));
-    if done {
+    // The cache belongs to the core's default login. Check a template's
+    // alternate profile in place, without recording its path in pool state.
+    let cache = !env.contains_key("CLAUDE_CONFIG_DIR");
+    if cache && crate::state::load().machines.get(&m.id).is_some_and(|k| k.trusted.contains(&record(m, key))) {
         return Ok(Trust::Already);
     }
     for _ in 0..3 {
@@ -78,14 +80,18 @@ pub fn ensure(hc: &mut Hc, m: &Machine, key: &str, env: &Env) -> Result<Trust> {
         let (file, sum, body) = (head.next().unwrap_or_default(), head.next().unwrap_or_default(), head.next().unwrap_or_default());
         let mut config: Value = serde_json::from_str(body).map_err(|e| Error::new(format!("can't read {file} there: {e}")))?;
         let Some(changed) = trusting(&mut config, &real) else {
-            remember(m, key);
+            if cache {
+                remember(m, key);
+            }
             return Ok(Trust::Already);
         };
         let size = changed.len().to_string();
         let argv = ["sh".to_string(), "-c".into(), WRITE.into(), "herdr-pool".into(), file.into(), sum.into(), size];
         let wrote = hc.exec(m.on.as_deref(), &argv, None, env, Some(changed.as_bytes()), 60.0)?;
         if wrote.ok() {
-            remember(m, key);
+            if cache {
+                remember(m, key);
+            }
             return Ok(Trust::Added);
         }
         match wrote.code {

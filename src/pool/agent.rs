@@ -1,0 +1,449 @@
+//! Check just the requested program, with the environment its terminal gets.
+//! No login output, identity or credential comes back through hc.
+
+use super::{Machine, World};
+use crate::error::Result;
+use crate::hc::{Env, Hc};
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// A coarse hint for the panel. Never infer a subscription from success alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Subscription,
+    Provider,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Readiness {
+    Ready(Method),
+    SignedOut,
+    Missing,
+    /// No supported login check (a wrapper, for instance). Still usable.
+    #[default]
+    Unknown,
+    /// The check could not finish. Do not send code on that evidence.
+    Unavailable,
+    /// hc resolves the template on the destination. Its copy is absent or different.
+    Refresh,
+}
+
+impl Readiness {
+    pub fn verified(self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
+
+    pub fn usable(self) -> bool {
+        matches!(self, Self::Ready(_) | Self::Unknown)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ready(_) => "ready",
+            Self::SignedOut => "signed out",
+            Self::Missing => "missing",
+            Self::Unknown => "login unknown",
+            Self::Unavailable => "check unavailable",
+            Self::Refresh => "template missing or different",
+        }
+    }
+}
+
+/// A program and only the literal settings needed to check it. In particular,
+/// never send task text, template arguments, or a token to candidates.
+pub struct Agent {
+    program: String,
+    settings: Env,
+    template: Option<(String, String)>,
+    cwd: Option<String>,
+}
+
+impl Agent {
+    pub fn direct(program: &str) -> Self {
+        Self { program: program.into(), settings: Env::new(), template: None, cwd: None }
+    }
+
+    /// hc runs template commands with sh -c. Only recognize a single literal
+    /// invocation. Anything more involved belongs to hc at launch, never here.
+    pub fn template(name: &str, command: &str) -> Option<Self> {
+        let words = words(command)?;
+        let mut words = words.iter().map(String::as_str).peekable();
+        let mut settings = Env::new();
+        let mut env = false;
+        let mut exec = false;
+        let program = loop {
+            let word = words.next()?;
+            if !exec && !env && word == "exec" {
+                exec = true;
+            } else if !env && matches!(word, "env" | "/usr/bin/env" | "/bin/env") {
+                env = true;
+                words.next_if_eq(&"--");
+            } else if let Some((key, value)) = word.split_once('=').filter(|(k, _)| !k.contains('/')) {
+                if exec && !env {
+                    return None;
+                }
+                match key {
+                    "CODEX_HOME" | "CLAUDE_CONFIG_DIR" | "HOME" | "XDG_CONFIG_HOME" if Path::new(value).is_absolute() => {}
+                    "PATH" if value.split(':').all(|p| Path::new(p).is_absolute()) => {}
+                    "LANG" | "LC_ALL" | "LC_CTYPE" | "NO_COLOR" | "FORCE_COLOR" | "TERM" | "CI" => {}
+                    _ => return None,
+                }
+                settings.insert(key.into(), value.into());
+            } else {
+                break word;
+            }
+        };
+        let mut agent = Self::direct(program);
+        if !agent.has_login() || name.contains('/') || words.any(|w| agent.profile_flag(w)) {
+            return None;
+        }
+        agent.settings = settings;
+        agent.template = Some((name.into(), command_sum(command)?));
+        Some(agent)
+    }
+
+    pub fn in_dir(mut self, cwd: Option<&str>) -> Option<Self> {
+        self.cwd = cwd.map(String::from);
+        // A checkout-relative program doesn't exist yet. Never try the
+        // similarly named program in the core's own working directory.
+        if self.program.is_empty() || self.program.starts_with('-')
+            || (self.program.contains('/') && !self.program.starts_with('/') && cwd.is_none())
+        {
+            return None;
+        }
+        Some(self)
+    }
+
+    pub fn name(&self) -> &str {
+        self.program.rsplit('/').next().unwrap_or(&self.program)
+    }
+
+    pub fn has_login(&self) -> bool {
+        matches!(self.name(), "claude" | "codex")
+    }
+
+    /// Settings that can change the login or provider. Don't invent a status
+    /// check for an invocation we can't reproduce safely.
+    pub fn profile_flag(&self, word: &str) -> bool {
+        let flag = word.split('=').next().unwrap_or_default();
+        match self.name() {
+            "codex" => matches!(flag, "--profile" | "-p" | "--config" | "-c" | "--oss" | "--provider"),
+            "claude" => matches!(flag, "--settings" | "--setting-sources" | "--profile"),
+            _ => false,
+        }
+    }
+
+    pub fn remedy(&self, status: Readiness) -> String {
+        let name = self.name();
+        let profile = if self.settings.is_empty() { "" } else { " with the template's settings" };
+        match status {
+            Readiness::SignedOut => {
+                let cmd = if name == "claude" { "claude auth login" } else { "codex login" };
+                format!("run {cmd}{profile}")
+            }
+            Readiness::Missing => format!("install {name} or check its path"),
+            Readiness::Refresh if self.template.is_none() => "use the program's absolute path".into(),
+            Readiness::Refresh => "run herdr-pool refresh".into(),
+            Readiness::Unavailable => "check the connection and retry".into(),
+            Readiness::Unknown => format!("check {name} on this machine"),
+            Readiness::Ready(_) => String::new(),
+        }
+    }
+
+    /// The profile override only applies to the agent and its trust file.
+    /// Setup, shipping, and the shell hc uses for the template keep their PATH.
+    pub fn trust_env(&self, env: &Env) -> Option<Env> {
+        let mut trust = env.clone();
+        if let Some(dir) = self.settings.get("CLAUDE_CONFIG_DIR") {
+            trust.insert("CLAUDE_CONFIG_DIR".into(), dir.clone());
+        } else if self.settings.contains_key("HOME") || self.settings.contains_key("XDG_CONFIG_HOME") {
+            return None;
+        }
+        Some(trust)
+    }
+
+    /// A local hc core can predate the current shell's choice of profile.
+    /// Never send that choice to a different machine. An explicit setting in
+    /// the template still wins, both here and in the terminal.
+    pub fn launch_env(&self, m: &Machine, mut env: Env) -> Env {
+        let key = match self.name() {
+            "claude" => "CLAUDE_CONFIG_DIR",
+            "codex" => "CODEX_HOME",
+            _ => return env,
+        };
+        if m.on.is_none() && !self.settings.contains_key(key) {
+            if let Ok(value) = std::env::var(key) {
+                if !value.is_empty() {
+                    if let Ok(path) = std::path::absolute(value) {
+                        env.insert(key.into(), path.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        env
+    }
+
+    pub fn check(&self, hc: &mut Hc, m: &Machine, env: &Env) -> Readiness {
+        let mut argv = vec!["/bin/sh".into(), "-c".into(), CHECK.into(), "herdr-pool".into()];
+        let template = self.template.as_ref();
+        argv.push(template.map_or("", |(name, _)| name).into());
+        let direct = if m.on.is_some() && !self.program.contains('/') { "direct" } else { "" };
+        argv.push(template.map_or(direct, |(_, sum)| sum).into());
+        argv.push(self.program.clone());
+        argv.extend(self.settings.iter().map(|(key, value)| format!("{key}={value}")));
+        match hc.exec(m.on.as_deref(), &argv, self.cwd.as_deref(), env, None, 2.0) {
+            Ok(out) if !out.timed_out => match out.code {
+                Some(0) => Readiness::Ready(Method::Unknown),
+                Some(20) => Readiness::Ready(Method::Subscription),
+                Some(21) => Readiness::Ready(Method::Provider),
+                Some(10) => Readiness::SignedOut,
+                Some(11) => Readiness::Missing,
+                Some(12) => Readiness::Unknown,
+                Some(13) => Readiness::Refresh,
+                _ => Readiness::Unavailable,
+            },
+            _ => Readiness::Unavailable,
+        }
+    }
+}
+
+/// Keep stdout and stderr on the target, even on a failed status command.
+/// The only data returned is the shell's exit code. The template is read as
+/// data, before applying its PATH, and never sourced or evaluated.
+const CHECK: &str = r#"exec </dev/null >/dev/null 2>&1
+dir="${XDG_CONFIG_HOME:-$HOME/.config}/herdr-core/templates"
+if [ -n "$1" ]; then
+  file="$dir/$1.md"
+  [ -f "$file" ] || exit 13
+  sum=$(/usr/bin/awk 'NR>1 && /^---/ {exit} /^[[:space:]]*command:/ {
+    sub(/^[[:space:]]*command:[[:space:]]*/, ""); sub(/[[:space:]]*$/, ""); printf "%s", $0
+  }' "$file" | /usr/bin/cksum)
+  [ "$sum" = "$2" ] || exit 13
+elif [ "$2" = direct ] && [ -f "$dir/$3.md" ]; then
+  # A template on this core alone would shadow a direct command at launch.
+  exit 13
+fi
+program=$3
+shift 3
+for setting do export "$setting"; done
+path=$(command -v "$program") || exit 11
+[ -f "$path" ] && [ -x "$path" ] || exit 11
+case ${program##*/} in
+  codex) set -- login status ;;
+  claude) set -- auth status ;;
+  *) exit 12 ;;
+esac
+# Append the real exit status as the last line. No output is stored, logged
+# or returned. Recognize only known methods, never an email, key or plan name.
+{
+  "$program" "$@" 2>&1
+  printf '\n%d\n' "$?"
+} | /usr/bin/awk -v cmd="$1" '
+  /^(error: )?([Uu]nrecognized subcommand|[Uu]nknown (command|subcommand))[ :]/ { unsupported=1 }
+  cmd == "login" && /^Logged in using ChatGPT$/ { subscription++ }
+  cmd == "login" && /^(API key configured - |Logged in using (an API key|Amazon Bedrock ))/ { provider++ }
+  cmd == "auth" && /^[[:space:]]*[{]/ { opened++ }
+  cmd == "auth" && /[}][[:space:]]*$/ { closed++ }
+  cmd == "auth" && /(^|[{,])[[:space:]]*"authMethod"[[:space:]]*:[[:space:]]*"claude\.ai"[[:space:]]*([,}]|$)/ { subscription++ }
+  cmd == "auth" && /(^|[{,])[[:space:]]*"authMethod"[[:space:]]*:[[:space:]]*"(api_key|api_key_helper|third_party)"[[:space:]]*([,}]|$)/ { provider++ }
+  END {
+    if ($0 == "124" || $0+0 >= 128) exit 14
+    if ($0 == "126" || $0 == "127") exit 11
+    if (unsupported) exit 12
+    if ($0 == "1") exit 10
+    if ($0 != "0") exit 12
+    if (cmd == "auth" && (opened != 1 || closed != 1)) exit 0
+    if (provider == 1 && !subscription) exit 21
+    if (subscription == 1 && !provider) exit 20
+    exit 0
+  }
+'
+"#;
+
+/// templates.list always describes this core, even with an `on` parameter.
+/// Compare only the command, so the template body never travels in a probe.
+fn command_sum(command: &str) -> Option<String> {
+    let mut child = Command::new("/usr/bin/cksum").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
+    let wrote = child.stdin.take()?.write_all(command.as_bytes());
+    let out = child.wait_with_output().ok()?;
+    wrote.ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// A small literal subset of shell words, including quoted paths with spaces.
+/// Decline expansions, substitutions, redirections and compound commands.
+fn words(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    for ch in command.chars() {
+        match (quote, ch) {
+            (_, '\n' | '\r' | '\0') => return None,
+            (Some(q), c) if q == c => quote = None,
+            (Some('"'), '$' | '`' | '\\') => return None,
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, ' ' | '\t') => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            (None, c) if c.is_alphanumeric() || "_./:=+-@,%".contains(c) => word.push(c),
+            _ => return None,
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    quote.is_none().then_some(words)
+}
+
+impl World {
+    /// An independent line per candidate, with one wall deadline covering
+    /// login PATH discovery, the login check and load. A pin probes only itself.
+    pub fn probe_agent(&mut self, agent: &Agent, needs: &[String], pin: Option<usize>) -> Result<()> {
+        let candidate = |i, m: &Machine| m.reachable() && pin.map_or_else(|| m.eligible(needs), |p| i == p);
+        std::thread::scope(|s| {
+            for (i, m) in self.machines.iter_mut().enumerate() {
+                if !candidate(i, m) {
+                    continue;
+                }
+                s.spawn(move || {
+                    let result = Hc::probe(Duration::from_secs(4), |hc| {
+                        let env = agent.launch_env(m, super::env_for(hc, m));
+                        let status = agent.check(hc, m, &env);
+                        let load = if pin.is_none() && status.usable() { super::load(hc, m.on.as_deref()) } else { None };
+                        (env, status, load)
+                    });
+                    match result {
+                        Some((env, status, load)) => {
+                            m.launch_env = Some(env);
+                            m.readiness = status;
+                            m.load = load;
+                        }
+                        None => m.readiness = Readiness::Unavailable,
+                    }
+                });
+            }
+        });
+        let mut why = Vec::new();
+        for (_, m) in self.machines.iter().enumerate().filter(|(i, m)| candidate(*i, m)) {
+            if m.readiness.usable() {
+                return Ok(());
+            }
+            let remedy = match m.readiness {
+                Readiness::Refresh if agent.template.is_none() => agent.remedy(m.readiness),
+                Readiness::Refresh if m.on.is_some() => format!("run herdr-pool refresh --on {}", m.name),
+                Readiness::Refresh => "check the template and retry".into(),
+                status => agent.remedy(status),
+            };
+            if pin.is_some() {
+                fail!("{} cannot start on {}\n{} {} · {remedy}", agent.name(), m.name, m.name, m.readiness.label());
+            }
+            why.push(format!("{} {} · {remedy}", m.name, m.readiness.label()));
+        }
+        if why.is_empty() {
+            fail!("no eligible machine for {}. Check --needs, disabled machines and connections", agent.name());
+        }
+        fail!("no machine can run {}\n{}", agent.name(), why.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn literal_template_keeps_its_executable_and_profile() {
+        let a = Agent::template("review", "exec env CLAUDE_CONFIG_DIR='/opt/work profile' '/Applications/CLI Tools/claude' --model opus").unwrap();
+        assert_eq!(a.program, "/Applications/CLI Tools/claude");
+        let env = Env::from([("PATH".into(), "/bin".into())]);
+        assert_eq!(a.trust_env(&env).unwrap()["CLAUDE_CONFIG_DIR"], "/opt/work profile");
+        assert!(!env.contains_key("CLAUDE_CONFIG_DIR"));
+        let a = Agent::template("build", "PATH=/usr/bin:/bin CODEX_HOME=/opt/work exec /opt/bin/codex --model fast").unwrap();
+        assert_eq!(a.name(), "codex");
+        assert_eq!(a.settings["PATH"], "/usr/bin:/bin");
+        assert_eq!(a.settings["CODEX_HOME"], "/opt/work");
+        assert!(!a.remedy(Readiness::SignedOut).contains("/opt/work"));
+        assert!(Agent::direct("./codex").in_dir(None).is_none());
+        assert!(Agent::direct("./codex").in_dir(Some("/work")).is_some());
+    }
+
+    #[test]
+    fn compound_and_ambiguous_commands_are_opaque() {
+        for command in [
+            "", "sh -c 'codex'", "cd /tmp && claude", "claude; echo hacked", "codex || other", "claude | cat",
+            "codex $(touch surprise)", "claude `date`", "claude > file", "claude\nother", "CLAUDE_CONFIG_DIR=$HOME/alt claude",
+            "CODEX_HOME=../local codex", "env -i claude", "OPENAI_API_KEY=secret codex", "BASH_ENV=/tmp/file claude",
+            "codex --profile other", "claude --settings /tmp/file", "wrapper claude", "sh /tmp/x=y/fake.sh",
+        ] {
+            assert!(Agent::template("review", command).is_none(), "{command}");
+        }
+        let changed_home = Agent::template("review", "HOME=/other claude -c").unwrap();
+        assert!(changed_home.trust_env(&Env::new()).is_none());
+        assert!(Agent::template("review", "codex -p another").is_none());
+    }
+
+    #[test]
+    fn a_success_can_signal_billing_without_disclosing_the_account() {
+        let dir = std::env::temp_dir().join(format!("hp-method-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["claude", "codex"] {
+            let file = dir.join(name);
+            std::fs::write(&file, "#!/bin/sh\necho \"$ANSWER\" >&2\nexit \"$STATUS\"\n").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let check = |tool: &str, answer: &str, status: &str| {
+            let out = Command::new("/bin/sh").env_clear().env("PATH", &dir)
+                .env("ANSWER", answer).env("STATUS", status)
+                .args(["-c", CHECK, "sh", "", "", tool]).output().unwrap();
+            assert!(out.stdout.is_empty() && out.stderr.is_empty());
+            out.status.code().unwrap()
+        };
+        assert_eq!(check("codex", "Logged in using ChatGPT", "0"), 20);
+        assert_eq!(check("codex", "API key configured - PRIVATE_CANARY", "0"), 21);
+        assert_eq!(check("codex", "Logged in using another provider", "0"), 0);
+        assert_eq!(check("codex", "Logged in using ChatGPT", "1"), 10);
+        assert_eq!(check("codex", "error: unrecognized subcommand status", "1"), 12);
+        assert_eq!(check("claude", "{\n  \"authMethod\": \"claude.ai\",\n  \"email\": \"canary@example.test\"\n}", "0"), 20);
+        for method in ["api_key", "api_key_helper", "third_party"] {
+            assert_eq!(check("claude", &format!(r#"{{"loggedIn":true,"authMethod":"{method}"}}"#), "0"), 21);
+        }
+        assert_eq!(check("claude", r#"{"authMethod":"unknown","email":"canary@example.test"}"#, "0"), 0);
+        assert_eq!(check("claude", "Logged in using ChatGPT", "0"), 0);
+        assert_eq!(check("claude", r#""authMethod":"claude.ai""#, "0"), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn status_stays_on_target_and_checks_only_the_requested_executable() {
+        let dir = std::env::temp_dir().join(format!("hp-agent-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let executable = dir.join("codex");
+        std::fs::write(&executable, r#"#!/bin/sh
+echo private-canary
+echo private-canary >&2
+[ "$*" = "login status" ] && [ "$CODEX_HOME" = "/work profile" ] || exit 99
+exit "$STATUS"
+"#).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let check = |program: &str, status: &str| {
+            let out = Command::new("/bin/sh").env_clear().env("PATH", &dir).env("STATUS", status)
+                .args(["-c", CHECK, "sh", "", "", program, "CODEX_HOME=/work profile"]).output().unwrap();
+            assert!(out.stdout.is_empty() && out.stderr.is_empty());
+            out.status.code().unwrap()
+        };
+        assert_eq!(check("codex", "0"), 0);
+        assert_eq!(check("codex", "1"), 10);
+        assert_eq!(check("codex", "2"), 12);
+        assert_eq!(check("codex", "124"), 14);
+        assert_eq!(check("/does/not/exist/codex", "0"), 11, "never substitute a PATH match");
+        assert_eq!(check("claude", "0"), 11);
+        assert_eq!(check("/bin/sh", "0"), 12, "unknown programs get no login arguments");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -6,6 +6,9 @@ use crate::error::{Error, Result};
 use crate::hc::{Env, Hc};
 use serde_json::{json, Value};
 
+pub mod agent;
+use agent::Readiness;
+
 pub const LOCAL: &str = "local";
 
 /// Labels on every terminal the pool starts: hc keeps them, so the pool needs
@@ -39,6 +42,9 @@ pub struct Machine {
     pub version: String,
     pub conf: MachineConf,
     pub load: Option<Load>,
+    /// Only for the agent requested in this run. Never cached between runs.
+    pub readiness: Readiness,
+    pub launch_env: Option<Env>,
     pub agents: u32,
     pub jobs: u32,
 }
@@ -141,6 +147,8 @@ impl World {
             version: me.version.clone(),
             conf: local,
             load: None,
+            readiness: Readiness::Unknown,
+            launch_env: None,
             agents: 0,
             jobs: 0,
         }];
@@ -157,6 +165,8 @@ impl World {
                 conf: cfg.machine(&name),
                 name,
                 load: None,
+                readiness: Readiness::Unknown,
+                launch_env: None,
                 agents: 0,
                 jobs: 0,
             });
@@ -233,9 +243,10 @@ impl World {
                 .iter()
                 .enumerate()
                 .filter(|(i, m)| m.eligible(needs) && m.used(kind) + extra[*i] < m.cap(kind, d))
-                .map(|(i, m)| (i, m.score(kind, d, extra[i])))
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            let Some((i, _)) = best else { break };
+                .filter(|(_, m)| kind != Kind::Agent || m.readiness.usable())
+                .map(|(i, m)| (i, kind == Kind::Agent && !m.readiness.verified(), m.score(kind, d, extra[i])))
+                .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
+            let Some((i, _, _)) = best else { break };
             extra[i] += 1;
             lanes.push(i);
         }
@@ -255,6 +266,7 @@ impl World {
                     _ if m.conf.disabled => "disabled".to_string(),
                     _ if !m.reachable() => m.state.clone(),
                     _ if !needs.iter().all(|t| m.conf.tags.contains(t)) => "lacks a tag".into(),
+                    _ if kind == Kind::Agent && !m.readiness.usable() => m.readiness.label().into(),
                     _ => format!("{what} {}/{}", m.used(kind), m.cap(kind, d)),
                 };
                 format!("{} {state}", m.name)
@@ -321,6 +333,10 @@ esac"#;
 
 fn probe(on: Option<&str>) -> Option<Load> {
     let mut hc = Hc::connect().ok()?;
+    load(&mut hc, on)
+}
+
+fn load(hc: &mut Hc, on: Option<&str>) -> Option<Load> {
     let out = hc.sh(on, PROBE, &[], &Env::new(), 15.0).ok().filter(|o| o.ok())?;
     parse_load(&out.text())
 }
@@ -374,6 +390,10 @@ pub fn capture_path(hc: &mut Hc, m: &Machine) -> Option<String> {
     let path = parse_login_path(&out.text())?;
     let id = m.id.clone();
     let saved = path.clone();
+    // Cold probes run concurrently and state::update uses one temp file
+    // per process. Serialize only the short cache write, never the hc call.
+    static SAVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SAVE.lock().unwrap_or_else(|e| e.into_inner());
     crate::state::update(|st| {
         let k = st.machines.entry(id).or_default();
         k.path = Some(saved);
@@ -437,6 +457,8 @@ mod tests {
             version: "0.1.14".into(),
             conf: MachineConf::default(),
             load,
+            readiness: Readiness::Unknown,
+            launch_env: None,
             agents,
             jobs,
         }
@@ -454,6 +476,25 @@ mod tests {
         let d = Defaults::default();
         assert_eq!(w.machines[w.pick(Kind::Job, &[], &d).unwrap()].name, "studio");
         assert_eq!(w.machines[w.pick(Kind::Agent, &[], &d).unwrap()].name, "studio");
+    }
+
+    #[test]
+    fn agent_readiness_precedes_load_and_never_changes_command_placement() {
+        let mut local = machine("local", true, 7, 0, None);
+        local.readiness = Readiness::Ready(agent::Method::Unknown);
+        let mut studio = machine("studio", false, 0, 0, None);
+        studio.conf.weight = Some(100.0);
+        let mut w = world(vec![local, studio]);
+        let d = Defaults::default();
+        assert_eq!(w.spread(Kind::Agent, &[], 2, &d), [0, 1], "try unknown only after verified slots");
+        for status in [Readiness::Missing, Readiness::SignedOut, Readiness::Unavailable, Readiness::Refresh] {
+            w.machines[1].readiness = status;
+            assert_eq!(w.spread(Kind::Agent, &[], 2, &d), [0]);
+            assert_eq!(w.pick(Kind::Job, &[], &d).unwrap(), 1);
+        }
+        w.machines[0].agents += 1;
+        let problem = w.pick(Kind::Agent, &[], &d).unwrap_err();
+        assert!(problem.msg.contains("local agents 8/8") && problem.msg.contains("studio template missing"));
     }
 
     #[test]

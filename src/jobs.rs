@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use crate::git::{Repo, Snap};
 use crate::hc::{self, Hc};
 use crate::out;
+use crate::pool::agent::Agent;
 use crate::pool::{self, Kind, World, BASE, JOB, KIND, PROBE_LABEL, TREE};
 use crate::state::now_ms;
 use crate::sync::{self, Lease, Outcome, Setup, Then};
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 
 pub const RUN_HELP: &str = "herdr-pool run [options] <program|template> [task...]
 
-Starts an agent or command on the machine with the most room. Inside a git
+Checks Codex or Claude login before choosing a machine with room. Inside a git
 repository it runs in a work tree there holding a snapshot of yours
 (uncommitted and untracked files included); `pull` brings the work back.
 Agents get a footer on their task saying where they are and how to report.
@@ -63,9 +64,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
     let base = basename(&program[0]);
     let runs = templates.iter().find(|(name, _)| *name == program[0]).map(|(_, command)| command.as_str());
     let template = runs.is_some();
-    // Claude Code, which asks before working in a folder it hasn't seen.
-    let claude = basename(runs.and_then(program_of).unwrap_or(&program[0])) == "claude";
-    let kind = match template || cfg.defaults.agents.iter().any(|g| *g == base) {
+    let kind = match template || cfg.defaults.agents.iter().any(|g| *g == base || *g == program[0]) {
         true => Kind::Agent,
         false => Kind::Job,
     };
@@ -81,15 +80,31 @@ pub fn run(argv: &[String]) -> Result<i32> {
         (true, _) => Some(pool::LOCAL),
         (false, on) => on,
     };
-    // A machine that isn't there fails before any work is done.
-    if let Some(on) = on {
-        world.find(on)?;
-    }
     let here = std::env::current_dir()?;
     let repo = match a.flag("here") || a.value("cwd").is_some() {
         true => None,
         false => Repo::find(&here),
     };
+    let cwd = a.value("cwd").map(String::from).or_else(|| a.flag("here").then(|| here.to_string_lossy().into_owned()));
+    let agent = match runs {
+        Some(command) => Agent::template(&program[0], command),
+        None if kind == Kind::Agent => {
+            let agent = Agent::direct(&program[0]);
+            (!program.iter().skip(1).any(|w| agent.profile_flag(w))).then_some(agent)
+        }
+        None => None,
+    }
+    .and_then(|agent| agent.in_dir(cwd.as_deref()));
+    let count = a.num::<u32>("count")?.unwrap_or(1).max(1);
+    let stem = git_safe(a.value("name").map(String::from).unwrap_or_else(|| job_name(&program)));
+    let wait_slot = if a.flag("wait-slot") {
+        Some(Duration::try_from_secs_f64(a.num::<f64>("wait-slot")?.unwrap_or(600.0))
+            .map_err(|_| Error::usage("--wait-slot needs a nonnegative number of seconds"))?)
+    } else {
+        None
+    };
+    let route = Route { kind, needs: a.list("needs"), on, wait_slot, agent: agent.as_ref() };
+    let first = route.place(&mut hc, &mut world, &cfg, true)?;
     let snap = match &repo {
         Some(r) => {
             let s = ui::spin("Taking a snapshot of your work tree");
@@ -100,33 +115,21 @@ pub fn run(argv: &[String]) -> Result<i32> {
         }
         None => None,
     };
-    let count = a.num::<u32>("count")?.unwrap_or(1).max(1);
-    let needs = a.list("needs");
     let mut taken = taken_names(&mut hc, &world);
-    let stem = git_safe(a.value("name").map(String::from).unwrap_or_else(|| job_name(&program)));
-    let wait_slot = match a.flag("wait-slot") {
-        true => Some(a.num::<f64>("wait-slot")?.unwrap_or(600.0)),
-        false => None,
-    };
-    if on.is_none() {
-        let s = ui::spin("Looking for room");
-        world.probe(|m| m.eligible(&needs));
-        s.clear();
-    }
     let mut started = Vec::new();
     for n in 1..=count {
         let wanted = if count == 1 { stem.clone() } else { format!("{stem}-{n}") };
         let job = unique(&wanted, &taken);
         taken.insert(job.clone());
-        let i = place(&mut hc, &mut world, &cfg, kind, &needs, on, wait_slot)?;
+        let i = if n == 1 { first } else { route.place(&mut hc, &mut world, &cfg, false)? };
         let launch = Launch {
             job: &job,
             kind,
-            claude,
+            agent: agent.as_ref(),
             program: &program,
             repo: repo.as_ref(),
             snap: snap.as_ref(),
-            cwd: a.value("cwd").map(String::from).or_else(|| a.flag("here").then(|| here.to_string_lossy().into_owned())),
+            cwd: cwd.clone(),
             fresh: a.flag("fresh"),
             setup: !a.flag("no-setup"),
             footer: !a.flag("raw"),
@@ -151,53 +154,87 @@ pub fn run(argv: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-/// Where the next one goes: `--on`, else the best machine with room, waiting
-/// for room if asked to.
-fn place(
-    hc: &mut Hc,
-    world: &mut World,
-    cfg: &Config,
+struct Route<'a> {
     kind: Kind,
-    needs: &[String],
-    on: Option<&str>,
-    wait_slot: Option<f64>,
-) -> Result<usize> {
-    if let Some(on) = on {
-        let i = world.find(on)?;
-        let m = &world.machines[i];
-        if !m.reachable() {
-            fail!("{} is {}{}", m.name, m.state, m.why.as_ref().map(|w| format!(": {w}")).unwrap_or_default());
-        }
-        return Ok(i);
-    }
-    let deadline = wait_slot.map(|s| Instant::now() + Duration::from_secs_f64(s));
-    let mut waiting: Option<ui::Spin> = None;
-    loop {
-        match world.pick(kind, needs, &cfg.defaults) {
-            Ok(i) => {
-                if let Some(s) = waiting.take() {
-                    s.ok(format!("Room on {}", world.machines[i].name));
+    needs: Vec<String>,
+    on: Option<&'a str>,
+    wait_slot: Option<Duration>,
+    agent: Option<&'a Agent>,
+}
+
+impl Route<'_> {
+    /// Capacity may change while we wait. A missing executable or login
+    /// won't be fixed by a free slot, so report those before starting a wait.
+    fn place(&self, hc: &mut Hc, world: &mut World, cfg: &Config, mut fresh: bool) -> Result<usize> {
+        let began = Instant::now();
+        let mut waiting: Option<ui::Spin> = None;
+        loop {
+            let pin = self.on.map(|name| world.find(name)).transpose()?;
+            if let Some(i) = pin {
+                let m = &world.machines[i];
+                if !m.reachable() {
+                    fail!("{} is {}{}", m.name, m.state, m.why.as_ref().map(|w| format!(": {w}")).unwrap_or_default());
                 }
+            }
+            if let Some(agent) = self.agent {
+                let s = waiting.is_none().then(|| ui::spin(format!("Checking {} on the pool", agent.name())));
+                let checked = world.probe_agent(agent, &self.needs, pin);
+                if let Some(s) = s {
+                    s.clear();
+                }
+                checked?;
+            } else if fresh && pin.is_none() {
+                let s = waiting.is_none().then(|| ui::spin("Looking for room"));
+                world.probe(|m| m.eligible(&self.needs));
+                if let Some(s) = s {
+                    s.clear();
+                }
+            }
+            if let Some(i) = pin {
                 return Ok(i);
             }
-            Err(e) if deadline.is_none_or(|d| Instant::now() >= d) => return Err(e),
-            Err(e) => {
-                if waiting.is_none() {
-                    waiting = Some(ui::spin(format!("Waiting for room: {e}")));
+            let err = match world.pick(self.kind, &self.needs, &cfg.defaults) {
+                Ok(i) => {
+                    if let Some(s) = waiting.take() {
+                        s.ok(format!("Room on {}", world.machines[i].name));
+                    }
+                    self.explain(world, i);
+                    return Ok(i);
                 }
-                std::thread::sleep(Duration::from_secs(10));
-                *world = World::discover(hc, cfg)?;
-                world.probe(|m| m.eligible(needs));
+                Err(e) => e,
+            };
+            let left = self.wait_slot.unwrap_or_default().saturating_sub(began.elapsed());
+            let can_wait = self.agent.is_none() || world.machines.iter().any(|m| {
+                m.eligible(&self.needs) && m.readiness.usable() && m.cap(self.kind, &cfg.defaults) > 0
+            });
+            if left.is_zero() || !can_wait {
+                return Err(err);
             }
+            if waiting.is_none() {
+                waiting = Some(ui::spin(format!("Waiting for room: {err}")));
+            }
+            std::thread::sleep(left.min(Duration::from_secs(10)));
+            *world = World::discover(hc, cfg)?;
+            fresh = true;
         }
+    }
+
+    fn explain(&self, world: &World, selected: usize) {
+        let Some(agent) = self.agent.filter(|a| ui::live() && a.has_login()) else { return };
+        let m = &world.machines[selected];
+        let mut reasons = vec![format!("{} {} on {}", agent.name(), m.readiness.label(), m.name)];
+        for other in world.machines.iter().filter(|o| o.eligible(&self.needs) && !o.readiness.usable()) {
+            reasons.push(format!("{} {}", other.name, other.readiness.label()));
+        }
+        let tone = if m.readiness.verified() { Tone::Good } else { Tone::Warn };
+        ui::step(tone, &ui::fit(&reasons.join(" · "), ui::columns().saturating_sub(4)), &[]);
     }
 }
 
 struct Launch<'a> {
     job: &'a str,
     kind: Kind,
-    /// It runs Claude Code: its tree gets trusted first.
-    claude: bool,
+    agent: Option<&'a Agent>,
     program: &'a [String],
     repo: Option<&'a Repo>,
     snap: Option<&'a Snap>,
@@ -223,7 +260,10 @@ struct Started {
 impl Launch<'_> {
     fn start(&self, hc: &mut Hc, world: &World, i: usize, cfg: &Config) -> Result<Started> {
         let m = &world.machines[i];
-        let env = pool::env_for(hc, m);
+        let terminal_env = m.launch_env.clone().unwrap_or_else(|| pool::env_for(hc, m));
+        let mut env = terminal_env.clone();
+        env.retain(|key, _| key == "PATH");
+        let claude = self.agent.filter(|a| a.name() == "claude");
         let reply = hc::caller().and_then(|c| pool::reply_address(hc, world, m, &c));
         let mut labels = json!({JOB: self.job, KIND: self.kind.label()});
         let mut tree = None;
@@ -257,8 +297,8 @@ impl Launch<'_> {
                 }
             });
             let (slot, dir) = prepared.inspect_err(|_| repo.unpin(self.job))?;
-            if self.claude && cfg.defaults.trust {
-                match crate::trust::ensure(hc, m, &repo.key, &env) {
+            if let Some(trust_env) = claude.filter(|_| cfg.defaults.trust).and_then(|a| a.trust_env(&terminal_env)) {
+                match crate::trust::ensure(hc, m, &repo.key, &trust_env) {
                     // A person's terminal only: stdout is the job's line (or JSON).
                     Ok(crate::trust::Trust::Added) if ui::live() => {
                         ui::done(&format!("Claude Code on {} trusts this repository's trees now", m.name))
@@ -278,7 +318,7 @@ impl Launch<'_> {
             argv[i] += &footer(self.job, &m.name, self.snap.filter(|_| tree.is_some()), reply.as_deref());
         }
         let mut params = json!({
-            "argv": argv, "name": self.job, "labels": labels, "env": env,
+            "argv": argv, "name": self.job, "labels": labels, "env": terminal_env,
             "keep": self.keep, "outlive_parent": self.outlive,
         });
         if let Some(on) = &m.on {
@@ -323,7 +363,7 @@ impl Launch<'_> {
         }
         // Claude Code didn't take its task: if it is asking about trust after
         // all (its config was reset), the next run looks again.
-        if self.claude && r["first_message"]["sent"] == false {
+        if claude.is_some() && r["first_message"]["sent"] == false {
             if let Some(repo) = self.repo {
                 crate::trust::forget(m, &repo.key);
             }
@@ -464,13 +504,6 @@ fn setup_for(cfg: &Config, repo: &Repo, sha: &str) -> Option<(String, Vec<String
         }
         None => sync::default_setup(&files),
     }
-}
-
-/// `14 KB`, `3.2 MB`.
-/// The program a template's command runs: its first word after any
-/// `NAME=value` settings and `exec`/`env`.
-fn program_of(command: &str) -> Option<&str> {
-    command.split_whitespace().find(|w| !matches!(*w, "exec" | "env") && !w.split_once('=').is_some_and(|(k, _)| !k.contains('/')))
 }
 
 fn basename(program: &str) -> &str {
@@ -1317,15 +1350,6 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
-    }
-
-    #[test]
-    fn a_templates_program_skips_settings() {
-        assert_eq!(program_of("claude --model opus"), Some("claude"));
-        assert_eq!(program_of("FOO=1 BAR=x exec /opt/bin/claude"), Some("/opt/bin/claude"));
-        assert_eq!(program_of("env A=b codex"), Some("codex"));
-        assert_eq!(program_of("sh /tmp/x=y/fake.sh"), Some("sh"));
-        assert_eq!(program_of(""), None);
     }
 
     #[test]
