@@ -21,6 +21,7 @@ pub const RUN: &str = "herdr-pool.run";
 pub const OPERATION: &str = "herdr-pool.operation";
 pub const PARENT: &str = "herdr-pool.parent";
 pub const HOST: &str = "herdr-pool.host";
+pub const AGENT: &str = "herdr-pool.agent";
 /// The short-lived terminal `reply_address` starts to learn a machine's name for us.
 pub const PROBE_LABEL: &str = "herdr-pool.probe";
 

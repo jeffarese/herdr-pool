@@ -197,6 +197,77 @@ document. The tree lease keeps the operation and parent IDs so cleanup
 can distinguish a pending start or install from an abandoned checkout.
 An unconfirmed shard fails the suite and keeps its tree for recovery.
 
+## Following a job
+
+Give shared jobs a short name you can show on screen. Without `--name`,
+shared launches use the agent program name or `job`, adding a number as
+needed. This keeps words from the task out of shared terminal labels.
+
+```sh
+herdr-pool run --name parser codex "Check the parser"
+herdr-pool status
+herdr-pool ls --all
+herdr-pool wait parser
+```
+
+`status` shows live slots against their limits and lists pending reservations
+separately. A start moves from reserved to live once. An unknown load or
+capacity reading means the pool could not verify available room. A stale
+terminal is the last observation on a disconnected machine.
+
+`ls` groups reported checks, preparation and fallbacks under the agent.
+Use the address shown on this computer with `hc attach`. The same helper
+may have another name on the host. The agent's job name still selects the
+agent for `wait`, `diff`, `pull` and `rm`. Use `--all` for earlier activity.
+
+Waiting means no start has been attempted. Dispatching means a start has
+been requested. Never started means there is evidence that it did not
+run. Unknown means the result of a request is unresolved. Check for a
+terminal before trying again. Running and finished identify confirmed
+work. A finished operation can include an exit code, signal or outcome.
+
+If a sandbox blocks hc, a native fallback runs on the agent host outside
+pool limits. Its reporter can write only in a private directory reserved
+in the agent's leased tree. Git ignores its report and local ignore file.
+There is no report directory in a user checkout selected with `--here` or
+`--cwd`. A missing or unreadable report shows as unknown. If the sandbox
+denies a write, that command may be absent from the history or lack a final
+result. Its output and exit status still belong to the command. An empty
+history cannot establish spare capacity.
+
+### Reporting and reading activity
+
+On the agent host, call `JobContext::next_operation` once per action.
+Keep that operation through dispatch, terminal labels and the final
+result. Use `activity::Entry::new(&child, kind, state)`, adding `.on(core_id)`
+when execution is confirmed, `.because(reason)` and `.outcome(result)` as
+applicable. Call `record_with` with a deadline-bound connection to the
+host. Reporting is best effort. A failed report never justifies retrying
+a command.
+
+For a native fallback without hc, use the same parent and operation IDs
+with `Entry::for_ids`, `Kind::Fallback`, `.on(host_id)` and
+`.because(Reason::SandboxBlocked)`. Call `record_fallback` with the original
+absolute leased tree for running and finished updates. Supply an outcome
+on finish. The writer needs neither a shared temp directory nor access
+to the host's hc connection.
+
+The host's `herdr-pool-activity-<parent>` document keeps up to 64 operations.
+The separate untrusted fallback file holds up to 64 updates by operation
+and 32 KiB. Only validated IDs, timings and outcomes are accepted from it.
+It cannot change capacity or override a confirmed terminal. The combined
+view shows active work and at most 128 earlier results, even if hc retains
+older terminals. Removing a job clears its history and reserved files. An
+uncertain launch keeps them with the lease.
+
+`status --json` adds `tasks` alongside `machines` and `live_jobs`. The
+`ls --json` array adds the same activity to each job. Join by `parent_id`
+and `operation_id`, using core IDs for machines. Terminal addresses and
+aliases are relative to the reader. A panel worker can use
+`activity::read_peer` with a cancellable hc deadline and combine the
+readings by core ID with `activity::View::from_readings`. These reads
+leave policy and reservations unchanged.
+
 ## Shared admission
 
 The shared placement API uses one capacity document per destination, across
