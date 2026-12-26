@@ -303,8 +303,42 @@ reused or reclaimed at any time.
 
 ## Running a check
 
-From a shared agent's pool tree, use `exec` for an approved check that
-can run with empty input. For example, from a package directory run
+Start the agent as usual, for example `herdr-pool run codex` or
+`herdr-pool run claude "Check the parser"`. In a shared work tree with
+approved helpers, supported checks can use a ready helper automatically.
+The agent stays on its signed-in computer and asks for its usual approvals.
+This also works without an initial task. `--raw` leaves the task text alone.
+
+The pool adds a private directory to the agent terminal's PATH only for
+tools already installed on the host. A login shell, alias, previous PATH
+entry or explicit executable path can select the native tool instead.
+The pool never edits a shell profile. Use `command -v cargo` in the agent’s
+shell to see which copy won. Use `herdr-pool ls --all` to see where a check
+actually ran and why a check stayed on the host.
+
+Automatic routing accepts only the following noninteractive forms.
+
+| Tool | Accepted forms |
+| --- | --- |
+| Cargo | `test`, `check`, `clippy` or `build`, optionally with the flags below |
+| Go | `test`, `vet` or `build`, optionally with `.` or `./...` |
+| pytest | `pytest` with optional `-q`, `-v`, `-x`, `--quiet` or `--verbose` |
+| Make | `make` with one of `test`, `check`, `lint`, `typecheck` or `build` |
+| npm, pnpm, Yarn, Bun | `test` or `run` followed by `test`, `lint`, `typecheck`, `type-check` or `build`. pnpm, Yarn and Bun also accept the lint and type-check names directly. |
+| TypeScript, Ruff | `tsc --noEmit`, `ruff check` or `ruff check .` |
+
+Cargo accepts `-q`, `--quiet`, `--locked`, `--offline`, `--frozen`,
+`--workspace`, `--all-features`, `--no-default-features`, `--all-targets`,
+`--lib`, `--tests` and `--release`. Builds require declared outputs.
+Repository rules can narrow this list. Other arguments, nested repositories
+and commands outside the tree use the native tool. So do checks with a
+different home directory or a recognized override such as `RUSTFLAGS`,
+`NODE_OPTIONS`, `VIRTUAL_ENV` or `GOFLAGS`. If a check depends on a custom
+variable or service, use `local_commands` or `local_only`. The pool cannot
+infer every project-specific dependency.
+
+Automatic checks use the same path as `herdr-pool exec`. For an explicitly
+approved check with additional arguments, from a package directory run
 
 ```sh
 herdr-pool exec -- cargo test -- "parser handles spaces" </dev/null
@@ -315,13 +349,26 @@ uncommitted edits and new files. A terminal, pipe or redirected input
 file keeps the original command in the current environment. Interactive
 work needs the agent's own terminal.
 
-Each check reserves a compute slot on a compatible, ready helper or,
+A routed check reserves a compute slot on a compatible, ready helper or,
 if none is ready, on the agent host. A helper needs Git, Python 3 and
 the project's tools on its login PATH. It needs no agent login. The
 supervisor passes the command its exact arguments and only the helper's
 HOME and PATH. Choose commands you trust on that computer. Keep checks
 that need private inputs, a particular environment or local state on
 the host with the [repository rules](#repository-rules).
+
+If the sandbox denies starting hc before any request can leave, the
+wrapper runs the already permitted command once in the same sandbox.
+It keeps the original arguments, working directory, environment, streams
+and exit status. This exceptional run is outside pool capacity accounting.
+The agent's tree holds a best-effort [fallback report](#following-a-job).
+A command denial, timeout, lost reply or failed check never triggers a
+second execution. Setup, helper programs, native execution and nested
+pool calls all use a PATH without the wrappers.
+
+The preparation worker holds no slot while it watches for terminal exit
+and removes the private links. It keeps them through an idle turn.
+`rm` and `gc` also remove them if the worker lost its connection.
 
 Preparation can finish long before a check starts. Each operation takes
 its own worktree lease before checkout, checks setup inputs in that tree,

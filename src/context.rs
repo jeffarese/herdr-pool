@@ -168,11 +168,15 @@ pub(crate) fn new_id() -> Result<String> {
 impl Target {
     /// Expand only on the owning computer, as in sync's shell prelude.
     pub(crate) fn local_root(&self) -> std::path::PathBuf {
-        match self.root.as_str() {
-            "~" => crate::config::home(),
-            path if path.starts_with("~/") => crate::config::home().join(&path[2..]),
-            path => path.into(),
-        }
+        expand_root(&self.root)
+    }
+}
+
+pub(crate) fn expand_root(root: &str) -> std::path::PathBuf {
+    match root {
+        "~" => crate::config::home(),
+        path if path.starts_with("~/") => crate::config::home().join(&path[2..]),
+        path => path.into(),
     }
 }
 
@@ -295,6 +299,7 @@ impl JobContext {
 
     pub fn forget(hc: &mut Hc, host: &Machine, operation: &str) -> Result<()> {
         if let Some((job, version)) = Self::stored(hc, host, operation)? {
+            crate::wrappers::forget(hc, host, &job);
             crate::activity::forget(hc, host, &job);
             let name = format!("herdr-pool-job-{operation}");
             hc.doc_set(host.on.as_deref(), &name, &serde_json::Value::Null, version)

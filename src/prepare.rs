@@ -20,7 +20,7 @@ use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// This is the only additional round trip in run. Never repeat an
+/// Warm up independently of the caller. Never repeat an
 /// unacknowledged terminal.run. The worker has no pool job label and
 /// consumes no slot. Only its admitted work on a helper does.
 pub(crate) fn start(host: &Machine, job: &JobContext, local: &str, dir: &str, env: &Env) {
@@ -68,6 +68,8 @@ pub(crate) fn command(args: &[String]) -> Result<i32> {
         Ok(done) => done,
     };
     let _ = last.record();
+    drop(parent);
+    crate::wrappers::until_exit(&job, local);
     Ok(0)
 }
 

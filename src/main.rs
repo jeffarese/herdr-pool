@@ -37,6 +37,7 @@ mod sync;
 mod transfer;
 mod trust;
 mod ui;
+mod wrappers;
 
 /// A command: its name, its arguments, what it does.
 type Command = (&'static str, &'static str, &'static str);
@@ -121,8 +122,11 @@ fn usage() -> String {
 
 fn main() {
     signal::guard();
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    let code = match dispatch(&argv) {
+    let result = wrappers::enter().unwrap_or_else(|| {
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        dispatch(&argv)
+    });
+    let code = match result {
         Ok(code) => code,
         Err(e) => {
             ui::restore();
@@ -149,6 +153,7 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
         }
     };
     match cmd {
+        "__wrappers" => wrappers::command(rest),
         "__prepare" => prepare::command(rest),
         "__activity" => activity::command(rest),
         "__sharing-check" => sharing::check_here(rest),

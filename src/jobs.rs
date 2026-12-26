@@ -29,6 +29,8 @@ host logins and limits even with --on. In a git repository, the job gets
 a work tree with a snapshot including uncommitted and untracked files.
 Use `pull` to bring the work back.
 Agents get a footer on their task saying where they are and how to report.
+Shared agents can run ordinary checks on approved helpers automatically.
+Use herdr-pool ls --all to see where they ran.
 Claude Code is told to trust the repository's pool trees on that machine
 first, so it doesn't stop to ask (trust = false in the config: it asks).
 
@@ -289,12 +291,18 @@ impl Launch<'_> {
             cwd = Some(dir.clone());
             tree = Some((repo.key.clone(), slot, dir));
         }
+        let wrapped = place.context().filter(|_| self.kind == Kind::Agent).and_then(|job| {
+            crate::wrappers::for_agent(hc, m, job, self.agent?, &tree.as_ref()?.2, &env)
+        });
         let mut argv = self.program.to_vec();
         if let Some(i) = task_at(&argv).filter(|_| self.kind == Kind::Agent && self.footer) {
             argv[i] += &footer(self.job, &m.name, self.snap.filter(|_| tree.is_some()), reply.as_deref());
+            if wrapped.is_some() {
+                argv[i] += " Run checks normally. Supported checks use herdr-pool exec automatically under your usual permissions.";
+            }
         }
         let mut params = json!({
-            "argv": argv, "name": self.job, "labels": labels, "env": env,
+            "argv": argv, "name": self.job, "labels": labels, "env": wrapped.as_ref().unwrap_or(&env),
             "keep": self.keep, "outlive_parent": self.outlive,
         });
         if let Some(on) = &m.on {
@@ -477,10 +485,25 @@ fn footer(job: &str, machine: &str, snap: Option<&Snap>, reply: Option<&str>) ->
     s
 }
 
-/// Where the task is: the last argument after the program that isn't a flag
-/// (`claude --model opus "Fix it" --verbose`).
+/// Keep a footer out of option values even on an interactive launch that
+/// supplies a model, approval mode or sandbox policy but no initial task.
 fn task_at(program: &[String]) -> Option<usize> {
-    (1..program.len()).rev().find(|&i| !program[i].starts_with('-'))
+    let codex = basename(program.first()?) == "codex";
+    let mut args = program.iter().enumerate().skip(1);
+    let mut task = None;
+    while let Some((i, word)) = args.next() {
+        match word.as_str() {
+            "--" => return args.next_back().map(|(i, _)| i).or(task),
+            "--model" | "-m" | "--permission-mode" | "--allowedTools" | "--allowed-tools" | "--disallowedTools"
+            | "--disallowed-tools" | "--tools" | "--add-dir" | "--append-system-prompt" | "--system-prompt"
+            | "--settings" | "--mcp-config" | "--agent" | "--sandbox" | "--ask-for-approval" | "--profile"
+            | "--config" | "--cd" => { args.next(); }
+            "-a" | "-s" | "-p" | "-c" | "-C" if codex => { args.next(); }
+            _ if !word.starts_with('-') => task = Some(i),
+            _ => {}
+        }
+    }
+    task
 }
 
 /// A name from the task's first words: `fix-the-failing` for "Fix the failing
@@ -1492,6 +1515,10 @@ mod tests {
         assert_eq!(task_at(&s(&["claude", "--model", "opus", "Fix it"])), Some(3));
         assert_eq!(task_at(&s(&["claude"])), None);
         assert_eq!(task_at(&s(&["claude", "--continue"])), None);
+        assert_eq!(task_at(&s(&["claude", "--permission-mode", "default"])), None);
+        assert_eq!(task_at(&s(&["claude", "-p", "Fix it", "--model", "opus"])), Some(2));
+        assert_eq!(task_at(&s(&["codex", "--no-daemon", "--sandbox", "read-only", "-a", "on-request"])), None);
+        assert_eq!(task_at(&s(&["codex", "-p", "settings", "Fix it"])), Some(3));
     }
 
     #[test]
