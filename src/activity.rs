@@ -76,6 +76,10 @@ pub enum Reason {
     Cancelled,
     ParentExited,
     ResultPending,
+    ResultReturned,
+    ResultSaved,
+    ResultDiscarded,
+    UnsafeOutput,
     Warm,
 }
 
@@ -101,6 +105,10 @@ impl Reason {
             Self::Cancelled => "cancelled",
             Self::ParentExited => "agent exited",
             Self::ResultPending => "results pending",
+            Self::ResultReturned => "changes returned",
+            Self::ResultSaved => "patch saved",
+            Self::ResultDiscarded => "result discarded",
+            Self::UnsafeOutput => "unsafe output path. Check .herdr-pool.shared.toml and file links",
             Self::Warm => "already prepared",
         }
     }
@@ -250,6 +258,24 @@ fn unavailable() -> Error {
 
 fn document(parent: &str) -> String {
     format!("herdr-pool-activity-{parent}")
+}
+
+/// Resolving a check can only change its pending annotation. Preserve
+/// the original exit, execution core and timestamps, including on retry.
+pub(crate) fn resolved(hc: &mut impl Documents, host: &Machine, parent: &str, operation: &str, helper: &str, discard: bool) -> Result<()> {
+    let on = host.on.as_deref();
+    for _ in 0..16 {
+        let (mut book, version) = Book::read(hc, on, &host.id, parent)?;
+        let Some(row) = book.entries.iter_mut().find(|e| {
+            e.kind == Kind::Check && e.operation_id == operation && e.execution_id.as_deref() == Some(helper)
+                && e.state == State::Finished && e.reason == Some(Reason::ResultPending)
+        }) else { return Ok(()) };
+        row.reason = Some(if discard { Reason::ResultDiscarded } else { Reason::ResultSaved });
+        if hc.set(on, &document(parent), &book.encode()?, version)? {
+            return Ok(());
+        }
+    }
+    Err(unavailable())
 }
 
 /// One row per operation, even when a write was acknowledged late. A lost

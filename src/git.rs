@@ -35,7 +35,7 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
     git_env(dir, args, &[], None)
 }
 
-fn git_env(dir: &Path, args: &[&str], env: &[(&str, &str)], input: Option<&[u8]>) -> Result<String> {
+pub(crate) fn git_env(dir: &Path, args: &[&str], env: &[(&str, &str)], input: Option<&[u8]>) -> Result<String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args).envs(env.iter().copied());
     cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
