@@ -2,8 +2,9 @@
 //! No login output, identity or credential comes back through hc.
 
 use super::{Machine, World};
+use crate::config::Defaults;
 use crate::error::Result;
-use crate::hc::{Env, Hc};
+use crate::hc::{Env, Hc, ProbeDeadline};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -25,7 +26,9 @@ pub enum Readiness {
     /// No supported login check (a wrapper, for instance). Still usable.
     #[default]
     Unknown,
-    /// The check could not finish. Do not send code on that evidence.
+    /// hc answered but the login command overran its budget. Last resort.
+    TimedOut,
+    /// The connection or probe failed. We don't know if we can launch here.
     Unavailable,
     /// hc resolves the template on the destination. Its copy is absent or different.
     Refresh,
@@ -37,7 +40,16 @@ impl Readiness {
     }
 
     pub fn usable(self) -> bool {
-        matches!(self, Self::Ready(_) | Self::Unknown)
+        matches!(self, Self::Ready(_) | Self::Unknown | Self::TimedOut)
+    }
+
+    pub(super) fn rank(self) -> u8 {
+        match self {
+            Self::Ready(_) => 0,
+            Self::Unknown => 1,
+            Self::TimedOut => 2,
+            _ => 3,
+        }
     }
 
     pub fn label(self) -> &'static str {
@@ -46,6 +58,7 @@ impl Readiness {
             Self::SignedOut => "signed out",
             Self::Missing => "missing",
             Self::Unknown => "login unknown",
+            Self::TimedOut => "login unverified (check timed out)",
             Self::Unavailable => "check unavailable",
             Self::Refresh => "template missing or different",
         }
@@ -57,13 +70,16 @@ impl Readiness {
 pub struct Agent {
     program: String,
     settings: Env,
+    /// A flag or environment setting can affect auth without changing
+    /// which executable runs or where Claude stores folder trust.
+    opaque_login: bool,
     template: Option<(String, String)>,
     cwd: Option<String>,
 }
 
 impl Agent {
     pub fn direct(program: &str) -> Self {
-        Self { program: program.into(), settings: Env::new(), template: None, cwd: None }
+        Self { program: program.into(), settings: Env::new(), opaque_login: false, template: None, cwd: None }
     }
 
     /// hc runs template commands with sh -c. Only recognize a single literal
@@ -72,6 +88,7 @@ impl Agent {
         let words = words(command)?;
         let mut words = words.iter().map(String::as_str).peekable();
         let mut settings = Env::new();
+        let mut opaque_login = false;
         let mut env = false;
         let mut exec = false;
         let program = loop {
@@ -89,6 +106,17 @@ impl Agent {
                     "CODEX_HOME" | "CLAUDE_CONFIG_DIR" | "HOME" | "XDG_CONFIG_HOME" if Path::new(value).is_absolute() => {}
                     "PATH" if value.split(':').all(|p| Path::new(p).is_absolute()) => {}
                     "LANG" | "LC_ALL" | "LC_CTYPE" | "NO_COLOR" | "FORCE_COLOR" | "TERM" | "CI" => {}
+                    // Model choices don't select a login. Leave the values
+                    // in the template, never send them to a candidate.
+                    "ANTHROPIC_MODEL" | "ANTHROPIC_SMALL_FAST_MODEL" | "ANTHROPIC_DEFAULT_OPUS_MODEL"
+                    | "ANTHROPIC_DEFAULT_SONNET_MODEL" | "ANTHROPIC_DEFAULT_HAIKU_MODEL" => continue,
+                    "CODEX_HOME" | "CLAUDE_CONFIG_DIR" | "HOME" | "XDG_CONFIG_HOME" | "PATH" | "ENV" | "BASH_ENV" => return None,
+                    _ if variable(key) => {
+                        // This might be a key. Don't copy it or check the
+                        // account that happens to be active without it.
+                        opaque_login = true;
+                        continue;
+                    }
                     _ => return None,
                 }
                 settings.insert(key.into(), value.into());
@@ -97,12 +125,13 @@ impl Agent {
             }
         };
         let mut agent = Self::direct(program);
-        if !agent.has_login() || name.contains('/') || words.any(|w| agent.profile_flag(w)) {
+        if !agent.has_login() || name.contains('/') {
             return None;
         }
         agent.settings = settings;
+        agent.opaque_login = opaque_login;
         agent.template = Some((name.into(), command_sum(command)?));
-        Some(agent)
+        agent.arguments(words)
     }
 
     pub fn in_dir(mut self, cwd: Option<&str>) -> Option<Self> {
@@ -125,15 +154,17 @@ impl Agent {
         matches!(self.name(), "claude" | "codex")
     }
 
-    /// Settings that can change the login or provider. Don't invent a status
-    /// check for an invocation we can't reproduce safely.
-    pub fn profile_flag(&self, word: &str) -> bool {
-        let flag = word.split('=').next().unwrap_or_default();
-        match self.name() {
-            "codex" => matches!(flag, "--profile" | "-p" | "--config" | "-c" | "--oss" | "--provider"),
-            "claude" => matches!(flag, "--settings" | "--setting-sources" | "--profile"),
-            _ => false,
+    pub fn arguments<'a>(mut self, words: impl Iterator<Item = &'a str>) -> Option<Self> {
+        for word in words {
+            let flag = word.split('=').next().unwrap_or_default();
+            match (self.name(), flag) {
+                ("codex", "--profile" | "-p" | "--config" | "-c" | "--oss" | "--provider")
+                | ("claude", "--profile") => return None,
+                ("claude", "--settings" | "--setting-sources") => self.opaque_login = true,
+                _ => {}
+            }
         }
+        Some(self)
     }
 
     pub fn remedy(&self, status: Readiness) -> String {
@@ -148,6 +179,7 @@ impl Agent {
             Readiness::Refresh if self.template.is_none() => "use the program's absolute path".into(),
             Readiness::Refresh => "run herdr-pool refresh".into(),
             Readiness::Unavailable => "check the connection and retry".into(),
+            Readiness::TimedOut => "retry the login check on this machine".into(),
             Readiness::Unknown => format!("check {name} on this machine"),
             Readiness::Ready(_) => String::new(),
         }
@@ -193,9 +225,11 @@ impl Agent {
         let direct = if m.on.is_some() && !self.program.contains('/') { "direct" } else { "" };
         argv.push(template.map_or(direct, |(_, sum)| sum).into());
         argv.push(self.program.clone());
+        argv.push(if self.opaque_login { "presence" } else { "login" }.into());
         argv.extend(self.settings.iter().map(|(key, value)| format!("{key}={value}")));
         match hc.exec(m.on.as_deref(), &argv, self.cwd.as_deref(), env, None, 2.0) {
-            Ok(out) if !out.timed_out => match out.code {
+            Ok(out) if out.timed_out => Readiness::TimedOut,
+            Ok(out) => match out.code {
                 Some(0) => Readiness::Ready(Method::Unknown),
                 Some(20) => Readiness::Ready(Method::Subscription),
                 Some(21) => Readiness::Ready(Method::Provider),
@@ -203,9 +237,10 @@ impl Agent {
                 Some(11) => Readiness::Missing,
                 Some(12) => Readiness::Unknown,
                 Some(13) => Readiness::Refresh,
+                Some(14) => Readiness::TimedOut,
                 _ => Readiness::Unavailable,
             },
-            _ => Readiness::Unavailable,
+            Err(_) => Readiness::Unavailable,
         }
     }
 }
@@ -226,11 +261,12 @@ elif [ "$2" = direct ] && [ -f "$dir/$3.md" ]; then
   # A template on this core alone would shadow a direct command at launch.
   exit 13
 fi
-program=$3
-shift 3
+program=$3 check=$4
+shift 4
 for setting do export "$setting"; done
 path=$(command -v "$program") || exit 11
 [ -f "$path" ] && [ -x "$path" ] || exit 11
+[ "$check" = login ] || exit 12
 case ${program##*/} in
   codex) set -- login status ;;
   claude) set -- auth status ;;
@@ -243,6 +279,8 @@ esac
   printf '\n%d\n' "$?"
 } | /usr/bin/awk -v cmd="$1" '
   /^(error: )?([Uu]nrecognized subcommand|[Uu]nknown (command|subcommand))[ :]/ { unsupported=1 }
+  cmd == "login" && /^Not logged in[[:space:]]*$/ { signed_out=1 }
+  cmd == "auth" && /(^|[{,])[[:space:]]*"loggedIn"[[:space:]]*:[[:space:]]*false[[:space:]]*([,}]|$)/ { signed_out=1 }
   cmd == "login" && /^Logged in using ChatGPT$/ { subscription++ }
   cmd == "login" && /^(API key configured - |Logged in using (an API key|Amazon Bedrock ))/ { provider++ }
   cmd == "auth" && /^[[:space:]]*[{]/ { opened++ }
@@ -250,11 +288,12 @@ esac
   cmd == "auth" && /(^|[{,])[[:space:]]*"authMethod"[[:space:]]*:[[:space:]]*"claude\.ai"[[:space:]]*([,}]|$)/ { subscription++ }
   cmd == "auth" && /(^|[{,])[[:space:]]*"authMethod"[[:space:]]*:[[:space:]]*"(api_key|api_key_helper|third_party)"[[:space:]]*([,}]|$)/ { provider++ }
   END {
-    if ($0 == "124" || $0+0 >= 128) exit 14
+    if ($0 == "124") exit 14
+    if ($0+0 >= 128) exit 15
     if ($0 == "126" || $0 == "127") exit 11
     if (unsupported) exit 12
-    if ($0 == "1") exit 10
-    if ($0 != "0") exit 12
+    if ($0 == "1" && signed_out) exit 10
+    if ($0 != "0" || signed_out) exit 12
     if (cmd == "auth" && (opened != 1 || closed != 1)) exit 0
     if (provider == 1 && !subscription) exit 21
     if (subscription == 1 && !provider) exit 20
@@ -273,15 +312,24 @@ fn command_sum(command: &str) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+fn variable(key: &str) -> bool {
+    let mut chars = key.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// A small literal subset of shell words, including quoted paths with spaces.
 /// Decline expansions, substitutions, redirections and compound commands.
 fn words(command: &str) -> Option<Vec<String>> {
+    if command.contains(['\n', '\r', '\0']) {
+        return None;
+    }
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote = None;
     for ch in command.chars() {
         match (quote, ch) {
-            (_, '\n' | '\r' | '\0') => return None,
+            (None, '#') if word.is_empty() => break,
             (Some(q), c) if q == c => quote = None,
             (Some('"'), '$' | '`' | '\\') => return None,
             (Some(_), c) => word.push(c),
@@ -302,30 +350,39 @@ fn words(command: &str) -> Option<Vec<String>> {
 }
 
 impl World {
-    /// An independent line per candidate, with one wall deadline covering
-    /// login PATH discovery, the login check and load. A pin probes only itself.
-    pub fn probe_agent(&mut self, agent: &Agent, needs: &[String], pin: Option<usize>) -> Result<()> {
+    /// Cold login shells can take seconds to build their PATH. Give them the
+    /// usual 30 s plus transport time, unless a verified machine has room.
+    /// The shorter login and load budgets start only once we know the PATH.
+    pub fn probe_agent(&mut self, agent: &Agent, needs: &[String], pin: Option<usize>, defaults: &Defaults) -> Result<()> {
         let candidate = |i, m: &Machine| m.reachable() && pin.map_or_else(|| m.eligible(needs), |p| i == p);
+        let paths = ProbeDeadline::new(Duration::from_secs(32));
         std::thread::scope(|s| {
             for (i, m) in self.machines.iter_mut().enumerate() {
                 if !candidate(i, m) {
                     continue;
                 }
+                let paths = &paths;
                 s.spawn(move || {
-                    let result = Hc::probe(Duration::from_secs(4), |hc| {
-                        let env = agent.launch_env(m, super::env_for(hc, m));
-                        let status = agent.check(hc, m, &env);
-                        let load = if pin.is_none() && status.usable() { super::load(hc, m.on.as_deref()) } else { None };
-                        (env, status, load)
+                    m.readiness = Readiness::Unavailable;
+                    m.launch_env = None;
+                    m.load = None;
+                    let env = super::known_env(m).or_else(|| {
+                        paths.probe(|hc| super::capture_path(hc, m)).flatten().map(super::path_env)
                     });
-                    match result {
-                        Some((env, status, load)) => {
-                            m.launch_env = Some(env);
-                            m.readiness = status;
-                            m.load = load;
+                    let Some(env) = env else { return };
+                    let env = agent.launch_env(m, env);
+                    Hc::probe(Duration::from_secs(4), |hc| {
+                        m.readiness = agent.check(hc, m, &env);
+                        m.launch_env = Some(env);
+                        if m.readiness.verified() && m.agents < m.cap(super::Kind::Agent, defaults) {
+                            paths.shorten(Duration::from_millis(500));
                         }
-                        None => m.readiness = Readiness::Unavailable,
-                    }
+                        // Load is optional. Even if this line hangs, retain
+                        // the login result that has already come back.
+                        if pin.is_none() && m.readiness.usable() {
+                            m.load = super::load(hc, m.on.as_deref(), 1.0);
+                        }
+                    });
                 });
             }
         });
@@ -378,14 +435,31 @@ mod tests {
         for command in [
             "", "sh -c 'codex'", "cd /tmp && claude", "claude; echo hacked", "codex || other", "claude | cat",
             "codex $(touch surprise)", "claude `date`", "claude > file", "claude\nother", "CLAUDE_CONFIG_DIR=$HOME/alt claude",
-            "CODEX_HOME=../local codex", "env -i claude", "OPENAI_API_KEY=secret codex", "BASH_ENV=/tmp/file claude",
-            "codex --profile other", "claude --settings /tmp/file", "wrapper claude", "sh /tmp/x=y/fake.sh",
+            "CODEX_HOME=../local codex", "env -i claude", "BASH_ENV=/tmp/file claude",
+            "codex --profile other", "claude --profile other", "wrapper claude", "sh /tmp/x=y/fake.sh",
+            "claude # comment\nother", "CLAUDE_CONFIG_DIR=../other claude", "PATH=.:/bin claude",
         ] {
             assert!(Agent::template("review", command).is_none(), "{command}");
         }
         let changed_home = Agent::template("review", "HOME=/other claude -c").unwrap();
         assert!(changed_home.trust_env(&Env::new()).is_none());
         assert!(Agent::template("review", "codex -p another").is_none());
+    }
+
+    #[test]
+    fn login_and_trust_have_different_requirements() {
+        let model = Agent::template("review", "ANTHROPIC_MODEL=opus /path/claude # nightly").unwrap();
+        assert!(!model.opaque_login && model.settings.is_empty());
+        assert!(model.trust_env(&Env::new()).is_some());
+        for command in ["FOO=1 BAR=x exec /path/claude", "claude --settings x.json", "ANTHROPIC_API_KEY=secret claude"] {
+            let a = Agent::template("review", command).unwrap();
+            assert!(a.opaque_login && a.settings.is_empty(), "{command}");
+            assert!(a.trust_env(&Env::new()).is_some());
+        }
+        let a = Agent::template("review", "XDG_CONFIG_HOME=/other claude --settings x.json").unwrap();
+        assert!(a.opaque_login && a.trust_env(&Env::new()).is_none());
+        let a = Agent::template("build", "OPENAI_API_KEY=secret codex").unwrap();
+        assert!(a.opaque_login && a.settings.is_empty());
     }
 
     #[test]
@@ -400,14 +474,18 @@ mod tests {
         let check = |tool: &str, answer: &str, status: &str| {
             let out = Command::new("/bin/sh").env_clear().env("PATH", &dir)
                 .env("ANSWER", answer).env("STATUS", status)
-                .args(["-c", CHECK, "sh", "", "", tool]).output().unwrap();
+                .args(["-c", CHECK, "sh", "", "", tool, "login"]).output().unwrap();
             assert!(out.stdout.is_empty() && out.stderr.is_empty());
             out.status.code().unwrap()
         };
         assert_eq!(check("codex", "Logged in using ChatGPT", "0"), 20);
         assert_eq!(check("codex", "API key configured - PRIVATE_CANARY", "0"), 21);
         assert_eq!(check("codex", "Logged in using another provider", "0"), 0);
-        assert_eq!(check("codex", "Logged in using ChatGPT", "1"), 10);
+        assert_eq!(check("codex", "Not logged in", "1"), 10);
+        assert_eq!(check("codex", "Error loading configuration", "1"), 12);
+        assert_eq!(check("codex", "Logged in using ChatGPT", "1"), 12);
+        assert_eq!(check("claude", r#"{"loggedIn": false}"#, "1"), 10);
+        assert_eq!(check("claude", "Error loading settings", "1"), 12);
         assert_eq!(check("codex", "error: unrecognized subcommand status", "1"), 12);
         assert_eq!(check("claude", "{\n  \"authMethod\": \"claude.ai\",\n  \"email\": \"canary@example.test\"\n}", "0"), 20);
         for method in ["api_key", "api_key_helper", "third_party"] {
@@ -427,13 +505,14 @@ mod tests {
         std::fs::write(&executable, r#"#!/bin/sh
 echo private-canary
 echo private-canary >&2
+[ "$STATUS" != 1 ] || echo 'Not logged in' >&2
 [ "$*" = "login status" ] && [ "$CODEX_HOME" = "/work profile" ] || exit 99
 exit "$STATUS"
 "#).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let check = |program: &str, status: &str| {
             let out = Command::new("/bin/sh").env_clear().env("PATH", &dir).env("STATUS", status)
-                .args(["-c", CHECK, "sh", "", "", program, "CODEX_HOME=/work profile"]).output().unwrap();
+                .args(["-c", CHECK, "sh", "", "", program, "login", "CODEX_HOME=/work profile"]).output().unwrap();
             assert!(out.stdout.is_empty() && out.stderr.is_empty());
             out.status.code().unwrap()
         };

@@ -244,7 +244,7 @@ impl World {
                 .enumerate()
                 .filter(|(i, m)| m.eligible(needs) && m.used(kind) + extra[*i] < m.cap(kind, d))
                 .filter(|(_, m)| kind != Kind::Agent || m.readiness.usable())
-                .map(|(i, m)| (i, kind == Kind::Agent && !m.readiness.verified(), m.score(kind, d, extra[i])))
+                .map(|(i, m)| (i, if kind == Kind::Agent { m.readiness.rank() } else { 0 }, m.score(kind, d, extra[i])))
                 .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
             let Some((i, _, _)) = best else { break };
             extra[i] += 1;
@@ -333,11 +333,11 @@ esac"#;
 
 fn probe(on: Option<&str>) -> Option<Load> {
     let mut hc = Hc::connect().ok()?;
-    load(&mut hc, on)
+    load(&mut hc, on, 15.0)
 }
 
-fn load(hc: &mut Hc, on: Option<&str>) -> Option<Load> {
-    let out = hc.sh(on, PROBE, &[], &Env::new(), 15.0).ok().filter(|o| o.ok())?;
+fn load(hc: &mut Hc, on: Option<&str>, timeout: f64) -> Option<Load> {
+    let out = hc.sh(on, PROBE, &[], &Env::new(), timeout).ok().filter(|o| o.ok())?;
     parse_load(&out.text())
 }
 
@@ -371,18 +371,18 @@ pub fn parse_login_path(text: &str) -> Option<String> {
 /// The environment work runs with on `m`: here, ours; there, its login PATH
 /// (asked once, then remembered).
 pub fn env_for(hc: &mut Hc, m: &Machine) -> Env {
-    let mut env = Env::new();
+    known_env(m).or_else(|| capture_path(hc, m).map(path_env)).unwrap_or_default()
+}
+
+fn path_env(path: String) -> Env {
+    Env::from([("PATH".into(), path)])
+}
+
+fn known_env(m: &Machine) -> Option<Env> {
     if m.on.is_none() {
-        if let Ok(path) = std::env::var("PATH") {
-            env.insert("PATH".into(), path);
-        }
-        return env;
+        return Some(std::env::var("PATH").map(path_env).unwrap_or_default());
     }
-    let known = crate::state::load().machines.get(&m.id).and_then(|k| k.path.clone());
-    if let Some(path) = known.or_else(|| capture_path(hc, m)) {
-        env.insert("PATH".into(), path);
-    }
-    env
+    crate::state::load().machines.get(&m.id)?.path.clone().map(path_env)
 }
 
 pub fn capture_path(hc: &mut Hc, m: &Machine) -> Option<String> {
@@ -487,6 +487,10 @@ mod tests {
         let mut w = world(vec![local, studio]);
         let d = Defaults::default();
         assert_eq!(w.spread(Kind::Agent, &[], 2, &d), [0, 1], "try unknown only after verified slots");
+        w.machines[0].readiness = Readiness::Unknown;
+        w.machines[1].readiness = Readiness::TimedOut;
+        assert_eq!(w.spread(Kind::Agent, &[], 2, &d), [0, 1], "a timeout is the last resort");
+        w.machines[0].readiness = Readiness::Ready(agent::Method::Unknown);
         for status in [Readiness::Missing, Readiness::SignedOut, Readiness::Unavailable, Readiness::Refresh] {
             w.machines[1].readiness = status;
             assert_eq!(w.spread(Kind::Agent, &[], 2, &d), [0]);

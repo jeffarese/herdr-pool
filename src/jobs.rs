@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::git::{Repo, Snap};
 use crate::hc::{self, Hc};
 use crate::out;
-use crate::pool::agent::Agent;
+use crate::pool::agent::{Agent, Readiness};
 use crate::pool::{self, Kind, World, BASE, JOB, KIND, PROBE_LABEL, TREE};
 use crate::state::now_ms;
 use crate::sync::{self, Lease, Outcome, Setup, Then};
@@ -88,10 +88,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
     let cwd = a.value("cwd").map(String::from).or_else(|| a.flag("here").then(|| here.to_string_lossy().into_owned()));
     let agent = match runs {
         Some(command) => Agent::template(&program[0], command),
-        None if kind == Kind::Agent => {
-            let agent = Agent::direct(&program[0]);
-            (!program.iter().skip(1).any(|w| agent.profile_flag(w))).then_some(agent)
-        }
+        None if kind == Kind::Agent => Agent::direct(&program[0]).arguments(program.iter().skip(1).map(String::as_str)),
         None => None,
     }
     .and_then(|agent| agent.in_dir(cwd.as_deref()));
@@ -178,7 +175,7 @@ impl Route<'_> {
             }
             if let Some(agent) = self.agent {
                 let s = waiting.is_none().then(|| ui::spin(format!("Checking {} on the pool", agent.name())));
-                let checked = world.probe_agent(agent, &self.needs, pin);
+                let checked = world.probe_agent(agent, &self.needs, pin, &cfg.defaults);
                 if let Some(s) = s {
                     s.clear();
                 }
@@ -191,6 +188,7 @@ impl Route<'_> {
                 }
             }
             if let Some(i) = pin {
+                self.explain(world, i);
                 return Ok(i);
             }
             let err = match world.pick(self.kind, &self.needs, &cfg.defaults) {
@@ -220,10 +218,22 @@ impl Route<'_> {
     }
 
     fn explain(&self, world: &World, selected: usize) {
-        let Some(agent) = self.agent.filter(|a| ui::live() && a.has_login()) else { return };
+        let Some(agent) = self.agent.filter(|a| a.has_login()) else { return };
         let m = &world.machines[selected];
+        if m.readiness == Readiness::TimedOut {
+            let msg = format!("{} login check timed out on {} · starting unverified", agent.name(), m.name);
+            if ui::live() {
+                ui::step(Tone::Warn, &msg, &[]);
+            } else {
+                eprintln!("herdr-pool: {msg}");
+            }
+            return;
+        }
+        if !ui::live() || self.on.is_some() {
+            return;
+        }
         let mut reasons = vec![format!("{} {} on {}", agent.name(), m.readiness.label(), m.name)];
-        for other in world.machines.iter().filter(|o| o.eligible(&self.needs) && !o.readiness.usable()) {
+        for other in world.machines.iter().filter(|o| o.eligible(&self.needs) && (!o.readiness.usable() || o.readiness == Readiness::TimedOut)) {
             reasons.push(format!("{} {}", other.name, other.readiness.label()));
         }
         let tone = if m.readiness.verified() { Tone::Good } else { Tone::Warn };

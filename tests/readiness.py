@@ -29,14 +29,19 @@ case "$*" in
     case $(cat "$mode") in
       ready) exit 0 ;;
       once) echo out > "$mode"; exit 0 ;;
-      slow) exec sleep 60 ;;
+      slow) exec sleep 2.5 ;;
       unknown) exit 2 ;;
-      *) exit 1 ;;
+      broken) echo 'Error loading configuration' >&2; exit 1 ;;
+      out)
+        if [ "$tool" = codex ]; then echo 'Not logged in' >&2
+        else echo '{"loggedIn": false}'; fi
+        exit 1 ;;
+      *) exit 3 ;;
     esac ;;
 esac
 printf '%s|%s|%s|%s|%s\n' "$host" "$tool" "${CODEX_HOME:-}" "${CLAUDE_CONFIG_DIR:-}" "$*" >> "$root/launches"
 printf '\033]7501;state=idle\033\\'
-case "$*" in *--model*) read -r line ;; *hold*) read -r line ;; esac
+case "$*" in *--model*|"--no-daemon hold"*) read -r line ;; esac
 exit 0
 '''
 
@@ -50,7 +55,15 @@ def exercise(root):
         f.write_text(FAKE)
         f.chmod(0o700)
     shell = bin_dir / "login-shell"
-    shell.write_text('#!/bin/sh\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c "$1"\n')
+    shell.write_text(r'''#!/bin/sh
+root=${0%/bin/*}
+if [ -f "$root/slow-shell" ]; then
+  echo "$HC_SESSION" >> "$root/lookups"
+  sleep 5
+fi
+while [ $# -gt 1 ]; do shift; done
+exec /bin/sh -c "$1"
+''')
     shell.chmod(0o700)
     for name in ("local", "studio", "work profile"):
         home = root / name
@@ -81,6 +94,9 @@ weight = 200.0
     for name, command in [
         ("review", f"exec env CLAUDE_CONFIG_DIR='{root}/work profile' '{bin_dir}/claude' --model sonnet"),
         ("plan", f"CODEX_HOME={root}/work exec {bin_dir}/codex --model fast"),
+        ("model", f"ANTHROPIC_MODEL=opus {bin_dir}/claude"),
+        ("comment", f"{bin_dir}/claude # a plain login"),
+        ("dynamic", f"CLAUDE_CONFIG_DIR=$HOME/other {bin_dir}/claude"),
         ("compound", f"printf x >> {root}/marker; {bin_dir}/claude --model fast"),
     ]:
         (templates / f"{name}.md").write_text(f"---\ndescription: test\ncommand: {command}\n---\nTest\n")
@@ -88,12 +104,14 @@ weight = 200.0
     checks.touch()
     launches.touch()
 
-    def call(*args, success=True, overrides=None, timeout=15):
+    def call(*args, success=True, overrides=None, timeout=15, warning=None):
         result = subprocess.run(args, cwd=repo, env={**env, **(overrides or {})}, text=True,
                                 capture_output=True, timeout=timeout)
         output = result.stdout + result.stderr
         assert "PRIVATE_" not in output, "status escaped the target"
         assert (result.returncode == 0) == success, (args, result.returncode, output)
+        if warning:
+            assert warning in result.stderr and warning not in result.stdout, output
         return result.stdout if success else output
 
     def run(*args, **kw):
@@ -104,8 +122,8 @@ weight = 200.0
             (root / f"{host}.{tool}").write_text(mode)
         checks.write_text("")
 
-    def place(name, *args):
-        jobs = json.loads(run("--json", "--name", name, *args))
+    def place(name, *args, **kw):
+        jobs = json.loads(run("--json", "--name", name, *args, **kw))
         return [j["machine"] for j in jobs]
 
     def core(*args):
@@ -134,6 +152,23 @@ weight = 200.0
         assert launches.read_text() == "" and not json.loads(core("ls", "--all", "--json"))["terminals"]
         assert (root / "work profile/.claude.json").read_text() == '{"projects":{}}'
         print("ok  pins, tags, missing and signed out stop before side effects", flush=True)
+
+        # A cold shell may need more time than the login check. A verified
+        # candidate with room needn't wait for it. A pin gets the full lookup.
+        state("claude", "ready", "ready")
+        cache_file = root / "cache.json"
+        cache = json.loads(cache_file.read_text())
+        next(iter(cache["machines"].values()))["path"] = None
+        cache_file.write_text(json.dumps(cache))
+        (root / "slow-shell").touch()
+        assert place("warm", "--cwd", repo, "claude", "Check", timeout=4) == ["local"]
+        assert "studio" in (root / "lookups").read_text()
+        assert place("cold", "--on", "studio", "--cwd", repo, "claude", "Check") == ["studio"]
+        assert str(bin_dir) in next(iter(json.loads(cache_file.read_text())["machines"].values()))["path"]
+        assert place("cached", "--on", "studio", "--cwd", repo, "claude", "Check", timeout=4) == ["studio"]
+        assert len((root / "lookups").read_text().splitlines()) == 2
+        (root / "slow-shell").unlink()
+        print("ok  cold PATH has a separate budget, caches once and doesn't delay a ready host", flush=True)
 
         state("codex", "ready", "out")
         assert place("pricing", "--cwd", repo, bin_dir / "codex", "Check pricing") == ["local"]
@@ -193,16 +228,58 @@ weight = 200.0
         assert (root / "marker").read_text() == "x" and checks.read_text() == ""
         print("ok  profiles, trust, stale template, no evaluation of compound command during checks", flush=True)
 
+        # Clear both the default profile and its trust cache between launches
+        # so each command has to establish trust itself.
+        state("claude", "ready", "out")
+        profile = root / "local/.claude.json"
+        for name, args in [
+            ("model", ["model", "Review"]),
+            ("comment", ["comment", "Review"]),
+            ("settings", ["--on", "local", "claude", "--settings", "x.json", "Review"]),
+            ("dynamic", ["--on", "local", "dynamic", "Review"]),
+        ]:
+            profile.write_text('{"projects":{}}')
+            cache = json.loads(cache_file.read_text())
+            for known in cache["machines"].values():
+                known["trusted"] = []
+            cache_file.write_text(json.dumps(cache))
+            checks.write_text("")
+            assert place(name, *args) == ["local"]
+            if name in ("model", "comment"):
+                assert len(checks.read_text().splitlines()) == 2, checks.read_text()
+            else:
+                assert checks.read_text() == ""
+            assert ("hasTrustDialogAccepted" in profile.read_text()) == (name != "dynamic"), name
+            call(POOL, "rm", "--force", name)
+        print("ok  literal models and comments route, settings retain trust, dynamic profiles stay untouched", flush=True)
+
         state("codex", "ready", "slow")
         assert place("slow", "--cwd", repo, "codex", "Check") == ["local"]
+        state("codex", "unknown", "slow")
+        assert place("unknown", "--cwd", repo, "codex", "Check") == ["local"]
+        state("codex", "broken", "out")
+        assert place("broken", "--cwd", repo, "codex", "Check") == ["local"]
+        state("codex", "slow", "out")
+        assert place("delayed", "--cwd", repo, "codex", "Check", warning="starting unverified") == ["local"]
+        assert place("here", "--here", "codex", "Check", warning="timed out") == ["local"]
         state("codex", "slow", "slow")
+        assert place("pinned", "--on", "studio", "--cwd", repo, "codex", "Check", warning="timed out") == ["studio"]
         start = time.monotonic()
-        out = run("--wait-slot=60", "--cwd", repo, "codex", "Check", success=False, timeout=8)
-        assert "unavailable" in out and time.monotonic() - start < 3.9, out
+        out = run("--wait-slot=60", "--cwd", repo, "codex", "Check", timeout=8, warning="starting unverified")
+        assert "on studio" in out and time.monotonic() - start < 3.9, out
         config.write_text(config.read_text().replace("max_agents = 2", "max_agents = 1"))
         state("codex", "ready", "out")
         assert place("held", "--on", "local", "--cwd", repo, "codex", "hold") == ["local"]
         assert "no machine has room" in run("--cwd", repo, "codex", "Task", success=False)
+        # A verified host without a slot can't shorten the other lookup.
+        cache = json.loads(cache_file.read_text())
+        for known in cache["machines"].values():
+            known["path"] = None
+        cache_file.write_text(json.dumps(cache))
+        (root / "slow-shell").touch()
+        state("codex", "ready", "ready")
+        assert place("cold-spare", "--cwd", repo, "codex", "Check") == ["studio"]
+        (root / "slow-shell").unlink()
         state("codex", "once", "out")
         out = run("--wait-slot=1", "--cwd", repo, "codex", "Check", success=False)
         assert "local signed out" in out and checks.read_text().count("local|") == 2, out
@@ -218,28 +295,39 @@ weight = 200.0
         # the remote execution timeout. Exercise the local watchdog too.
         stuck = bin_dir / "stuck"
         stuck.write_text(r'''#!/bin/sh
+id=0
 while IFS= read -r line; do
+  id=$((id+1))
   case "$line" in
-    *server.status*) id=1 ;;
-    *terminal.list*) id=2 ;;
-    *templates.list*) id=3 ;;
-    *machine.exec*) echo "$$" > "$HOME/stuck-pid"; exec cat >/dev/null ;;
-    *) exit 2 ;;
+    *machine.exec*)
+      if [ -n "$HANG_LOAD" ] && [ "$id" -eq 1 ]; then
+        printf '{"id":1,"result":{"code":0}}\n'
+        continue
+      fi
+      echo "$$" > "$HOME/stuck-pid"
+      exec cat >/dev/null ;;
   esac
   printf '{"id":%d,"result":{}}\n' "$id"
 done
 ''')
         stuck.chmod(0o700)
-        out = run("--here", "codex", "Check", success=False, timeout=7, overrides={"HERDR_POOL_HC": str(stuck)})
-        assert "check unavailable" in out, out
-        pid = int((root / "local/stuck-pid").read_text())
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            pass
-        else:
-            raise AssertionError("probe connection still running")
-        print("ok  stuck probe connection bounded and reaped", flush=True)
+        for hang_load in ("", "yes"):
+            overrides = {"HERDR_POOL_HC": str(stuck), "HANG_LOAD": hang_load}
+            if hang_load:
+                assert place("no-load", "--cwd", repo, "codex", "Check", timeout=7, overrides=overrides) == ["local"]
+            else:
+                out = run("--here", "codex", "Check", success=False, timeout=7, overrides=overrides)
+                assert "check unavailable" in out, out
+            recorded = root / "local/stuck-pid"
+            pid = int(recorded.read_text())
+            recorded.unlink()
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise AssertionError("probe connection still running")
+        print("ok  dead connections refuse, a stuck load keeps verified login, both probes reaped", flush=True)
     finally:
         for name in (session, session + "-studio"):
             subprocess.run([bin_dir / "herdr-core", "server", "stop"], cwd=repo, env={**env, "HC_SESSION": name},
