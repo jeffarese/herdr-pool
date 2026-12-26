@@ -7,9 +7,13 @@ use crate::error::{Error, Result};
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub type Env = BTreeMap<String, String>;
 
@@ -19,9 +23,101 @@ pub const INSTALL_HINT: &str = "install herdr-core: curl -fsSL https://releases.
 
 pub struct Hc {
     child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    stdin: Option<Pipe<ChildStdin>>,
+    stdout: BufReader<Pipe<ChildStdout>>,
     next: u64,
+}
+
+/// One budget for a batch of calls, including the transport, with a way for
+/// the panel to stop every worker without waiting for a stalled connection.
+#[derive(Clone)]
+pub struct Deadline {
+    until: Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Deadline {
+    pub fn new(until: Instant) -> Self {
+        Self { until, cancelled: Arc::new(AtomicBool::new(false)) }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn remaining(&self) -> Duration {
+        if self.cancelled() {
+            Duration::ZERO
+        } else {
+            self.until.saturating_duration_since(Instant::now())
+        }
+    }
+
+    pub fn capped(&self, limit: Duration) -> Self {
+        Self { until: self.until.min(Instant::now() + limit), cancelled: self.cancelled.clone() }
+    }
+}
+
+// machine.exec's own timeout cannot bound a stuck connect, a full request
+// pipe or a partial JSON reply. Check the same deadline on every read/write,
+// including while a peer keeps sending fragments without a newline.
+struct Pipe<T> {
+    inner: T,
+    deadline: Option<Deadline>,
+}
+
+impl<T: AsRawFd> Pipe<T> {
+    fn nonblocking(&self) -> io::Result<()> {
+        let fd = self.inner.as_raw_fd();
+        // SAFETY: this pipe owns the descriptor for the whole call.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn transfer(&mut self, events: libc::c_short, mut op: impl FnMut(&mut T) -> io::Result<usize>) -> io::Result<usize> {
+        let Some(deadline) = &self.deadline else { return op(&mut self.inner) };
+        loop {
+            let left = deadline.remaining();
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match op(&mut self.inner) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                other => return other,
+            }
+            let mut fd = libc::pollfd { fd: self.inner.as_raw_fd(), events, revents: 0 };
+            // SAFETY: one live pollfd. A short maximum also bounds cancellation latency.
+            if unsafe { libc::poll(&mut fd, 1, left.as_millis().clamp(1, 50) as i32) } < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+impl Read for Pipe<ChildStdout> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.transfer(libc::POLLIN, |pipe| pipe.read(buf))
+    }
+}
+
+impl Write for Pipe<ChildStdin> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.transfer(libc::POLLOUT, |pipe| pipe.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// hc's own error: a stable kind (`not_found`, `conflict`, `unreachable`, ...)
@@ -106,19 +202,36 @@ impl ExecOut {
 
 impl Hc {
     pub fn connect() -> Result<Hc> {
+        Self::open(&binary(), None)
+    }
+
+    pub fn connect_until(deadline: &Deadline) -> Result<Hc> {
+        Self::open(&binary(), Some(deadline.clone()))
+    }
+
+    pub(crate) fn open(bin: &Path, deadline: Option<Deadline>) -> Result<Hc> {
         use std::os::unix::process::CommandExt;
-        let bin = binary();
-        let mut child = Command::new(&bin)
+        if deadline.as_ref().is_some_and(|d| d.remaining().is_zero()) {
+            fail!("hc deadline reached");
+        }
+        let mut child = Command::new(bin)
             .arg("connect")
             .process_group(0) // the terminal's Ctrl-C is ours to handle (see signal.rs)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            // A timed probe never forwards raw diagnostics. Draining stderr
+            // after a timeout could itself block on the failed transport.
+            .stderr(if deadline.is_some() { Stdio::null() } else { Stdio::piped() })
             .spawn()
             .map_err(|e| Error::new(format!("cannot run {} connect: {e}; {INSTALL_HINT}", bin.display())))?;
-        let stdin = child.stdin.take();
-        let stdout = BufReader::new(child.stdout.take().expect("piped"));
-        Ok(Hc { child, stdin, stdout, next: 0 })
+        let stdin = child.stdin.take().map(|inner| Pipe { inner, deadline: deadline.clone() });
+        let stdout = BufReader::new(Pipe { inner: child.stdout.take().expect("piped"), deadline });
+        let hc = Hc { child, stdin, stdout, next: 0 };
+        if hc.stdout.get_ref().deadline.is_some() {
+            hc.stdin.as_ref().expect("piped").nonblocking()?;
+            hc.stdout.get_ref().nonblocking()?;
+        }
+        Ok(hc)
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> std::result::Result<Value, HcError> {

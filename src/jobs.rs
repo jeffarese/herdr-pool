@@ -10,12 +10,12 @@ use crate::git::{Repo, Snap};
 use crate::hc::{self, Hc};
 use crate::out;
 use crate::pool::{self, Kind, World, BASE, JOB, KIND, PROBE_LABEL, TREE};
+use crate::readiness::{basename, Program};
 use crate::state::now_ms;
 use crate::sync::{self, Lease, Outcome, Setup, Then};
 use crate::ui;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub const RUN_HELP: &str = "herdr-pool run [options] <program|template> [task...]
@@ -52,26 +52,14 @@ pub fn run(argv: &[String]) -> Result<i32> {
     let cfg = config::load()?;
     let mut hc = Hc::connect()?;
     let mut world = World::discover(&mut hc, &cfg)?;
-    // Each template's name and the command it runs.
-    let templates: Vec<(String, String)> = hc.call("templates.list", json!({}))?["templates"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|t| Some((t["name"].as_str()?.to_string(), t["command"].as_str().unwrap_or_default().to_string())))
-        .collect();
     let mut program = a.rest.clone();
-    let base = basename(&program[0]);
-    let runs = templates.iter().find(|(name, _)| *name == program[0]).map(|(_, command)| command.as_str());
-    let template = runs.is_some();
+    let resolved = Program::resolve(&program[0], &hc.call("templates.list", json!({}))?, &cfg.defaults);
     // Claude Code, which asks before working in a folder it hasn't seen.
-    let claude = basename(runs.and_then(program_of).unwrap_or(&program[0])) == "claude";
-    let kind = match template || cfg.defaults.agents.iter().any(|g| *g == base) {
-        true => Kind::Agent,
-        false => Kind::Job,
-    };
+    let claude = resolved.name() == "claude";
+    let kind = resolved.kind;
     // Codex's commands otherwise run in its daemon, outside the terminal hc
     // watches. (A template's words are its task, not codex's flags.)
-    if base == "codex" && !template && !program.iter().any(|w| w == "--no-daemon") {
+    if resolved.name() == "codex" && !resolved.template && !program.iter().any(|w| w == "--no-daemon") {
         program.insert(1, "--no-daemon".into());
     }
     let on = match (a.flag("here"), a.value("on")) {
@@ -472,17 +460,6 @@ fn setup_for(cfg: &Config, repo: &Repo, sha: &str) -> Option<(String, Vec<String
         }
         None => sync::default_setup(&files),
     }
-}
-
-/// `14 KB`, `3.2 MB`.
-/// The program a template's command runs: its first word after any
-/// `NAME=value` settings and `exec`/`env`.
-fn program_of(command: &str) -> Option<&str> {
-    command.split_whitespace().find(|w| !matches!(*w, "exec" | "env") && !w.split_once('=').is_some_and(|(k, _)| !k.contains('/')))
-}
-
-fn basename(program: &str) -> &str {
-    Path::new(program).file_name().and_then(|f| f.to_str()).unwrap_or(program)
 }
 
 /// Where the task is: the last argument after the program that isn't a flag
@@ -1325,15 +1302,6 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
-    }
-
-    #[test]
-    fn a_templates_program_skips_settings() {
-        assert_eq!(program_of("claude --model opus"), Some("claude"));
-        assert_eq!(program_of("FOO=1 BAR=x exec /opt/bin/claude"), Some("/opt/bin/claude"));
-        assert_eq!(program_of("env A=b codex"), Some("codex"));
-        assert_eq!(program_of("sh /tmp/x=y/fake.sh"), Some("sh"));
-        assert_eq!(program_of(""), None);
     }
 
     #[test]

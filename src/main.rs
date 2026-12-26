@@ -19,6 +19,7 @@ mod onboard;
 mod out;
 pub mod policy;
 mod pool;
+pub mod readiness;
 mod repos;
 mod shards;
 #[cfg(test)]

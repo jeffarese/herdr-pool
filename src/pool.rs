@@ -196,21 +196,16 @@ impl World {
 
     /// Ask every machine `pick` keeps how loaded it is, all at once.
     pub fn probe(&mut self, pick: impl Fn(&Machine) -> bool) {
-        let loads: Vec<(usize, Option<Load>)> = std::thread::scope(|s| {
-            let handles: Vec<_> = self
-                .machines
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| m.reachable() && pick(m))
-                .map(|(i, m)| {
-                    let on = m.on.clone();
-                    (i, s.spawn(move || probe(on.as_deref())))
-                })
-                .collect();
-            handles.into_iter().map(|(i, h)| (i, h.join().ok().flatten())).collect()
+        use crate::readiness::{deadline, Cache, Request};
+        let machines: Vec<_> = self.machines.iter().filter(|m| pick(m)).collect();
+        let mut loads = std::collections::BTreeMap::new();
+        Cache::default().probe(&machines, &Request::default(), &deadline(), |m, report| {
+            loads.insert(m.name.clone(), report.load);
         });
-        for (i, load) in loads {
-            self.machines[i].load = load;
+        for m in &mut self.machines {
+            if let Some(load) = loads.remove(&m.name) {
+                m.load = load;
+            }
         }
     }
 
@@ -307,35 +302,21 @@ impl Machine {
     }
 }
 
-/// One line, about 20 ms: CPUs, 1-minute load, percent of memory free, then
-/// all memory in bytes and the chip (which has spaces, so it comes last).
-const PROBE: &str = r#"PATH="$PATH:/usr/sbin:/sbin"
-case "$(uname -s)" in
-Darwin) echo "$(sysctl -n hw.ncpu) $(sysctl -n vm.loadavg | awk '{print $2}') $(sysctl -n kern.memorystatus_level 2>/dev/null || echo 50) $(sysctl -n hw.memsize 2>/dev/null || echo 0) $(sysctl -n machdep.cpu.brand_string 2>/dev/null)" ;;
-Linux) echo "$(nproc) $(cut -d' ' -f1 /proc/loadavg) $(awk '/^MemTotal/{t=$2}/^MemAvailable/{a=$2}END{if(t)printf "%d %d",a*100/t,t*1024; else print 50, 0}' /proc/meminfo) $(awk -F': *' '/^model name/{print $2; exit}' /proc/cpuinfo 2>/dev/null)" ;;
-*) echo "1 0 50" ;;
-esac"#;
-
-fn probe(on: Option<&str>) -> Option<Load> {
-    let mut hc = Hc::connect().ok()?;
-    let out = hc.sh(on, PROBE, &[], &Env::new(), 15.0).ok().filter(|o| o.ok())?;
-    parse_load(&out.text())
-}
-
-fn parse_load(text: &str) -> Option<Load> {
+pub(crate) fn parse_load(text: &str) -> Option<Load> {
     let mut it = text.split_whitespace();
-    Some(Load {
+    let load = Load {
         ncpu: it.next()?.parse().ok()?,
         load1: it.next()?.parse().ok()?,
         mem_free: it.next()?.parse().ok()?,
-        mem_gb: it.next().and_then(|b| b.parse::<f64>().ok()).map_or(0.0, |b| b / 1_073_741_824.0),
+        mem_gb: it.next().and_then(|b| b.parse::<u64>().ok()).map_or(0.0, |b| b as f64 / 1_073_741_824.0),
         model: it.collect::<Vec<_>>().join(" "),
-    })
+    };
+    (load.ncpu > 0 && load.load1.is_finite() && load.load1 >= 0.0 && load.mem_free <= 100).then_some(load)
 }
 
 /// The PATH a person gets in a login shell there. A core started over ssh
 /// passes on ssh's bare PATH, where Homebrew, node and the agents are missing.
-const LOGIN_PATH: &str = r#"s=${SHELL:-}
+pub(crate) const LOGIN_PATH: &str = r#"s=${SHELL:-}
 [ -n "$s" ] || s=$(dscl . -read "/Users/$(id -un)" UserShell 2>/dev/null | awk '{print $2}')
 [ -n "$s" ] || s=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7)
 [ -x "$s" ] || s=/bin/sh
