@@ -18,6 +18,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+mod access;
 pub mod route;
 
 const HELP: &str = "herdr-pool exec [--needs TAG] [--no-setup] -- <program> [args...]
@@ -28,8 +29,8 @@ Use this computer when no worker fits and local jobs are allowed.
 
   --needs TAG    require a machine tag (repeatable)
   --no-setup     skip the repository's dependency install
-  --check        print a suitable worker, or exit nonzero if none fits
-  --for-agent    with --check, preview a future Git checkout on this host
+  --check        test hc and Git writes here, then print a suitable worker
+  --for-agent    preview the host route only, without an agent checkout
 
 The worker sees this Git checkout, including uncommitted and untracked
 files, from the same relative directory. Ignored caches stay there.
@@ -116,7 +117,9 @@ pub fn exec(argv: &[String]) -> Result<i32> {
         std::thread::spawn(move || {
             let _ = tx.send(choose(&needs, true, preview).map(|p| p.world.machines[p.i].name.clone()));
         });
-        let name = rx.recv_timeout(Duration::from_secs(5)).map_err(|_| Error::new("worker check timed out"))??;
+        let name = rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| Error::new("worker check timed out"))?
+            .map_err(access::preflight)?;
         println!("{name}");
         return Ok(0);
     }
@@ -289,14 +292,17 @@ fn choose(needs: &[String], check: bool, preview: bool) -> Result<Choice> {
     } else {
         git::git(&cwd, &["rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"]).is_ok()
     };
-    let hc = Hc::connect()?;
-    let mut world = World::for_placement(&cfg)?;
+    let hc = Hc::connect().map_err(access::hc)?;
+    let mut world = World::for_placement(&cfg).map_err(access::hc)?;
     let here = world.find(pool::LOCAL)?;
     // Local usage can change in either direction during a worker copy.
     // Recount it at fallback, even if it is full now.
     let m = &world.machines[here];
     let fallback = m.eligible(needs) && m.cap(Kind::Job, &cfg.defaults) > 0;
     let (i, slot) = place(&mut world, &cfg, needs, can_ship, check)?;
+    if !preview && world.machines[i].on.is_some() {
+        access::checkout(&cwd)?;
+    }
     Ok(Choice { cfg, hc, world, i, fallback, slot })
 }
 

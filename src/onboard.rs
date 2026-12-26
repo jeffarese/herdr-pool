@@ -812,8 +812,7 @@ pub fn tune(hc: &mut Hc, world: &World, cfg: &Config, yes: bool, only: Option<&[
                 if let Some(route) = &h.route {
                     match route {
                         Route::Ready(worker) => ui::done(&format!(
-                            "Agents on {} can use {worker} for setup, builds and tests with herdr-pool exec",
-                            m.name
+                            "{} can reach {worker} · check access inside the agent", m.name
                         )),
                         _ => ui::step(
                             Tone::Warn,
@@ -926,8 +925,10 @@ fn finish(hc: &mut Hc, cfg: &Config) -> Result<i32> {
     lines.push(String::new());
     lines.push(ui::dim("Preview placement from this computer"));
     lines.push(format!("  {}", ui::accent("herdr-pool config")));
-    lines.push(ui::dim("Check for a worker from a Git checkout on the agent computer"));
+    lines.push(ui::dim("Check for a worker inside the agent, from its Git checkout"));
     lines.push(format!("  {}", ui::accent("herdr-pool exec --check")));
+    lines.push(ui::dim("If blocked, request one-time approval for that exact command."));
+    lines.push(ui::dim("Setup stays beside the agent unless you choose Worker in config."));
     let size = match (cores, mem) {
         (0, _) => String::new(),
         (c, m) if m > 0.0 => format!(" · {c} cores · {m:.0} GB"),

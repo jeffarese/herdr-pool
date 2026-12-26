@@ -100,6 +100,8 @@ def fake_hc():
             else:
                 raise AssertionError(argv)
             result = {"code": code, "stdout": base64.b64encode(text.encode()).decode()}
+        elif method == "templates.list":
+            result = {"templates": [{"name": "custom", "command": "PRIVATE_TEMPLATE_CANARY"}]}
         else:
             (Path.home() / "unexpected").write_text(method)
             raise AssertionError(method)

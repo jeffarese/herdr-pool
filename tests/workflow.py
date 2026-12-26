@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""cargo build --locked && python3 -B tests/workflow.py [studio|laptop|fallback|billing]
+"""cargo build --locked && python3 -B tests/workflow.py [studio|laptop|access|isolation|fallback|billing]
 
 One ordinary run from a parent terminal, with an unsigned build worker and a
 stand-in for the agent. Each core has its own disposable home and PATH.
+Optional on macOS: python3 -B tests/workflow.py sandbox runs inert commands
+in the installed Codex sandbox with an empty profile and networking off.
 """
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
+import subprocess as sp
 import sys
 import tempfile
 import time
@@ -65,7 +69,8 @@ case "$*" in
     fi
     echo PRIVATE_CANARY >&2
     if [ -e "$HOME/signed-in" ]; then
-      echo "Logged in using ChatGPT"
+      if [ "$1" = auth ]; then echo '{"loggedIn":true,"authMethod":"claude.ai"}'
+      else echo "Logged in using ChatGPT"; fi
       exit
     fi
     echo "Not logged in"
@@ -76,6 +81,30 @@ printf '%s\n' "$*" > "$HOME/prompt"
 echo "Agent on $(basename "$HOME")"
 if [ -f "$HOME/mode" ]; then
   case "$(cat "$HOME/mode")" in
+    verify)
+      test ! -f build/setup
+      herdr-pool exec --check > "$HOME/checked"
+      grep -qx mini "$HOME/checked"
+      herdr-pool exec -- sh -ec 'test "$(basename "$HOME")" = mini; grep -qx dirty item'
+      exit ;;
+    blocked)
+      # Only commands from inside this agent lose access to hc.
+      export HERDR_POOL_HC="$HOME/bin/no-hc"
+      if herdr-pool exec --check >build/worker 2>build/check; then exit 1; fi
+      if herdr-pool exec -- sh -c 'touch never' 2>build/error; then exit 1; fi
+      test ! -s build/worker && test ! -e never
+      for result in build/check build/error; do
+        grep -q 'sandbox' "$result"
+        grep -q 'approval' "$result"
+        grep -q 'exact herdr-pool exec command' "$result"
+        grep -q 'No command started' "$result"
+        grep -q -- '--setup-on-agent' "$result"
+        if grep -q PRIVATE_ "$result"; then exit 1; fi
+      done
+      echo edit >> item
+      grep -qx edit item && grep -qx dirty item && test -f build/setup
+      echo "Local tests passed" > "$HOME/checked"
+      exit ;;
     absent|copy|gone|skip)
       mode=$(cat "$HOME/mode")
       if [ "$mode" = gone ]; then hc machine rm mini; fi
@@ -101,7 +130,9 @@ case "$*" in
 esac
 grep -q 'Dependencies may be absent here' "$HOME/prompt"
 grep -q 'herdr-pool exec --' "$HOME/prompt"
+grep -q 'one-time approval' "$HOME/prompt"
 test ! -f build/setup
+test "$(herdr-pool exec --check)" = mini
 echo edit >> item
 cd src
 echo untracked > draft
@@ -176,18 +207,18 @@ class Workflow(Pool):
         (home / ".claude/skills").mkdir(parents=True)
         for _ in range(2):
             output = self.run("herdr-pool", "init", "--yes").stdout
-            assert b"herdr-pool config" in output and b"can use mini for setup" in output, output
-            assert b"herdr-pool run codex" in output and b"on the agent computer" in output, output
+            assert b"herdr-pool config" in output and b"can reach mini" in output, output
+            assert b"herdr-pool run codex" in output and b"inside the agent" in output, output
             assert b"PRIVATE_CANARY" not in output
         check = self.run("herdr-pool", "doctor").stdout
         assert b"PRIVATE_CANARY" not in check
-        assert b"setup and builds on mini" in check, check
+        assert b"host can reach mini" in check and b"inside the agent" in check, check
         if agent == "laptop":
             assert b"no agent login needed" in check, check
         else:
             assert b"codex signed out" in check and b"run codex login" in check, check
 
-    def launch(self, name, agent, *args, tool="codex", prompt="Review totals"):
+    def started(self, name, agent, *args, tool="codex", prompt="Review totals"):
         launch = self.run("herdr-pool", "run", "--json", "--name", name, *args, tool, *([prompt] if prompt else []))
         assert b"PRIVATE_CANARY" not in launch.stdout + launch.stderr
         if (self.base / agent / "provider").exists():
@@ -197,9 +228,196 @@ class Workflow(Pool):
         status = self.run("herdr-pool", "wait", name, "--timeout", "30").stdout
         output = self.run("hc", "read", job["address"]).stdout.decode()
         assert b"exited (0)" in status and f"Agent on {agent}" in output, (status, output)
-        prompt = (self.base / agent / "prompt").read_text()
+        return Path(job["dir"]), (self.base / agent / "prompt").read_text()
+
+    def launch(self, name, agent, *args, **kwargs):
+        _, prompt = self.started(name, agent, *args, **kwargs)
         self.run("herdr-pool", "rm", "--force", name)
         return prompt
+
+    def access(self):
+        self.connect("studio")
+        # The launcher chose this root. The studio's own config has no
+        # such override. Test the actual mirror in a linked worktree.
+        self.config.write_text('[machine.studio]\nroot = "~/work/shared pool"\n')
+        host = self.base / "studio"
+        script(host / "bin/no-hc", "#!/bin/sh\necho 'PRIVATE_CANARY Operation not permitted' >&2\nexit 1\n")
+        (host / "mode").write_text("blocked")
+        tree, prompt = self.started("limited", "studio")
+        assert "Setup stays beside you" in prompt and "one-time approval" in prompt, prompt
+        assert (host / "checked").read_text().strip() == "Local tests passed"
+        assert (host / "installs").read_text().strip() == self.env["studio"]["HC_SESSION"]
+        assert not self.worker.exists()
+
+        def pool(*args, code=0):
+            return self.run("herdr-pool", "exec", *args, host="studio", cwd=tree / "src", code=code)
+
+        def path(name):
+            return Path(self.run("git", "rev-parse", "--path-format=absolute", "--git-path", name,
+                                 host="studio", cwd=tree).stdout.decode().strip())
+
+        index = path("index").read_bytes()
+        assert pool("--check").stdout == b"mini\n"
+        for area in ("objects", "refs/herdr-pool", "refs/heads/pool"):
+            directory = path(area)
+            assert directory.is_relative_to((host / "work/shared pool/repos").resolve()), directory
+            directory.mkdir(exist_ok=True, parents=True)
+            mode = directory.stat().st_mode
+            directory.chmod(0o555)
+            try:
+                # The root user can write through mode bits. CI runs as
+                # an ordinary user, as do the actual development checks.
+                if os.access(directory, os.W_OK):
+                    continue
+                for args in (("--check",), ("--no-setup", "--", "touch", "never")):
+                    p = pool(*args, code=1)
+                    assert not p.stdout and b"approval" in p.stderr and bytes(directory) in p.stderr, p
+                    assert not (tree / "src/never").exists() and not self.worker.exists()
+            finally:
+                directory.chmod(mode)
+        assert pool("--check").stdout == b"mini\n"
+        assert path("index").read_bytes() == index and not list((host / "work").rglob(".herdr-pool-*.lock"))
+        assert not self.claims("mini")
+        self.private()
+        self.run("herdr-pool", "rm", "--force", "limited")
+        self.clean()
+        print("ok  host sees mini, agent cannot use hc, local test passes, custom Git mirror writes checked", flush=True)
+
+    def sandbox(self):
+        # No model, profile lookup or sign-in. Only the sandbox command
+        # uses the installed binary, the launched agent is still a fake.
+        import shutil
+        binary = shutil.which("codex")
+        assert binary and sys.platform == "darwin", "needs the Codex sandbox on macOS"
+        self.connect("laptop")
+        tree, _ = self.started("restricted", "laptop")
+        assert self.run("herdr-pool", "exec", "--check", cwd=tree).stdout == b"mini\n"
+        profile, tmp = self.base / "profile", self.base / "tmp"
+        profile.mkdir()
+        tmp.mkdir()
+        env = dict(self.env["laptop"], CODEX_HOME=str(profile), TMPDIR=str(tmp))
+        sandbox = [binary, "sandbox", "-c", 'sandbox_mode="workspace-write"',
+                   "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+                   "-c", "sandbox_workspace_write.network_access=false", "--"]
+        for args in (["--check"], ["--no-setup", "--", "touch", "never"]):
+            p = sp.run([*sandbox, "herdr-pool", "exec", *args], cwd=tree, env=env, stdin=sp.DEVNULL,
+                       capture_output=True, timeout=20)
+            assert p.returncode and b"sandbox" in p.stderr and b"one-time approval" in p.stderr, p
+            assert b"exact herdr-pool exec command" in p.stderr and b"--setup-on-agent" in p.stderr, p
+        assert not (tree / "never").exists() and not self.worker.exists()
+        sp.run([*sandbox, "sh", "-ec", 'echo edit > receipt; echo scratch > "$TMPDIR/probe"; '
+                'grep -qx edit receipt; grep -qx dirty item; test -f build/setup'],
+               env=env, cwd=tree, stdin=sp.DEVNULL, check=True, timeout=20)
+        self.run("herdr-pool", "rm", "--force", "restricted")
+        self.clean()
+        print("ok  Codex workspace-write with networking off, blocked hc and usable prepared checkout", flush=True)
+
+    def confirm(self, agent):
+        # A check inside a running agent, even a successful one, never
+        # changes the setup preference. Only an explicit save does.
+        host = self.base / agent
+        (host / "mode").write_text("verify")
+        self.launch("verify", agent, "--fresh", "--no-setup")
+        (host / "mode").unlink()
+        assert (host / "checked").read_text() == "mini\n"
+        assert not (self.base / "mini/installs").exists()
+        p = self.preview()["codex"]
+        assert p["setup"] == "agent" and p["agent_access"] == "unverified", p
+        assert "inside the agent" in p["worker_help"]
+        env = dict(self.env["laptop"], TERM="xterm-256color", NO_COLOR="1")
+        local = agent == "laptop"
+        size = (80, 24) if local else (120, 36)
+        keys = b"\rjjjjj" if local else b"j\rjjjjjjj"
+        with Terminal(env, *size) as term:
+            term.frame("2 of 2 connected")
+            row = term.frame("> Codex setup", keys)
+            assert "Beside agent" in row and "herdr-pool exec --check" in row, row
+            row = term.frame("Setup on mini", b" ")
+            assert "Grants no access" in row and "was Beside agent" in row, row
+            term.frame("Settings saved", b"s")
+            term.close()
+        with Terminal(env, *size) as term:
+            term.frame("2 of 2 connected")
+            row = term.frame("> Codex setup", keys)
+            assert "Worker" in row and "Setup on mini" in row, row
+            term.close()
+        assert "allow_provider_agents" not in self.config.read_text()
+        assert self.preview()["codex"]["setup"] == "worker"
+        if local:
+            profile = {"CODEX_HOME": str(host / "other profile")}
+            predicted = json.loads(self.run("herdr-pool", "config", "--json", extra=profile).stdout)
+            assert predicted["preview"]["codex"]["setup"] == "agent", predicted
+
+    def isolation(self):
+        self.connect("studio")
+        host = self.base / "studio"
+        script(host / "bin/claude", AGENT)
+        self.config.write_text('[defaults]\ntrust = false\n[machine.studio]\nworker_setup_agents = ["codex"]\n')
+        initial = self.config.read_text()
+        p = self.preview()
+        assert p["codex"]["setup"] == "worker" and p["claude"]["setup"] == "agent", p
+        env = dict(self.env["laptop"], TERM="xterm-256color", NO_COLOR="1")
+        with Terminal(env, 80, 24) as term:
+            term.frame("2 of 2 connected")
+            term.frame("> Claude setup", b"j\rjjjjjjjj")
+            term.frame("was Beside agent", b" ")
+            row = term.frame("was Worker", b"kx")
+            assert "Codex host   studio → mini   ·   Setup on studio" in row, row
+            assert "Claude host   studio → mini   ·   Setup on mini" in row, row
+            # Restore the original draft with Space on Codex and x on Claude.
+            term.frame("Codex host   studio → mini   ·   Setup on mini", b" ")
+            row = term.frame("Claude host   studio → mini   ·   Setup on studio", b"jx")
+            assert "was " not in row, row
+            term.close()
+        assert self.config.read_text() == initial
+        assert "Dependencies may be absent" in self.launch("ordinary", "studio")
+        assert "Automatic setup was skipped" in self.launch("skip", "studio", "--no-setup")
+        assert not (host / "installs").exists()
+        for name, tool, flags, task in [
+                ("editor", "codex", ["--setup-on-agent"], "Test"),
+                ("raw", "codex", ["--raw"], "Test"),
+                ("no-task", "codex", [], None),
+                ("other", "claude", [], "Test"),
+                ("path", str(host / "bin/codex"), [], "Test")]:
+            prompt = self.launch(name, "studio", "--fresh", *flags, tool=tool, prompt=task)
+            assert "Dependencies may be absent" not in prompt
+            assert ("[herdr-pool]" in prompt) == (name not in ("raw", "no-task"))
+        assert self.config.read_text() == initial
+        assert (host / "installs").read_text() == (self.env["studio"]["HC_SESSION"] + "\n") * 5
+
+        # A same-name template is still a different launcher.
+        for home in [self.base / "laptop", host]:
+            folder = home / ".config/herdr-core/templates"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "codex.md").write_text(f"---\ndescription: test\ncommand: exec {host}/bin/codex\n---\nTest\n")
+        # A template on the destination shadows the direct CLI there.
+        assert self.preview()["codex"]["machine"] is None
+        self.launch("template", "studio", "--fresh", "--on", "studio")
+        assert (host / "installs").read_text() == (self.env["studio"]["HC_SESSION"] + "\n") * 6
+        for home in [self.base / "laptop", host]:
+            (home / ".config/herdr-core/templates/codex.md").unlink()
+
+        # With another signed-in computer and its own route, a Codex
+        # preference for studio cannot opt the laptop into worker setup.
+        self.connect("laptop")
+        assert "Setup stays beside you" in self.launch("local", "laptop", "--on", "local", "--fresh")
+        assert (self.base / "laptop/installs").read_text().strip() == self.env["laptop"]["HC_SESSION"]
+        self.config.write_text('[machine.studio]\ndisabled = true\n[machine.local]\nworker_setup_agents = ["codex"]\n')
+        assert self.preview()["codex"]["setup"] == "worker"
+        local = self.base / "laptop"
+        template = local / ".config/herdr-core/templates/codex.md"
+        template.write_text(f"---\ndescription: test\ncommand: exec {local}/bin/codex\n---\nTest\n")
+        assert self.preview()["codex"]["setup"] == "agent"
+        self.launch("another", "laptop", "--fresh")
+        assert (local / "installs").read_text() == (self.env["laptop"]["HC_SESSION"] + "\n") * 2
+        template.unlink()
+        self.config.write_text(initial)
+        self.run("hc", "machine", "rm", "mini", host="studio")
+        assert "herdr-pool exec" not in self.launch("no-worker", "studio", "--on", "studio", "--fresh")
+        assert (host / "installs").read_text() == (self.env["studio"]["HC_SESSION"] + "\n") * 7
+        self.private()
+        self.clean()
+        print("ok  setup scoped by host and launcher, explicit overrides and fresh route check", flush=True)
 
     def fallback(self):
         self.connect("studio", worker=False)
@@ -210,7 +428,7 @@ class Workflow(Pool):
         mode.write_text("absent")
         p = self.preview()["codex"]
         assert p["worker"] is None and "from studio" in p["worker_help"], p
-        assert "herdr-pool exec" not in self.launch("absent", "studio")
+        assert "herdr-pool exec" not in self.launch("absent", "studio", "--setup-on-worker")
         assert installed.read_text() == f"{here}\n"
         assert (host / "steps").read_text() == f"{here} build\n{here} test\n"
         mode.write_text("brief")
@@ -243,6 +461,8 @@ class Workflow(Pool):
         preparations = 7  # absent, missing, invalid, slow, raw, empty and editor
         assert installed.read_text() == f"{here}\n" * preparations, installed.read_text()
         self.run("herdr-pool", "run", "--no-setup", "--setup-on-agent", "codex", "Review", code=2)
+        for flag in ("--no-setup", "--setup-on-agent"):
+            self.run("herdr-pool", "run", flag, "--setup-on-worker", "codex", "Review", code=2)
         print("ok  no worker, missing Git or pool, malformed answer, timeout, --raw, no task and editor setup", flush=True)
 
         mode.write_text("skip")
@@ -254,7 +474,7 @@ class Workflow(Pool):
         original = config.read_text()
         for n, cause in enumerate(("copy", "gone"), 1):
             mode.write_text(cause)
-            prompt = self.launch(cause, "studio", "--fresh")
+            prompt = self.launch(cause, "studio", "--fresh", "--setup-on-worker")
             assert "herdr-pool exec" in prompt and "mini" in prompt
             assert installed.read_text() == f"{here}\n" * (preparations + n), installed.read_text()
             assert (host / "steps").read_text() == f"{here} build\n{here} test\n" * (1 + n)
@@ -324,6 +544,7 @@ class Workflow(Pool):
             self.run("git", "remote", "add", "origin", url)
             self.key = "team-shop"
         self.guidance(agent)
+        self.confirm(agent)
         hosts = json.loads(self.run("hc", "machine", "ls").stdout)["machines"]
         assert [m["name"] for m in hosts] == (["mini"] if agent == "laptop" else ["studio"])
         p = self.preview()
@@ -381,10 +602,16 @@ def laboratory():
 
 
 if __name__ == "__main__":
-    for case in sys.argv[1:] or ["studio", "laptop", "fallback", "billing"]:
+    for case in sys.argv[1:] or ["studio", "laptop", "access", "isolation", "fallback", "billing"]:
         with laboratory() as lab:
             if case in ("studio", "laptop"):
                 lab.ordinary(case)
+            elif case == "access":
+                lab.access()
+            elif case == "isolation":
+                lab.isolation()
+            elif case == "sandbox":
+                lab.sandbox()
             elif case == "fallback":
                 lab.fallback()
             elif case == "billing":

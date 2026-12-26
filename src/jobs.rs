@@ -28,8 +28,8 @@ Checks Codex or Claude login before choosing a machine with room. Inside a git
 repository it runs in a work tree there holding a snapshot of yours
 (uncommitted and untracked files included); `pull` brings the work back.
 Agents get a footer on their task saying where they are and how to report.
-With a ready worker, the footer asks them to use herdr-pool exec for
-dependencies, builds and tests. Otherwise setup runs on the agent host.
+Setup runs beside the agent by default. A host route cannot verify agent
+sandbox access. The footer explains how to check and use herdr-pool exec.
 Claude Code is told to trust the repository's pool trees on that machine
 first, so it doesn't stop to ask (trust = false in the config: it asks).
 
@@ -42,7 +42,8 @@ first, so it doesn't stop to ask (trust = false in the config: it asks).
   --clean          snapshot HEAD only, not uncommitted changes
   --fresh          a reused tree also loses ignored files (deps, caches)
   --no-setup       skip dependency setup here and in the agent's exec calls
-  --setup-on-agent install dependencies on the agent for editors and tools
+  --setup-on-agent install beside the agent even with worker setup saved
+  --setup-on-worker defer until first exec if you verified access in the agent
   --raw            don't add the footer to the task
   --keep           restart a lost program as a shell (hc --keep)
   --outlive        keep running when the terminal that started it ends
@@ -50,15 +51,22 @@ first, so it doesn't stop to ask (trust = false in the config: it asks).
   --json           JSON output";
 
 pub fn run(argv: &[String]) -> Result<i32> {
-    let flags = ["here", "clean", "fresh", "no-setup", "setup-on-agent", "raw", "keep", "outlive", "wait-slot", "json"];
+    let flags = [
+        "here", "clean", "fresh", "no-setup", "setup-on-agent", "setup-on-worker",
+        "raw", "keep", "outlive", "wait-slot", "json",
+    ];
     let a = args::parse(argv, &flags, &["name", "on", "needs", "count", "cwd"], true)?;
     if a.flag("help") || a.rest.is_empty() {
         println!("{RUN_HELP}");
         return Ok(if a.flag("help") { 0 } else { 2 });
     }
-    if a.flag("no-setup") && a.flag("setup-on-agent") {
-        return Err(Error::usage("choose either --no-setup or --setup-on-agent"));
-    }
+    let setup = match (a.flag("no-setup"), a.flag("setup-on-agent"), a.flag("setup-on-worker")) {
+        (false, false, false) => None,
+        (true, false, false) => Some(SetupPlan::Skip),
+        (false, true, false) => Some(SetupPlan::Agent),
+        (false, false, true) => Some(SetupPlan::Worker),
+        _ => return Err(Error::usage("choose one of --no-setup, --setup-on-agent or --setup-on-worker")),
+    };
     let cfg = config::load()?;
     signal::install();
     let mut world = World::for_placement(&cfg)?;
@@ -157,8 +165,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
             snap: snap.as_ref(),
             cwd: cwd.clone(),
             fresh: a.flag("fresh"),
-            setup: !a.flag("no-setup"),
-            setup_on_agent: a.flag("setup-on-agent"),
+            setup: setup.unwrap_or_else(|| SetupPlan::saved(&world.machines[i], &a.rest, template)),
             task: task_at(&program).filter(|_| kind == Kind::Agent && !a.flag("raw")),
             keep: a.flag("keep"),
             outlive: a.flag("outlive"),
@@ -326,6 +333,26 @@ impl Route<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetupPlan {
+    Skip,
+    Agent,
+    Worker,
+}
+
+impl SetupPlan {
+    /// Match only the plain invocation the panel describes. A template,
+    /// absolute path, subcommand or alternate profile may run in a different
+    /// sandbox even when it happens to be called codex or claude.
+    fn saved(machine: &pool::Machine, args: &[String], template: bool) -> Self {
+        if !template && args.len() == 2 && !args[0].contains('/') && Agent::prefers_worker_setup(machine, &args[0]) {
+            Self::Worker
+        } else {
+            Self::Agent
+        }
+    }
+}
+
 struct Launch<'a> {
     job: &'a str,
     kind: Kind,
@@ -335,8 +362,7 @@ struct Launch<'a> {
     snap: Option<&'a Snap>,
     cwd: Option<String>,
     fresh: bool,
-    setup: bool,
-    setup_on_agent: bool,
+    setup: SetupPlan,
     task: Option<usize>,
     keep: bool,
     outlive: bool,
@@ -420,8 +446,10 @@ impl Launch<'_> {
                 // setup, login checks and the trust helper.
                 exec::agent_env(&mut terminal_env, repo, &dir);
                 worker = route;
-                if !self.setup || (worker.is_some() && !self.setup_on_agent) {
-                    exec::agent_setup(&mut terminal_env, self.job, self.setup);
+                match self.setup {
+                    SetupPlan::Skip => exec::agent_setup(&mut terminal_env, self.job, false),
+                    SetupPlan::Worker if worker.is_some() => exec::agent_setup(&mut terminal_env, self.job, true),
+                    _ => {}
                 }
             }
             labels[TREE] = format!("{}/{slot}", repo.key).into();
@@ -431,8 +459,9 @@ impl Launch<'_> {
         }
         let mut argv = self.program.to_vec();
         if let Some(i) = self.task {
-            argv[i] +=
-                &footer(self.job, &m.name, self.snap.filter(|_| tree.is_some()), reply.as_deref(), worker.as_deref());
+            argv[i] += &footer(
+                self.job, &m.name, self.snap.filter(|_| tree.is_some()), reply.as_deref(), worker.as_deref(), self.setup,
+            );
         }
         let mut params = json!({
             "argv": argv, "name": self.job, "labels": labels, "env": terminal_env,
@@ -503,8 +532,8 @@ impl Launch<'_> {
         })
     }
 
-    /// Return the checkout and, only when verified from it, the worker
-    /// available for this agent's first foreground command.
+    /// The host check sees the actual checkout but runs outside any agent
+    /// sandbox. By itself it must never move setup off the agent machine.
     #[allow(clippy::too_many_arguments)]
     fn prepare(
         &self,
@@ -528,22 +557,22 @@ impl Launch<'_> {
             let route = exec::route::check(m, Some(&dir), env, &|| claim.check().is_err());
             claim.check()?;
             if let WorkerRoute::Ready(name) = route {
-                let setup = match (self.setup, self.setup_on_agent) {
-                    (false, _) => "setup skipped".into(),
-                    (true, true) => format!("setup on {}", m.name),
-                    (true, false) => "setup on first exec".into(),
+                let setup = match self.setup {
+                    SetupPlan::Skip => "setup skipped".into(),
+                    SetupPlan::Agent => format!("setup on {} · agent access unverified", m.name),
+                    SetupPlan::Worker => format!("setup on {name} at first exec"),
                 };
-                s.ok(format!("Builds from {} can use {name} · {setup}", m.name));
+                s.ok(format!("{} can reach {name} · {setup}", m.name));
                 worker = Some(name);
             } else {
                 s.clear();
                 if ui::live() {
-                    let setup = if self.setup { format!("Setup stays on {}", m.name) } else { "Setup skipped".into() };
+                    let setup = if self.setup == SetupPlan::Skip { "Setup skipped".into() } else { format!("Setup stays on {}", m.name) };
                     ui::step(Tone::Warn, &setup, &[route.advice(&m.name)]);
                 }
             }
         }
-        if self.setup && (worker.is_none() || self.setup_on_agent) {
+        if self.setup == SetupPlan::Agent || (self.setup == SetupPlan::Worker && worker.is_none()) {
             if let Some((cmd, files)) = setup_for(cfg, repo, &snap.sha) {
                 let s = ui::spin(format!("Installing dependencies on {}  {}", m.name, ui::dim(&cmd)));
                 match sync::setup(hc, m, &repo.key, slot, &cmd, &files, env) {
@@ -621,15 +650,21 @@ impl Started {
 }
 
 /// What the job reads at the end of its task: where it is and how to report.
-fn footer(job: &str, machine: &str, snap: Option<&Snap>, reply: Option<&str>, worker: Option<&str>) -> String {
+fn footer(job: &str, machine: &str, snap: Option<&Snap>, reply: Option<&str>, worker: Option<&str>, setup: SetupPlan) -> String {
     let mut s = format!("\n\n[herdr-pool] You are job {job} on {machine}");
     if let Some(snap) = snap {
         let what = if snap.dirty { "a snapshot of the repository with uncommitted changes" } else { "a snapshot of the repository" };
-        s += &format!(", in a work tree holding {what} ({}). Edit and commit there; never push: your work is collected from the tree", out::short(&snap.sha));
+        s += &format!(", in a work tree holding {what} ({}). Edit there. Uncommitted changes are collected too. Never push", out::short(&snap.sha));
     }
     s += ". ";
     if let Some(worker) = worker {
-        s += &format!("Dependencies may be absent here. Use `herdr-pool exec -- <command>` for dependency tools, builds and tests ({worker} is available now). ");
+        match setup {
+            SetupPlan::Agent => s += "Setup stays beside you. ",
+            SetupPlan::Skip => s += "Automatic setup was skipped. ",
+            SetupPlan::Worker => s += "Dependencies may be absent here. ",
+        }
+        s += &format!("The host can reach {worker}. Check `herdr-pool exec --check` here. If allowed, use `herdr-pool exec -- <command>` for dependency tools, builds and tests. ");
+        s += "If blocked, request one-time approval for that exact command. Never retry an uncertain start. ";
         s += "Only start another agent if asked. ";
     }
     s += &match reply {
@@ -692,6 +727,7 @@ fn task_at(program: &[String]) -> Option<usize> {
                     | "--system-prompt"
                     | "--append-system-prompt"
                     | "--permission-mode"
+                    | "--effort"
                     | "--output-format"
             )
     })
@@ -1666,6 +1702,8 @@ mod tests {
     fn the_task_is_the_last_word_that_is_not_a_flag() {
         assert_eq!(task_at(&s(&["claude", "Fix it", "--verbose"])), Some(1));
         assert_eq!(task_at(&s(&["claude", "--model", "opus", "Fix it"])), Some(3));
+        assert_eq!(task_at(&s(&["claude", "Fix it", "--effort", "high"])), Some(1));
+        assert_eq!(task_at(&s(&["claude", "--effort", "high"])), None);
         assert_eq!(task_at(&s(&["claude"])), None);
         assert_eq!(task_at(&s(&["claude", "--continue"])), None);
         assert_eq!(task_at(&s(&["codex", "--model", "fast"])), None);
@@ -1678,14 +1716,34 @@ mod tests {
     }
 
     #[test]
+    fn saved_setup_is_only_for_this_plain_launcher() {
+        let mut m = pool::Machine { on: Some("studio".into()), ..Default::default() };
+        m.conf.allow_provider_agents.push("codex".into());
+        let plain = s(&["codex", "Review"]);
+        assert!(SetupPlan::saved(&m, &plain, false) == SetupPlan::Agent);
+        m.conf.worker_setup_agents.push("codex".into());
+        assert!(SetupPlan::saved(&m, &plain, false) == SetupPlan::Worker);
+        assert!(SetupPlan::saved(&m, &plain, true) == SetupPlan::Agent);
+        for other in [
+            s(&["claude", "Review"]),
+            s(&["/opt/bin/codex", "Review"]),
+            s(&["codex", "--profile", "other", "Review"]),
+            s(&["codex", "exec", "Review"]),
+        ] {
+            assert!(SetupPlan::saved(&m, &other, false) == SetupPlan::Agent);
+        }
+    }
+
+    #[test]
     fn the_footer_says_where_and_how_to_report() {
         let snap = Snap { sha: "1234567890".into(), dirty: true };
-        let f = footer("fix", "studio", Some(&snap), Some("laptop/t5"), Some("mini"));
+        let f = footer("fix", "studio", Some(&snap), Some("laptop/t5"), Some("mini"), SetupPlan::Agent);
         assert!(f.contains("job fix on studio"));
         assert!(f.contains("uncommitted changes (1234567)"));
         assert!(f.contains("hc send laptop/t5"));
         assert!(f.contains("herdr-pool exec --") && f.contains("mini"));
-        let local = footer("fix", "local", None, None, None);
+        assert!(f.contains("Setup stays") && f.contains("approval") && !f.contains("Edit and commit"));
+        let local = footer("fix", "local", None, None, None, SetupPlan::Agent);
         assert!(local.ends_with("end with a short summary.") && !local.contains("herdr-pool exec"));
     }
 }

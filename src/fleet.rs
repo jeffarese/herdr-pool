@@ -561,7 +561,7 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
         }
         if let Some(route) = &h.route {
             let plan = match route {
-                Route::Ready(worker) => format!("herdr-pool exec · setup and builds on {worker}"),
+                Route::Ready(worker) => format!("host can reach {worker} · agent access unverified"),
                 Route::NoWorker => format!("setup on {} · check hc links and free jobs there for offload", m.name),
                 _ => {
                     f.push(Finding {
@@ -639,6 +639,8 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
     let problems: usize = found.iter().map(|(_, f, _)| f.len()).sum::<usize>() + local.len();
     let signed_out = reports.iter().filter_map(|(_, r)| r.as_ref().ok())
         .flat_map(|h| &h.logins).filter(|(_, s)| *s == Readiness::SignedOut).count();
+    let has_worker = reports.iter().any(|(_, r)| r.as_ref().is_ok_and(|h| matches!(h.route, Some(Route::Ready(_)))));
+    let advice = "Run herdr-pool exec --check inside the agent. If blocked, request one-time approval for that exact command.";
     if !ui::pretty() {
         // Plain: one line per machine, then the problems, as agents expect.
         println!("hc {} ({}) · config {}", world.me.version, hc::binary().display(), config::path().display());
@@ -655,6 +657,9 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
             lines.extend(f.iter().map(|x| format!("{name}: {}{}", x.what, x.fix.as_ref().map(|f| format!(": {f}")).unwrap_or_default())));
         }
         lines.extend(local.iter().map(|x| format!("{}{}", x.what, x.fix.as_ref().map(|f| format!(": {f}")).unwrap_or_default())));
+        if has_worker {
+            println!("{advice}");
+        }
         match lines.is_empty() {
             true => println!("all good"),
             false => lines.iter().for_each(|l| println!("- {l}")),
@@ -703,6 +708,11 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
     println!();
     println!("  {} {}", mark(worst(&local)), ui::dim(ui::fit(&here.join(&format!(" {} ", g.sep)), cols.saturating_sub(5))));
     local.iter().for_each(show);
+    if has_worker {
+        for line in ui::wrap(advice, cols.saturating_sub(4).max(24)) {
+            println!("  {}", ui::dim(line));
+        }
+    }
     println!();
     match problems {
         0 => println!("  {} {}", ui::good(g.ok), ui::good("Checks passed. See herdr-pool config for placement.")),

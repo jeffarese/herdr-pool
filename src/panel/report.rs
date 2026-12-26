@@ -95,20 +95,28 @@ fn choice(pick: &Pick) -> Value {
     let mut choice = json!({"machine":pick.machine, "reason":pick.reason});
     if let (Some(host), Some(route)) = (&pick.machine, &pick.route) {
         choice["worker"] = json!(route.worker());
+        // A preview runs on the host. A future agent may have a different
+        // sandbox, so the preview cannot promise permission to use hc.
+        choice["agent_access"] = json!("unverified");
+        choice["setup"] = json!(if pick.worker_setup { "worker" } else { "agent" });
         choice["worker_help"] = json!(route.advice(host));
     }
     choice
 }
 
-/// One line per distinct agent host. A remote agent can reach a worker
-/// that is completely absent from the laptop's list.
+/// A host may see workers absent from the laptop's list. Two agents on
+/// that host can have different setup preferences.
 pub fn routes(picks: &[Pick; 3]) -> Vec<String> {
     let mut lines = Vec::new();
-    for pick in &picks[..2] {
+    let mut reachable = false;
+    for (tool, pick) in ["Codex", "Claude"].into_iter().zip(picks) {
         let Some(host) = pick.machine.as_deref().map(clean) else { continue };
         let line = match &pick.route {
             Some(Route::Ready(worker)) => {
-                format!("Setup + builds   {host} → {} on first herdr-pool exec", clean(worker))
+                reachable = true;
+                let worker = clean(worker);
+                let setup = if pick.worker_setup { &worker } else { &host };
+                format!("{tool} host   {host} → {worker}   ·   Setup on {setup}")
             }
             Some(route) => format!("Setup on {host}   {}", route.advice(&host)),
             None => format!("Checking workers from {host}"),
@@ -116,6 +124,9 @@ pub fn routes(picks: &[Pick; 3]) -> Vec<String> {
         if !lines.contains(&line) {
             lines.push(line);
         }
+    }
+    if reachable {
+        lines.push("Host check only. If blocked, request one-time approval for that command.".into());
     }
     lines
 }
@@ -145,6 +156,7 @@ impl Panel {
                     "connection_help": (!m.reachable() && core).then(|| connection(m)),
                     "automatic": !m.conf.disabled, "weight": m.conf.weight.unwrap_or(1.0), "tags": m.conf.tags,
                     "allow_provider_agents": TOOLS.into_iter().filter(|tool| m.conf.allow_provider_agents.iter().any(|v| v == tool)).collect::<Vec<_>>(),
+                    "worker_setup_agents": TOOLS.into_iter().filter(|tool| m.conf.worker_setup(tool)).collect::<Vec<_>>(),
                     "cpus":l.map(|l| l.ncpu), "load":l.map(|l| l.load1), "mem_free":l.map(|l| l.mem_free),
                     "mem_gb":l.map(|l| l.mem_gb), "compatible":self.fleet.compatible(i), "git":self.fleet.facts[i].tools.git,
                     "agents":m.reachable().then_some(m.agents), "max_agents":m.cap(Kind::Agent, d),

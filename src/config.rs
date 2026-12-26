@@ -71,6 +71,15 @@ pub struct MachineConf {
     pub root: Option<String>,
     /// Existing agent logins allowed to incur provider charges on automatic runs.
     pub allow_provider_agents: Vec<String>,
+    /// Direct launchers whose worker access the user has checked here.
+    /// Only changes setup placement. Never a source of sandbox permissions.
+    pub worker_setup_agents: Vec<String>,
+}
+
+impl MachineConf {
+    pub fn worker_setup(&self, tool: &str) -> bool {
+        self.worker_setup_agents.iter().any(|t| t == tool)
+    }
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -171,11 +180,16 @@ HERDR_POOL_CONFIG overrides the file, XDG_CONFIG_HOME the config directory.
   disabled = true         manual placement only (--on or --here)
   root = \"~/.herdr-pool\"  where its trees live
   allow_provider_agents = [\"codex\"]   allow possible API charges on this existing login
+  worker_setup_agents = [\"codex\"]     prefer worker setup after checking access inside this agent
 
 Automatic placement prefers a verified subscription. A known API/provider
 login needs the same billing class here for that CLI, an explicit allowance
 there in this config, or a one-time --on choice. No credentials are shared.
 The agent computer runs herdr-pool exec using its own workers and settings.
+Setup stays beside the agent by default. Try herdr-pool exec --check inside
+that agent. If blocked, ask for approval for the exact command. A one-time
+approval does not establish access for later sessions. Worker setup grants
+no permissions. Reset it if the agent's sandbox or launcher changes.
 
   [repo.\"org/repo\"]       by origin path or folder name; also .herdr-pool.toml in the repo
   setup = \"npm ci\"        default: from the lockfile (npm, pnpm, yarn, bun); \"\" for none

@@ -22,6 +22,9 @@ pub struct Facts {
     pub login: [Option<Readiness>; 2],
     pub route: Option<Route>,
     pub tools: exec::route::Tools,
+    // Only the initiating computer resolves a bare name to a template.
+    // Never retain its commands or infer a direct launcher on check failure.
+    direct: [bool; 2],
     load: Option<Load>,
 }
 
@@ -133,6 +136,13 @@ fn inspect(hc: &mut Hc, m: &Machine, deadline: Instant, load: Option<Load>, emit
     };
     facts.tools = exec::route::tools(hc, m, &env);
     emit(&facts);
+    if m.on.is_none() {
+        if let Ok(result) = hc.call("templates.list", serde_json::json!({})) {
+            if let Some(list) = result["templates"].as_array() {
+                facts.direct = TOOLS.map(|tool| !list.iter().any(|t| t["name"] == tool));
+            }
+        }
+    }
     if Instant::now() >= deadline {
         return; // No working connection reached the login checks.
     }
@@ -286,6 +296,9 @@ impl Fleet {
                         Some(Route::Unknown)
                     }
                 });
+                pick.worker_setup = self.facts[0].direct[task]
+                    && Agent::prefers_worker_setup(&world.machines[i], tool)
+                    && matches!(pick.route, Some(Route::Ready(_)));
             }
             pick
         })
@@ -352,6 +365,7 @@ impl Fleet {
         Pick {
             machine: Some(m.name.clone()),
             route: None,
+            worker_setup: false,
             reason: format!("{reason}, {open} free slot{}", if open == 1 { "" } else { "s" }),
         }
     }
@@ -360,11 +374,12 @@ impl Fleet {
 pub struct Pick {
     pub machine: Option<String>,
     pub route: Option<Route>,
+    pub worker_setup: bool,
     pub reason: String,
 }
 
 impl Pick {
     fn none(reason: &str) -> Self {
-        Self { machine: None, reason: reason.into(), route: None }
+        Self { machine: None, reason: reason.into(), route: None, worker_setup: false }
     }
 }

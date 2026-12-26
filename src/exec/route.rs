@@ -58,7 +58,9 @@ impl Route {
 
     pub fn advice(&self, host: &str) -> String {
         match self {
-            Self::Ready(worker) => format!("On {host}, herdr-pool exec can use {worker}"),
+            Self::Ready(worker) => format!(
+                "{host} can reach {worker}. Run herdr-pool exec --check inside the agent. If blocked, request one-time approval for that exact command."
+            ),
             Self::Missing => format!("Install herdr-pool on {host} and put it on PATH"),
             Self::NoWorker => format!("No worker ready from {host}. Check hc machine ls there"),
             Self::Unknown => format!("Try herdr-pool exec --check on {host}"),

@@ -27,7 +27,11 @@ charges on its existing login for automatic runs. This shares no credentials.
 
 --plain and --json print a read-only snapshot. Pipes also use plain output.
 The build preview assumes a Git checkout here with a commit and no --needs.
-For a remote agent the panel checks herdr-pool exec from that computer.
+Host routes show workers reachable from the computer that runs the agent.
+Try herdr-pool exec --check inside the agent. If its sandbox blocks a command,
+request one-time approval for that exact command. Only set Codex setup or
+Claude setup to Worker after checking ongoing access on this computer.
+This changes setup only. Use x to reset if permissions change.
 See herdr-pool help config for the config file.";
 
 pub fn config(argv: &[String]) -> Result<i32> {

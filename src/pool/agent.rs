@@ -167,6 +167,21 @@ impl Agent {
                 && !["PATH", "HOME", "XDG_CONFIG_HOME"].iter().any(|k| self.settings.contains_key(*k)))
     }
 
+    /// An explicit local profile can have its own restrictions. A saved
+    /// preference for the ordinary launcher doesn't cover that profile.
+    pub fn prefers_worker_setup(m: &Machine, tool: &str) -> bool {
+        let custom = m.on.is_none() && Self::profile_key(tool).and_then(std::env::var_os).is_some_and(|p| !p.is_empty());
+        !custom && m.conf.worker_setup(tool)
+    }
+
+    fn profile_key(tool: &str) -> Option<&'static str> {
+        match tool {
+            "codex" => Some("CODEX_HOME"),
+            "claude" => Some("CLAUDE_CONFIG_DIR"),
+            _ => None,
+        }
+    }
+
     pub fn arguments<'a>(mut self, words: impl Iterator<Item = &'a str>) -> Option<Self> {
         for word in words {
             let flag = word.split('=').next().unwrap_or_default();
@@ -214,11 +229,7 @@ impl Agent {
     /// Never send that choice to a different machine. An explicit setting in
     /// the template still wins, both here and in the terminal.
     pub fn launch_env(&self, m: &Machine, mut env: Env) -> Env {
-        let key = match self.name() {
-            "claude" => "CLAUDE_CONFIG_DIR",
-            "codex" => "CODEX_HOME",
-            _ => return env,
-        };
+        let Some(key) = Self::profile_key(self.name()) else { return env };
         if m.on.is_none() && !self.settings.contains_key(key) {
             if let Ok(value) = std::env::var(key) {
                 if !value.is_empty() {

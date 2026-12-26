@@ -13,14 +13,15 @@ files. Keep secrets out of the checkout and command line.
 
 - Never start other agents, background pool jobs or test lanes unless the
   task explicitly asks. Follow the task footer for reporting.
-- Dependencies may be absent here. When the footer offers a worker, use
-  **`herdr-pool exec -- <command>` for dependency tools, builds and tests**,
-  e.g. `herdr-pool exec -- npm test`. This is a foreground command. Run
-  non-interactive tools that need no login. Leave interactive work here.
-- `herdr-pool exec --check` checks from this host. If no worker fits, exec
-  can run here when allowed. It returns output, exit status and edits,
-  including on test failure. Ignored build files stay on the worker.
-  Check the recovery branch on conflicts. Never retry an uncertain start.
+- A host route cannot verify sandbox access. Check `herdr-pool exec --check`
+  inside this agent. Prefer **`herdr-pool exec -- <command>` for dependency
+  tools, builds and tests** that need no login or input.
+- If blocked, request one-time approval for that exact command or run it
+  here if dependencies are ready. Worker setup can leave them absent.
+  Never retry an uncertain start. Access to hc can start programs outside
+  the sandbox here and on linked computers.
+- Output, exit status and edits return even on test failure. Ignored files
+  stay on the worker. Check the recovery branch on conflicts.
 
 ## Start and collect work
 

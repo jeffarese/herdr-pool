@@ -339,6 +339,9 @@ impl Panel {
         if big {
             let scope = match name {
                 None => "Computers inherit these limits unless they have an override.",
+                Some(_) if matches!(field, Field::Setup(_)) => {
+                    "Applies to this agent on this computer. Without a ready worker, setup stays beside the agent."
+                }
                 Some(LOCAL) => "This computer inherits pool defaults until you override them.",
                 Some(_) if matches!(field, Field::Billing(_)) => {
                     "API permissions apply to automatic runs. A pinned --on choice applies only once."
@@ -351,7 +354,9 @@ impl Panel {
         if !narrow {
             rows.push(dim(format!("{}  {}  Source", pad("  Setting", 16), pad("Value", value_w))));
         }
-        let count = room.saturating_sub(rows.len() + 3).max(1).min(form.fields().len());
+        let help = ui::wrap(field.help(), w);
+        let reserved = 1 + help.len() + usize::from(narrow || form.input.is_some() || matches!(field, Field::Agents | Field::Jobs));
+        let count = room.saturating_sub(rows.len() + reserved).max(1).min(form.fields().len());
         let start = form.row.saturating_sub(count - 1);
         for (j, f) in form.fields().iter().enumerate().skip(start).take(count) {
             let val = clean(&f.value(&self.draft.current, name));
@@ -406,7 +411,7 @@ impl Panel {
                 )));
             }
         }
-        rows.extend(ui::wrap(field.help(), w).into_iter().map(dim));
+        rows.extend(help.into_iter().map(dim));
         rows
     }
 

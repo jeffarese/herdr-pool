@@ -41,6 +41,12 @@ using worker offload, update herdr-pool wherever people or agents start
 or clean up shared jobs. Older clients can lose track of results in transit.
 Build-only workers need no herdr-pool install.
 
+If an older client lost ownership details, inspect an intact checkout with
+`herdr-pool diff JOB --stat` and `herdr-pool cat JOB PATH`. If a worker
+reports cleanup still in progress, retry once it finishes. If cleanup was
+interrupted, first confirm it has stopped on that worker. Only then remove
+the exact empty directory named in the message. Never use a wildcard.
+
 Run `brew upgrade herdr-pool`, then `herdr-pool skill install` to refresh
 the agent skill. `herdr-pool doctor` reports stale copies. Apple silicon
 Macs and Linux get a prebuilt binary; Intel Macs build from source (Homebrew
@@ -119,9 +125,10 @@ already has one. The laptop can be signed out and have no link to mini.
 You can use `herdr-pool init` on each caller to set up those links.
 
 1. Open `herdr-pool config` on the laptop. Check the login, available slots
-   and setup route for your CLI. **Build / test** previews a command launched
-   from this laptop. The line below shows the worker reachable from the
-   selected agent host. `config --plain` and `config --json` are read-only.
+   and setup location for your CLI. **Build / test** previews a command
+   launched from this laptop. The host route shows which worker the selected
+   agent computer can reach. The agent's own sandbox may still block it.
+   `config --plain` and `config --json` are read-only.
 2. From a Git checkout with a commit, run
    `herdr-pool run --name totals codex "Fix checkout totals and test the change"`.
    Use `claude` instead if that's your signed-in agent. No host flag is needed.
@@ -129,24 +136,61 @@ You can use `herdr-pool init` on each caller to set up those links.
    `herdr-pool diff totals`, then `herdr-pool pull totals --apply` and
    `herdr-pool rm totals`.
 
-If setup stays on studio, run `herdr-pool doctor` and check that
+If studio shows no worker, run `herdr-pool doctor` and check that
 `herdr-pool` is on studio's login PATH. Run `herdr-pool exec --check` in
 a checkout **on studio** to see its choice or the reason no worker fits.
-`--check --for-agent` previews a future checkout without needing one.
+`--check --for-agent` previews only the host route without needing a checkout.
 Check `hc machine ls` there and add the worker from studio if missing.
 After a PATH change, run `herdr-pool doctor --refresh` on the caller.
 
 ### Setup, builds and tests
 
-After checkout, `run` checks from the agent's own directory. With a ready
-worker, the task footer asks the agent to use `herdr-pool exec -- <command>`
-for dependency tools, builds and tests. The first such command prepares the
-worker tree. Dependencies may be absent beside the agent. This works through
-the task instructions, so an agent that runs `npm test` directly runs it on
-the agent computer. The pool installs no shell hooks or command replacements.
+By default, `run` prepares dependencies **beside the agent**. A check from
+studio can reach mini even when a command inside Codex or Claude cannot.
+With a worker in sight the task footer asks the agent to check access, then
+use `herdr-pool exec -- <command>` for dependency tools, builds and tests.
+The first such command prepares the worker's own tree. A direct `npm test`
+runs beside the agent. The pool installs no shell hooks or command replacements.
 
-- Use `run --setup-on-agent` when editor or type tools need dependencies
-  beside the agent, even when that's studio. Workers still prepare their own trees.
+**If the agent's sandbox blocks a command**, ask the agent to request
+approval for that exact command, for example `herdr-pool exec -- npm test`.
+Approve it once if you trust the command and project. You can also run the
+test directly in the agent checkout if its dependencies are ready. If a
+command may already have started, inspect `herdr-pool ls --all` before
+doing anything else. Never assume a lost reply means it did not run.
+
+**To install only on a worker**, first run `herdr-pool exec --check` and a
+small build **inside that agent** on its signed-in computer. If both work
+without one-time approval, open `herdr-pool config` on the laptop, select
+that computer and press Enter. Choose **Codex setup** or **Claude setup**,
+set it to **Worker** and press **s**. Ordinary launches now leave setup to
+the first `exec` when a worker is available. Dependencies may be absent in
+the agent checkout. The preference grants no access. A single approval
+never changes it. If the launcher or sandbox changes, reset it with **x**
+and save. Use `run --setup-on-agent` on your next launch if access is blocked
+or editor and type tools need local dependencies. Use `run --setup-on-worker`
+for one run after checking access.
+
+The saved choice applies to a plain invocation such as `run codex "Fix totals"`
+on the selected computer. A template, explicit executable path, additional
+agent options or local profile override (`CODEX_HOME` or `CLAUDE_CONFIG_DIR`)
+keeps setup beside the agent. The setting is in the caller's user
+config, for example `worker_setup_agents = ["codex"]` under `[machine.studio]`.
+It is independent of API billing and cannot be set by a repository.
+
+**Access to hc can let the agent start programs outside its sandbox here
+and on linked computers with the connected accounts' permissions.** Writable
+folders do not limit those programs. In Codex, `sandbox_workspace_write.network_access`
+also controls general network access and `sandbox_workspace_write.writable_roots`
+controls additional write locations. The pool changes neither. An agent
+command needs access to hc, its checkout, temporary storage, and the actual
+Git mirror, including objects and refs under the configured pool `root`
+(usually `~/.herdr-pool`). It also needs the caller's result lock beside
+the state file, normally `~/.local/state/herdr-pool/state.json`. Check
+`HERDR_POOL_STATE` or `XDG_STATE_HOME` if you use a custom state location.
+Use that same location to recover a pending result after a restart.
+Run `herdr-pool exec --check` in the actual checkout to diagnose access.
+
 - With no suitable worker, a failed check, `--raw` or no usable task footer,
   setup runs beside the agent as usual. `run --no-setup` skips automatic
   setup for that tree and its agent's `exec` calls. Ordinary command jobs
@@ -447,6 +491,7 @@ max_jobs = 4
 tags = ["big"]
 weight = 1.5        # favour it
 # allow_provider_agents = ["codex"]   # opt in to possible Codex API charges
+# worker_setup_agents = ["codex"]     # after checking worker access inside Codex
 
 [repo."acme/web"]
 setup = "npm ci --prefer-offline"

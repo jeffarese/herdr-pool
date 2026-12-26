@@ -14,6 +14,7 @@ pub enum Field {
     Weight,
     Tags,
     Billing(&'static str),
+    Setup(&'static str),
 }
 use Field::*;
 
@@ -31,8 +32,10 @@ impl Form {
     pub fn fields(&self) -> &'static [Field] {
         match self.name.as_deref() {
             None => &[Agents, Jobs],
-            Some(LOCAL) => &[Participation, Agents, Jobs, Weight, Tags],
-            Some(_) => &[Participation, Agents, Jobs, Weight, Tags, Billing("codex"), Billing("claude")],
+            Some(LOCAL) => &[Participation, Agents, Jobs, Weight, Tags, Setup("codex"), Setup("claude")],
+            Some(_) => &[
+                Participation, Agents, Jobs, Weight, Tags, Billing("codex"), Billing("claude"), Setup("codex"), Setup("claude"),
+            ],
         }
     }
 
@@ -63,14 +66,14 @@ impl Form {
             Key::Down | Key::Char('j') | Key::Tab => self.row = (self.row + 1).min(last),
             Key::Home => self.row = 0,
             Key::End => self.row = last,
-            Key::Char('x') if matches!(field, Billing(_)) => field.step(draft, name, false)?,
+            Key::Char('x') if matches!(field, Billing(_) | Setup(_)) => field.step(draft, name, false)?,
             Key::Char('x') => {
                 if field == Participation && name == Some(LOCAL) {
                     draft.set(None, "local", None)?;
                 }
                 draft.set(name, field.key(), None)?;
             }
-            Key::Enter | Key::Space if matches!(field, Participation | Billing(_)) => field.toggle(draft, name)?,
+            Key::Enter | Key::Space if matches!(field, Participation | Billing(_) | Setup(_)) => field.toggle(draft, name)?,
             Key::Enter | Key::Space => self.input = Some(Edit::new(&field.value(&draft.current, name))),
             Key::Right | Key::Char('+' | '=') => field.step(draft, name, true)?,
             Key::Left | Key::Char('-') => field.step(draft, name, false)?,
@@ -93,6 +96,8 @@ impl Field {
             Tags => "Tags",
             Billing("codex") => "Codex API",
             Billing(_) => "Claude API",
+            Setup("codex") => "Codex setup",
+            Setup(_) => "Claude setup",
         }
     }
 
@@ -104,6 +109,7 @@ impl Field {
             Weight => "weight",
             Tags => "tags",
             Billing(_) => "allow_provider_agents",
+            Setup(_) => "worker_setup_agents",
         }
     }
 
@@ -117,12 +123,15 @@ impl Field {
             Billing(_) => {
                 "Allow automatic use of this computer's existing login. API charges may apply. No login is shared."
             }
+            Setup(_) => {
+                "Try herdr-pool exec --check and a build inside this agent. Choose Worker only if both work without one-time approval. Grants no access. Reset with x if permissions change."
+            }
         }
     }
 
     pub fn source(self, draft: &Draft, name: Option<&str>) -> &'static str {
-        if let Billing(tool) = self {
-            return if allowed(&draft.current, name, tool) { "Override" } else { "Default" };
+        if let Billing(tool) | Setup(tool) = self {
+            return if self.enabled(&draft.current, name, tool) { "Override" } else { "Default" };
         }
         let explicit =
             draft.has(name, self.key()) || (self == Participation && name == Some(LOCAL) && draft.has(None, "local"));
@@ -144,14 +153,28 @@ impl Field {
             Jobs => m.max_jobs.unwrap_or(cfg.defaults.max_jobs).to_string(),
             Weight => m.weight.unwrap_or(1.0).to_string(),
             Tags => m.tags.join(", "),
-            Billing(tool) if allowed(cfg, name, tool) => "Allow charges".into(),
+            Billing(tool) if self.enabled(cfg, name, tool) => "Allow charges".into(),
             Billing(_) => "No override".into(),
+            Setup(tool) if self.enabled(cfg, name, tool) => "Worker".into(),
+            Setup(_) => "Beside agent".into(),
         }
     }
 
+    fn tools(self, machine: crate::config::MachineConf) -> Vec<String> {
+        match self {
+            Billing(_) => machine.allow_provider_agents,
+            Setup(_) => machine.worker_setup_agents,
+            _ => unreachable!(),
+        }
+    }
+
+    fn enabled(self, cfg: &Config, name: Option<&str>, tool: &str) -> bool {
+        name.is_some_and(|n| self.tools(cfg.machine(n)).iter().any(|t| t == tool))
+    }
+
     fn toggle(self, draft: &mut Draft, name: Option<&str>) -> Result<()> {
-        if let Billing(tool) = self {
-            return self.step(draft, name, !allowed(&draft.current, name, tool));
+        if let Billing(tool) | Setup(tool) = self {
+            return self.step(draft, name, !self.enabled(&draft.current, name, tool));
         }
         let next_manual = !manual(&draft.current, name);
         if next_manual == manual(&draft.saved, name) {
@@ -178,9 +201,9 @@ impl Field {
         let value = self.value(&draft.current, name);
         match self {
             Participation => self.toggle(draft, name),
-            Billing(tool) => {
+            Billing(tool) | Setup(tool) => {
                 let host = name.ok_or("Choose a computer first")?;
-                let mut tools = draft.current.machine(host).allow_provider_agents;
+                let mut tools = self.tools(draft.current.machine(host));
                 if tools.iter().any(|t| t == tool) == up {
                     return Ok(());
                 }
@@ -189,7 +212,7 @@ impl Field {
                 } else {
                     tools.retain(|t| t != tool);
                 }
-                let saved = draft.saved.machine(host).allow_provider_agents;
+                let saved = self.tools(draft.saved.machine(host));
                 if tools.len() == saved.len() && tools.iter().all(|t| saved.contains(t)) {
                     return draft.restore(name, self.key());
                 }
@@ -212,7 +235,7 @@ impl Field {
 
     fn set(self, draft: &mut Draft, name: Option<&str>, text: &str) -> Result<()> {
         let value = match self {
-            Participation | Billing(_) => unreachable!(),
+            Participation | Billing(_) | Setup(_) => unreachable!(),
             Agents | Jobs => {
                 let n: u32 = text.trim().parse().map_err(|_| Error::new("Use a whole number from 0 to 4294967295"))?;
                 Value::from(i64::from(n))
@@ -241,10 +264,6 @@ impl Field {
         };
         draft.set(name, self.key(), Some(value))
     }
-}
-
-fn allowed(cfg: &Config, name: Option<&str>, tool: &str) -> bool {
-    name.is_some_and(|n| cfg.machine(n).allow_provider_agents.iter().any(|t| t == tool))
 }
 
 fn manual(cfg: &Config, name: Option<&str>) -> bool {
