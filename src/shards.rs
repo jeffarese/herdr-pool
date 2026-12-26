@@ -13,7 +13,7 @@ use crate::pool::reservation::Slot;
 use crate::pool::{self, Kind, World, BASE, JOB, KIND, RUN, TREE};
 use crate::signal;
 use crate::state::now_ms;
-use crate::sync::{self, Lease, Then};
+use crate::sync::{self, Lease};
 use crate::ui;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -480,7 +480,7 @@ impl Lane<'_> {
         }
         let _ = sync::bounded(|line| {
             let cleaner = sync::cleaner(&lease, &lease.by);
-            if sync::swap(line, m, key, slot, Some(&lease), Then::Held(cleaner.clone()))? {
+            if sync::finish_owned(line, m, key, slot, &lease, &cleaner)? {
                 let _ = sync::drop_tree(line, m, key, slot, &job, false, env);
                 sync::release(line, m, key, slot, &cleaner)?;
             }
@@ -535,7 +535,7 @@ impl Lane<'_> {
             if let Some(caller) = hc::caller() {
                 p["caller"] = caller.into();
             }
-            let address = match claim.launch(p) {
+            let address = match claim.launch(m, p) {
                 Ok(t) => t.address,
                 Err(_) if claim.is_uncertain() => {
                     fail!("shard {shard} may have started. Check herdr-pool ls --all before retrying");

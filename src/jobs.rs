@@ -10,8 +10,8 @@ use crate::git::{Repo, Snap};
 use crate::hc::{self, Hc};
 use crate::out;
 use crate::pool::agent::{Agent, Method, Readiness};
-use crate::pool::reservation::Slot;
-use crate::pool::{self, Kind, World, BASE, JOB, KIND, PROBE_LABEL, TREE};
+use crate::pool::reservation::{self, Slot};
+use crate::pool::{self, Kind, World, BASE, JOB, KIND, PROBE_LABEL, RUN, TREE};
 use crate::signal;
 use crate::state::now_ms;
 use crate::sync::{self, Lease, Outcome, Setup, Then};
@@ -428,7 +428,7 @@ impl Launch<'_> {
             params["caller"] = caller.into();
         }
         let s = ui::spin(format!("Starting {} on {}", self.job, m.name));
-        let launched = claim.launch(params);
+        let launched = claim.launch(m, params);
         s.clear();
         let launched = match launched {
             Ok(r) => r,
@@ -1213,15 +1213,30 @@ pub fn rm(argv: &[String]) -> Result<i32> {
 fn remove(hc: &mut Hc, world: &World, here: Option<&Repo>, name: &str, force: bool, purge: bool) -> Result<String> {
     let j = find(hc, world, name)?;
     let m = &world.machines[j.machine];
-    // All of them: a test run leaves a terminal per failed shard, anywhere.
-    let mut terminals: Vec<Value> = world.terminals.iter().filter(|t| pool::label(t, JOB) == Some(j.job.as_str())).cloned().collect();
-    if let Some(t) = j.terminal.as_ref().filter(|t| !terminals.iter().any(|x| x["address"] == t["address"])) {
-        terminals.push(t.clone());
-    }
+    let terminals = removal_targets(world, &j, name)?;
     let Some(tree) = &j.tree else {
         end(hc, &terminals)?;
         return Ok(format!("removed {} ({})", j.job, m.name));
     };
+    let lease = &tree.lease;
+    if starting(m, lease, j.terminal.as_ref()) {
+        fail!(
+            "{} on {} is still starting or unconfirmed. Cancel setup with Ctrl-C where you started it, or check herdr-pool ls --all.",
+            j.job, m.name
+        );
+    }
+    if let Some(t) = &j.terminal {
+        if !lease.matches(t) || lease.terminal.as_ref().is_some_and(|id| pool::address_on(m, id) != t["address"]) {
+            fail!("{} no longer matches its tree on {}. Check herdr-pool ls --all", j.job, m.name);
+        }
+    } else if let Some(id) = &lease.terminal {
+        // A missing entry in terminal.list can mean an incomplete read.
+        // Require an explicit not_found before releasing a detached tree.
+        match hc.call("terminal.get", json!({"terminal": pool::address_on(m, id)})) {
+            Err(e) if e.kind == "not_found" => {}
+            _ => fail!("cannot confirm {}'s terminal is gone on {}. Check herdr-pool ls --all", j.job, m.name),
+        }
+    }
     let env = pool::env_for(hc, m);
     if !force {
         let state = sync::bring_back(hc, m, None, &tree.key, tree.slot, &j.job, &tree.base, "", false, &env)?;
@@ -1243,12 +1258,46 @@ fn remove(hc: &mut Hc, world: &World, here: Option<&Repo>, name: &str, force: bo
     }
     let dropped = sync::drop_tree(hc, m, &tree.key, tree.slot, &j.job, purge, &env);
     let then = if purge && dropped.is_ok() { Then::Gone } else { Then::Free };
-    sync::swap(hc, m, &tree.key, tree.slot, Some(&me), then)?;
+    if !sync::swap(hc, m, &tree.key, tree.slot, Some(&me), then)? {
+        fail!("{}'s tree changed hands during cleanup", j.job);
+    }
     dropped?;
     if let Some(repo) = here.filter(|r| r.key == tree.key) {
         repo.unpin(&j.job, &tree.lease.base);
     }
     Ok(format!("removed {} ({})", j.job, m.name))
+}
+
+/// An address always identifies just one terminal. Only a test run's
+/// explicit run label groups multiple terminals under one name.
+fn removal_targets(world: &World, j: &JobRef, name: &str) -> Result<Vec<Value>> {
+    if j.address() == Some(name) {
+        return Ok(j.terminal.iter().cloned().collect());
+    }
+    let mut matches: Vec<_> = world.terminals.iter()
+        .filter(|t| pool::label(t, JOB) == Some(name) && pool::label(t, PROBE_LABEL).is_none())
+        .cloned()
+        .collect();
+    if let Some(t) = j.terminal.as_ref().filter(|t| !matches.iter().any(|x| x["address"] == t["address"])) {
+        matches.push(t.clone());
+    }
+    let shards = !matches.is_empty() && matches.iter().all(|t| pool::label(t, KIND) == Some("shard") && pool::label(t, RUN) == Some(name));
+    if matches.len() > 1 && !shards {
+        let addresses = matches.iter().filter_map(|t| t["address"].as_str()).collect::<Vec<_>>().join(", ");
+        fail!("{name} matches several jobs. Choose an address from herdr-pool ls --all ({addresses})");
+    }
+    // A second job may have only a tree left, with no listed terminal.
+    for (i, m) in world.machines.iter().enumerate().filter(|(_, m)| m.reachable()) {
+        if i == j.machine && j.tree.is_some() {
+            continue;
+        }
+        let (doc, _) = sync::bounded(|line| sync::leases(line, m))
+            .map_err(|e| e.context(&format!("cannot check {name} on {}. Use a terminal address", m.name)))?;
+        if doc.trees.values().flat_map(|slots| slots.values()).flatten().any(|l| l.job == name) {
+            fail!("{name} also holds a tree on {}. Choose a terminal address from herdr-pool ls --all", m.name);
+        }
+    }
+    Ok(matches)
 }
 
 fn capitalised(s: &str) -> String {
@@ -1259,6 +1308,9 @@ fn capitalised(s: &str) -> String {
 /// Ends a job's terminals, then removes them.
 fn end(hc: &mut Hc, terminals: &[Value]) -> Result<()> {
     for t in terminals.iter().filter(|t| pool::is_live(t)) {
+        if !still_there(hc, t)? {
+            continue;
+        }
         match hc.call("terminal.kill", json!({"terminal": t["address"]})) {
             Ok(_) => {}
             Err(e) if e.kind == "not_found" => {}
@@ -1266,9 +1318,27 @@ fn end(hc: &mut Hc, terminals: &[Value]) -> Result<()> {
         }
     }
     for t in terminals {
-        let _ = hc.call("terminal.rm", json!({"terminal": t["address"]}));
+        if still_there(hc, t)? {
+            let _ = hc.call("terminal.rm", json!({"terminal": t["address"]}));
+        }
     }
     Ok(())
+}
+
+/// hc can reuse a short address after removal. Never act on its new owner.
+fn still_there(hc: &mut Hc, expected: &Value) -> Result<bool> {
+    let address = expected["address"].as_str().ok_or("missing terminal address")?;
+    let t = match hc.call("terminal.get", json!({"terminal": address})) {
+        Ok(t) => t,
+        Err(e) if e.kind == "not_found" => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if t["created_ms"] != expected["created_ms"] || pool::label(&t, JOB) != pool::label(expected, JOB)
+        || pool::label(&t, reservation::LABEL) != pool::label(expected, reservation::LABEL)
+    {
+        fail!("{address} now belongs to another job. Check herdr-pool ls --all");
+    }
+    Ok(true)
 }
 
 pub fn gc(argv: &[String]) -> Result<i32> {
@@ -1287,8 +1357,10 @@ pub fn gc(argv: &[String]) -> Result<i32> {
     let s = ui::spin("Cleaning up finished work");
     let (mut freed, mut purged) = (0, 0);
     let (mut kept, mut unsure, mut keep) = (Vec::new(), Vec::new(), HashSet::new());
+    let mut checked = HashSet::new();
     for m in world.machines.iter().filter(|m| m.reachable()) {
         let Ok((doc, _)) = sync::leases(&mut hc, m) else { continue };
+        checked.insert(m.name.as_str());
         let env = pool::env_for(&mut hc, m);
         for (key, slots) in &doc.trees {
             for (slot, lease) in slots {
@@ -1299,28 +1371,39 @@ pub fn gc(argv: &[String]) -> Result<i32> {
                     }
                     continue;
                 };
-                match give_back(&mut hc, &world, m, key, slot, l, force, purge, &env, here.as_ref()) {
-                    GaveBack::Freed(_) => freed += 1,
-                    GaveBack::Busy(_) => {}
+                let job = match give_back(&mut hc, &world, m, key, slot, l, force, purge, &env, here.as_ref()) {
+                    GaveBack::Freed(_) => {
+                        freed += 1;
+                        continue;
+                    }
+                    GaveBack::Busy(job) => job,
                     GaveBack::Kept(job) => {
                         kept.push(format!("{job} ({})", m.name));
-                        keep.insert(job);
+                        job
                     }
                     GaveBack::Unsure(job, why) => {
                         unsure.push(format!("{job} ({}): {why}", m.name));
-                        keep.insert(job);
+                        job
                     }
-                }
+                };
+                // A just-finished shard still belongs to the lane reading
+                // its result. Its terminal carries the shared run name.
+                let name = match (l.kind.as_str(), job.rsplit_once("-lane")) {
+                    ("shard", Some((run, _))) => run.to_string(),
+                    _ => job,
+                };
+                keep.insert((m.name.as_str(), name));
             }
         }
     }
     let mut removed = 0;
     for t in world.terminals.iter().filter(|t| !pool::is_live(t)) {
         let probe = pool::label(t, PROBE_LABEL).is_some();
-        if !probe && pool::label(t, JOB).is_none_or(|j| keep.contains(j)) {
+        let host = pool::split_address(t["address"].as_str().unwrap_or_default()).0;
+        if !checked.contains(host) || !probe && pool::label(t, JOB).is_none_or(|j| keep.contains(&(host, j.to_string()))) {
             continue;
         }
-        if hc.call("terminal.rm", json!({"terminal": t["address"]})).is_ok() {
+        if matches!(still_there(&mut hc, t), Ok(true)) && hc.call("terminal.rm", json!({"terminal": t["address"]})).is_ok() {
             removed += 1;
         }
     }
@@ -1361,18 +1444,36 @@ fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
-/// Whether the job holding a lease may still be at work: its terminal runs
-/// (or can't be asked about), or it has none yet and is being set up.
+/// The launcher owns the tree until it records a terminal. No time
+/// estimate or --force can turn that into a free checkout. A finished,
+/// matching terminal also proves dispatch after a lost acknowledgement.
+fn starting(m: &pool::Machine, l: &Lease, terminal: Option<&Value>) -> bool {
+    if l.kind == "shard" && l.claim.as_deref().is_some_and(|id| reservation::held(m, id).unwrap_or(true)) {
+        return true;
+    }
+    l.terminal.is_none() && !terminal.is_some_and(|t| t["state"] == "finished" && l.matches(t))
+}
+
+/// Whether the job holding a lease may still be at work.
 fn active(hc: &mut Hc, world: &World, m: &pool::Machine, l: &Lease) -> bool {
+    if l.kind == "cleanup" {
+        return now_ms().saturating_sub(l.since) < 3_600_000;
+    }
+    let confirmed = world.terminals.iter()
+        .filter(|t| pool::split_address(t["address"].as_str().unwrap_or_default()).0 == m.name && l.matches(t))
+        .max_by_key(|t| pool::is_live(t));
+    if confirmed.is_some_and(pool::is_live) {
+        return true;
+    }
+    if starting(m, l, confirmed) {
+        return true;
+    }
     match &l.terminal {
         Some(t) => match hc.call("terminal.get", json!({"terminal": pool::address_on(m, t)})) {
-            Ok(t) => pool::is_live(&t) && pool::belongs(&t, &l.job),
+            Ok(t) => pool::belongs(&t, &l.job) && (t["state"] != "finished" || !l.matches(&t)),
             Err(e) => e.kind != "not_found",
         },
-        None => {
-            now_ms().saturating_sub(l.since) < 3_600_000
-                || world.terminals.iter().any(|t| pool::is_live(t) && pool::belongs(t, &l.job))
-        }
+        None => false, // a confirmed finished terminal above
     }
 }
 
@@ -1427,7 +1528,9 @@ pub fn give_back(
     }
     let dropped = sync::drop_tree(hc, m, key, slot, &job, purge, env);
     let then = if purge && dropped.is_ok() { Then::Gone } else { Then::Free };
-    let _ = sync::swap(hc, m, key, slot, Some(&me), then);
+    if !matches!(sync::swap(hc, m, key, slot, Some(&me), then), Ok(true)) {
+        return GaveBack::Busy(job);
+    }
     if let Some(repo) = here.filter(|r| r.key == key) {
         repo.unpin(&job, &l.base);
     }

@@ -14,8 +14,8 @@
 use crate::error::{Error, Result};
 use crate::git::Repo;
 use crate::hc::{Env, Hc};
-use crate::pool::reservation::Slot;
-use crate::pool::Machine;
+use crate::pool::reservation::{self, Slot};
+use crate::pool::{self, Machine, BASE, JOB, KIND, RUN};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -51,8 +51,24 @@ pub struct Lease {
 }
 
 impl Lease {
+    /// A terminal address can be reused and two machines may have the
+    /// same job name. New launches carry the lease's unique claim label.
+    pub fn matches(&self, t: &serde_json::Value) -> bool {
+        let Some(job) = pool::label(t, JOB) else { return false };
+        let name_matches = if self.kind == "shard" {
+            pool::label(t, RUN) == Some(job) && pool::belongs(t, &self.job)
+        } else {
+            self.job == job
+        };
+        name_matches
+            && pool::label(t, reservation::LABEL) == self.claim.as_deref()
+            && pool::label(t, BASE) == Some(&self.base)
+            && pool::label(t, KIND) == Some(&self.kind)
+    }
+
     fn same_owner(&self, expected: &Self) -> bool {
-        self.job == expected.job && self.claim == expected.claim && self.by == expected.by && self.base == expected.base
+        self.job == expected.job && self.kind == expected.kind && self.claim == expected.claim
+            && self.by == expected.by && self.base == expected.base
             && (self.claim.is_some() || self.since == expected.since)
     }
 }
@@ -210,17 +226,26 @@ pub enum Then {
     Gone,
 }
 
-/// If `expected` holds `slot` (None: if it is free), makes it `then`, in one step
-/// nobody can come between. Says whether it did.
+/// A foreground command or lane can finish its own claim even if one of
+/// its terminal updates wasn't recorded, or the lane changed its timestamp.
+pub fn finish_owned(hc: &mut Hc, m: &Machine, key: &str, slot: u32, owner: &Lease, cleaner: &Lease) -> Result<bool> {
+    edit(hc, m, |doc| {
+        let Some(Some(l)) = doc.trees.get_mut(key).and_then(|s| s.get_mut(&slot.to_string())) else { return Ok(false) };
+        if owner.claim.is_none() || !l.same_owner(owner) || (l.terminal.is_some() && l.terminal != owner.terminal) {
+            return Ok(false);
+        }
+        *l = cleaner.clone();
+        Ok(true)
+    })
+}
+
+/// A cleaner acts on the exact state it inspected. This must fail if a
+/// terminal appeared or a lane advanced while rm or gc made its decision.
 pub fn swap(hc: &mut Hc, m: &Machine, key: &str, slot: u32, expected: Option<&Lease>, then: Then) -> Result<bool> {
     let slot = slot.to_string();
     edit(hc, m, |doc| {
         let Some(slots) = doc.trees.get_mut(key) else { return Ok(false) };
-        let holds = match (slots.get(&slot), expected) {
-            (Some(Some(actual)), Some(lease)) => actual.same_owner(lease),
-            (Some(None), None) => true,
-            _ => false,
-        };
+        let holds = slots.get(&slot).is_some_and(|entry| entry.as_ref() == expected);
         if holds {
             match &then {
                 Then::Free => slots.insert(slot.clone(), None),
@@ -831,6 +856,14 @@ mod tests {
         assert!(legacy.same_owner(&legacy));
         assert!(!legacy.same_owner(&Lease { since: 20, ..legacy.clone() }));
         let held = Lease { claim: Some("one".into()), ..legacy.clone() };
+        let mut t = serde_json::json!({"labels": {JOB: "check", KIND: "cmd", BASE: "abc"}});
+        assert!(legacy.matches(&t));
+        assert!(!held.matches(&t));
+        t["labels"][reservation::LABEL] = "one".into();
+        assert!(held.matches(&t));
+        assert!(!legacy.matches(&t));
+        t["labels"][reservation::LABEL] = "two".into();
+        assert!(!held.matches(&t));
         assert!(!held.same_owner(&legacy));
         assert!(!legacy.same_owner(&held));
         assert!(!held.same_owner(&Lease { claim: Some("two".into()), ..held.clone() }));

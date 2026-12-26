@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cargo build --locked && python3 tests/capacity.py [race|cancel|lanes|faults|routing|manual|late|names|deadline|leases]
+"""cargo build --locked && python3 tests/capacity.py [race|cancel|lanes|faults|routing|manual|late|names|deadline|leases|removal|identity]
 
 Two independent hc callers both reach a single worker. Reuse exec.py's
 disposable cores, fixture repository and clean environments. No ssh, live
@@ -60,6 +60,9 @@ with subprocess.Popen(["hc", "connect"], stdin=subprocess.PIPE, stdout=subproces
         slots = method == "doc.set" and p["name"] == "herdr-pool-slots"
         launch = method == "terminal.run" and "herdr-pool" in p["labels"]
         tree = p.get("name") == "herdr-pool" and on == "mini"
+        if mode == "missing-tree" and tree and method == "doc.get":
+            print(json.dumps({"id": r["id"], "error": {"message": "no reply", "data": {"kind": "unreachable"}}}), flush=True)
+            continue
         if mode == "get-tree" and tree and method == "doc.get":
             if os.environ.get("SKIP_NAME_LOOKUP") and not (home / "seen").exists():
                 (home / "seen").touch()
@@ -69,6 +72,8 @@ with subprocess.Popen(["hc", "connect"], stdin=subprocess.PIPE, stdout=subproces
             (home / "pending").write_text(json.dumps(p))
             pause()
         if mode == "ship" and method == "machine.exec" and b"new_mirror from_origin" in line:
+            pause()
+        if mode == "dispatch" and launch:
             pause()
         if mode == "rediscover" and method == "terminal.list" and p.get("all"):
             if (home / "seen").exists():
@@ -106,6 +111,16 @@ with subprocess.Popen(["hc", "connect"], stdin=subprocess.PIPE, stdout=subproces
                 continue
             if mode == "set-tree" and tree and method == "doc.set" and "result" in response:
                 pause()
+            if mode == "ack" and launch and "result" in response:
+                pause()
+            if mode == "shard-exit" and method == "terminal.wait" and response.get("result", {}).get("reason") == "exit":
+                pause()
+            if mode == "stale" and method == "terminal.list":
+                # Simulate a previous occupant of the same short address.
+                for t in response["result"]["terminals"]:
+                    if t.get("name") == "alpha":
+                        t["labels"]["herdr-pool.slot"] = "previous"
+                data = json.dumps(response).encode() + b"\n"
             if mode == "reserve" and slots and "result" in response:
                 pause()
             if mode == "late" and launch and "result" in response:
@@ -249,6 +264,162 @@ git commit -qam answer
         (home / "seen").unlink(missing_ok=True)
         with pipe(home / "observe") as observed, pipe(home / "resume") as resume:
             yield observed, resume
+
+    def removal(self):
+        self.config_for_both("[defaults]\nmax_jobs = 2\n")
+        (self.repo / ".herdr-pool.toml").write_text("setup = " + json.dumps(HOLD) + "\n")
+
+        def held():
+            return self.call("doc.get", name="herdr-pool")["value"]["trees"][self.key]
+
+        def protected(name):
+            entry = next(v for v in held().values() if v and v["job"] == name)
+            assert entry["claim"] in self.claims()
+            for flags in ([], ["--force", "--purge"]):
+                refused = self.run("herdr-pool", "rm", name, *flags, host="studio", code=1)
+                assert name.encode() in refused.stderr and b"Ctrl-C" in refused.stderr, refused
+            self.run("herdr-pool", "gc", "--force", "--purge", host="studio")
+            self.run("herdr-pool", "repos", "rm", "--on", "mini", "--force", host="studio", code=1)
+            assert entry in held().values() and entry["claim"] in self.claims()
+            assert self.run("git", "rev-parse", "refs/herdr-pool/" + name).stdout.decode().strip() == entry["base"]
+
+        args = ("run", "--on", "mini", "--name")
+        with self.gates() as (ready, gate):
+            with self.process(*args, "early", "sh", "-c", "echo early > output") as first:
+                assert event(ready) == b"ready"
+                rows = json.loads(self.run("herdr-pool", "ls", "--all", "--json", host="studio").stdout)
+                assert [(r["job"], r["state"]) for r in rows] == [("early", "starting")], rows
+                protected("early")
+                self.run("herdr-pool", *args, "other", "--no-setup", "sh", "-c", "echo protected > output", host="studio")
+                self.run("herdr-pool", "wait", "other", "--timeout", "8")
+                assert self.run("herdr-pool", "cat", "other", "output").stdout == b"protected\n"
+                os.write(gate, b"finish\n")
+                out, err = first.communicate(timeout=10)
+                assert first.returncode == 0, (out, err)
+        self.run("herdr-pool", "wait", "early", "--timeout", "8")
+        for job, answer in (("early", b"early\n"), ("other", b"protected\n")):
+            assert self.run("herdr-pool", "cat", job, "output").stdout == answer
+        # Another writer updates the lease after rm has inspected it.
+        # A retry cannot use the old decision, even with the same claim.
+        with self.pause() as (observed, resume):
+            with self.process("rm", "--force", "early", extra=self.relay("defer-tree")) as proc:
+                assert event(observed) == b"defer-tree"
+                doc = self.call("doc.get", name="herdr-pool")
+                entry = next(v for v in doc["value"]["trees"][self.key].values() if v and v["job"] == "early")
+                entry["since"] += 1
+                self.call("doc.set", name="herdr-pool", value=doc["value"], version=doc["version"])
+                os.write(resume, b"resume\n")
+                out, err = proc.communicate(timeout=10)
+                assert proc.returncode == 1 and b"changed hands" in err, (out, err)
+                assert entry in held().values()
+                assert self.run("herdr-pool", "cat", "early", "output").stdout == b"early\n"
+        self.run("herdr-pool", "rm", "--force", "early", "other")
+        print("ok  rm, force, gc and repos rm leave blocked setup alone and both outputs stay separate", flush=True)
+
+        # A check at the end of preparation alone cannot protect the
+        # window after confirmation and before terminal.run replies.
+        for mode in ("dispatch", "ack"):
+            with self.pause() as (observed, resume), self.gates() as (ready, gate):
+                with self.process(*args, mode, "--no-setup", "sh", "-c", HOLD, extra=self.relay(mode)) as proc:
+                    assert event(observed) == mode.encode()
+                    protected(mode)
+                    os.write(resume, b"resume\n")
+                    out, err = proc.communicate(timeout=10)
+                    assert proc.returncode == 0, (out, err)
+                    assert event(ready) == b"ready"
+                    os.write(gate, b"done\n")
+            self.run("herdr-pool", "wait", mode, "--timeout", "8")
+            self.run("herdr-pool", "rm", mode)
+        print("ok  cleanup cannot cross either side of a pending terminal.run", flush=True)
+
+        # A foreign or older writer could still change the tree document.
+        # The launcher must refuse dispatch and leave that lease untouched.
+        (self.repo / ".herdr-pool.toml").write_text("setup = " + json.dumps("true; " + HOLD) + "\n")
+        with self.gates() as (ready, gate):
+            with self.process(*args, "lost", "sh", "-c", 'touch "$HOME/unexpected"') as proc:
+                assert event(ready) == b"ready"
+                doc = self.call("doc.get", name="herdr-pool")
+                entry = next(v for v in doc["value"]["trees"][self.key].values() if v)
+                entry["claim"] = "replaced"
+                self.call("doc.set", name="herdr-pool", value=doc["value"], version=doc["version"])
+                os.write(gate, b"finish\n")
+                out, err = proc.communicate(timeout=10)
+                assert proc.returncode == 1 and b"tree lease changed" in err, (out, err)
+                assert self.call("doc.get", name="herdr-pool")["value"] == doc["value"]
+                assert not self.claims() and not (self.base / "mini/unexpected").exists()
+                assert not self.call("terminal.list", all=True)["terminals"]
+        print("ok  a replaced checkout is neither launched nor released", flush=True)
+
+        self.run("herdr-pool", *args, "done", "--no-setup", "true")
+        self.run("herdr-pool", "wait", "done", "--timeout", "8")
+        doc = self.call("doc.get", name="herdr-pool")
+        entry = next(v for v in doc["value"]["trees"][self.key].values() if v and v["job"] == "done")
+        entry["claim"] = "different-owner"
+        self.call("doc.set", name="herdr-pool", value=doc["value"], version=doc["version"])
+        self.run("herdr-pool", "rm", "--force", "done", host="studio", code=1)
+        self.run("herdr-pool", "gc", "--force", "--purge", host="studio")
+        assert entry in held().values()
+        assert self.call("terminal.get", terminal=entry["terminal"])["state"] == "finished"
+        print("ok  cleanup requires the inspected lease and a matching terminal identity", flush=True)
+
+    def identity(self):
+        # Pause after naming mini's job but before it has a terminal.
+        # Both sessions can end up with t1 and the very same job name.
+        for name, flags in (("alpha", []), ("beta", ["--force"])):
+            with self.pause() as (observed, resume), self.gates("mini") as (remote, _), self.gates("laptop") as (local, gate):
+                env = dict(self.relay("get-tree"), SKIP_NAME_LOOKUP="1")
+                with self.process("run", "--on", "mini", "--name", name, "sh", "-c", HOLD, cwd=self.base, extra=env) as first:
+                    assert event(observed) == b"get-tree"
+                    self.run("herdr-pool", "run", "--here", "--name", name, "sh", "-c",
+                             HOLD + '; echo kept >> "$HOME/kept"', cwd=self.base)
+                    assert event(local) == b"ready"
+                    os.write(resume, b"resume\n")
+                    out, err = first.communicate(timeout=10)
+                    assert first.returncode == 0 and event(remote) == b"ready", (out, err)
+
+                def live():
+                    rows = json.loads(self.run("herdr-pool", "ls", "--json", cwd=self.base).stdout)
+                    return {row["machine"]: row["address"] for row in rows if row["job"] == name}
+
+                jobs = live()
+                assert set(jobs) == {"local", "mini"}, jobs
+                if flags:
+                    refused = self.run("herdr-pool", "rm", name, *flags, cwd=self.base, code=1)
+                    assert all(addr.encode() in refused.stderr for addr in jobs.values()) and live() == jobs, refused
+                else:
+                    refused = self.run("herdr-pool", "rm", jobs["local"], cwd=self.base, code=1, extra=self.relay("stale"))
+                    assert b"another job" in refused.stderr and live() == jobs, refused
+                self.run("herdr-pool", "rm", jobs["mini"], *flags, cwd=self.base)
+                assert live() == {"local": jobs["local"]}, "removing a remote address killed the unrelated local job"
+                os.write(gate, b"done\n")
+                self.run("herdr-pool", "wait", jobs["local"], "--timeout", "8", cwd=self.base)
+                self.run("herdr-pool", "rm", jobs["local"], cwd=self.base)
+        assert (self.base / "laptop/kept").read_text().splitlines() == ["kept", "kept"]
+        print("ok  duplicate names require an address and exact removal leaves the other job usable", flush=True)
+
+        self.run("herdr-pool", "test", "--each", "--no-setup", "--", "exit 1", code=1)
+        rows = json.loads(self.run("herdr-pool", "ls", "--all", "--json").stdout)
+        assert len(rows) == 2 and rows[0]["job"] == rows[1]["job"], rows
+        self.run("herdr-pool", "rm", rows[0]["job"])
+        self.clean()
+        print("ok  removing a failed test run still removes all its shards", flush=True)
+
+        # A lane still needs the just-finished terminal to collect its
+        # status, then it launches another shard on that same checkout.
+        with self.pause() as (observed, resume):
+            with self.process("test", "--on", "mini", "--shards", "2", "--no-setup", "--", "echo {shard}",
+                              extra=self.relay("shard-exit")) as proc:
+                assert event(observed) == b"shard-exit"
+                done = self.call("terminal.list", all=True)["terminals"]
+                assert len(done) == 1 and done[0]["state"] == "finished"
+                for extra in (self.relay("missing-tree"), None):
+                    self.run("herdr-pool", "gc", "--force", "--purge", host="studio", extra=extra)
+                    assert self.call("terminal.list", all=True)["terminals"], "gc removed a terminal before the lane read its result"
+                os.write(resume, b"resume\n")
+                out, err = proc.communicate(timeout=10)
+                assert proc.returncode == 0 and b"passed: 2" in out, (out, err)
+        self.clean()
+        print("ok  another caller's gc cannot remove a lane's pending result", flush=True)
 
     def deadline(self):
         with self.gates() as (ready, gate), self.pause() as (observed, resume):
@@ -642,7 +813,8 @@ fi
 
 
 def main():
-    for name in sys.argv[1:] or ["race", "cancel", "lanes", "faults", "routing", "manual", "late", "names", "deadline", "leases"]:
+    for name in sys.argv[1:] or ["race", "cancel", "lanes", "faults", "routing", "manual", "late", "names", "deadline", "leases",
+                                 "removal", "identity"]:
         with tempfile.TemporaryDirectory(prefix="hpc.", dir="/tmp") as work:
             lab = Pool(Path(work))
             try:

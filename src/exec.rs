@@ -9,7 +9,7 @@ use crate::git::{self, Repo};
 use crate::hc::{self, Env, Hc};
 use crate::pool::reservation::Slot;
 use crate::pool::{self, Kind, Machine, World, BASE, JOB, KIND, TREE};
-use crate::sync::{self, Lease, Outcome, Then};
+use crate::sync::{self, Lease, Outcome};
 use crate::{out, signal, ui};
 use serde_json::json;
 use std::io::{self, Read};
@@ -439,7 +439,7 @@ impl Run<'_> {
         if let Some(caller) = hc::caller() {
             params["caller"] = caller.into();
         }
-        let launched = match claim.launch(params) {
+        let launched = match claim.launch(self.m, params) {
             Ok(t) => t,
             Err(e) if claim.is_uncertain() => return Err(self.recover(&logs, e)),
             Err(e) => {
@@ -587,7 +587,7 @@ impl Run<'_> {
         let (key, job) = (&self.repo.key, &self.lease.job);
         let cleaner = sync::cleaner(&self.lease, &self.lease.by);
         sync::bounded(|hc| {
-            if !sync::swap(hc, self.m, key, self.slot, Some(&self.lease), Then::Held(cleaner.clone()))? {
+            if !sync::finish_owned(hc, self.m, key, self.slot, &self.lease, &cleaner)? {
                 fail!("tree lease changed hands");
             }
             if self.lease.terminal.is_some() {

@@ -6,7 +6,7 @@
 //! launch, handoff or release changes the version, forcing a fresh count.
 //! During handoff a terminal and a claim share a unique label and count once.
 
-use super::{is_live, label, split_address, Kind, Machine, JOB, KIND};
+use super::{is_live, label, split_address, Kind, Machine, JOB, KIND, TREE};
 use crate::config::Defaults;
 use crate::error::{Error, Result};
 use crate::hc::{Env, Hc};
@@ -19,7 +19,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const LABEL: &str = "herdr-pool.slot";
+pub(crate) const LABEL: &str = "herdr-pool.slot";
 const DOC: &str = "herdr-pool-slots";
 const TTL: u64 = 24;
 const LIMIT: Duration = Duration::from_secs(3);
@@ -140,6 +140,17 @@ fn usage(name: &str, terminals: &[Value], doc: &Document, now: u64) -> Usage {
 
 fn bounded<T>(check: impl FnOnce(&mut Hc) -> Result<T>) -> Result<T> {
     Hc::probe(LIMIT, check).ok_or("slot check timed out")?
+}
+
+/// A lane can finish one terminal and be about to start another. Only
+/// the owner releases the reservation while it can still use the tree.
+pub fn held(m: &Machine, id: &str) -> Result<bool> {
+    let on = m.on.as_deref();
+    bounded(|hc| {
+        let (doc, _) = read(hc, on)?;
+        let Some(claim) = doc.claims.get(id) else { return Ok(false) };
+        Ok(claim.until > now(hc, on)?)
+    })
 }
 
 impl Machine {
@@ -379,9 +390,22 @@ impl Slot {
     /// One dispatch for all three schedulers. Only the acknowledgement
     /// has a deadline, never the program. The original hc line remains
     /// available for cleanup or following a successful launch.
-    pub fn launch(&mut self, mut params: Value) -> Result<Launched> {
+    pub fn launch(&mut self, m: &Machine, mut params: Value) -> Result<Launched> {
         params["labels"][LABEL] = self.id().into();
         self.confirm()?;
+        // Cleanup refuses a preparing lease throughout this interval.
+        // Also catch a replaced lease or a legacy writer that dropped its
+        // identity while we were setting up, before submitting any work.
+        if let Some(tree) = label(&params, TREE) {
+            self.metadata(|hc| {
+                let (doc, _) = crate::sync::leases(hc, m)?;
+                let held = tree.rsplit_once('/').and_then(|(key, slot)| doc.held(key, slot.parse().ok()?));
+                if !held.is_some_and(|l| l.terminal.is_none() && l.matches(&params)) {
+                    fail!("the tree lease changed during preparation on {}", m.name);
+                }
+                Ok(())
+            })?;
+        }
         let reply = Hc::probe(Duration::from_secs(45), |hc| {
             self.check()?;
             // Once the request can have left this process, only a definite
