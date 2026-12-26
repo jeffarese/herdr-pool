@@ -373,6 +373,7 @@ impl Launch<'_> {
                 since: now_ms(),
                 by: world.me.id.clone(),
                 claim: Some(claim.id().into()),
+                collector: None,
                 pulled: None,
             };
             let slot = sync::take(&claim, m, &repo.key, &lease).inspect_err(|_| repo.unpin(self.job, &snap.sha))?;
@@ -822,8 +823,8 @@ pub fn ls(argv: &[String]) -> Result<i32> {
             _ => "gone",
         };
         let tree = describe_tree(Some(&format!("{key}/{slot}")), Some(&l.base), Some(l));
-        json_rows.push(json!({"job": l.job, "address": null, "machine": m.name, "kind": l.kind, "state": state, "tree": tree}));
-        rows.push(vec![l.job.clone(), "-".into(), m.name.clone(), l.kind.clone(), state.into(), out::ago(l.since), tree]);
+        json_rows.push(json!({"job": l.job, "address": null, "machine": m.name, "kind": l.terminal_kind(), "state": state, "tree": tree}));
+        rows.push(vec![l.job.clone(), "-".into(), m.name.clone(), l.terminal_kind().into(), state.into(), out::ago(l.since), tree]);
     }
     if a.flag("json") {
         println!("{}", Value::Array(json_rows));
@@ -1068,6 +1069,10 @@ pub fn pull(argv: &[String]) -> Result<i32> {
     let world = World::discover(&mut hc, &cfg)?;
     let j = find(&mut hc, &world, &a.rest[0])?;
     let tree = j.tree()?;
+    // A concurrent pull would replace and delete exec's result bundle.
+    if tree.lease.collecting(&world.me.id) {
+        fail!("Kept {}. {}", j.job, COLLECTION_HOLD);
+    }
     if tree.key != repo.key {
         fail!("{} worked on {}, not this repository ({})", j.job, tree.key, repo.key);
     }
@@ -1180,7 +1185,7 @@ pub fn rm(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["force", "purge"], &[], false)?;
     if a.flag("help") || a.rest.is_empty() {
         println!(
-            "herdr-pool rm <job...> [--force] [--purge]\n\nEnds the job and gives its tree back (kept warm for the next job; --purge\ndeletes it). Refuses while the tree has work you haven't pulled, unless --force."
+            "herdr-pool rm <job...> [--force] [--purge]\n\nEnds the job and gives its tree back (kept warm for the next job; --purge\ndeletes it). Refuses while the tree has work you haven't pulled, unless --force.\nTo cancel a foreground command, use Ctrl-C where you started exec."
         );
         return Ok(if a.flag("help") { 0 } else { 2 });
     }
@@ -1219,6 +1224,9 @@ fn remove(hc: &mut Hc, world: &World, here: Option<&Repo>, name: &str, force: bo
         return Ok(format!("removed {} ({})", j.job, m.name));
     };
     let lease = &tree.lease;
+    if lease.collecting(&world.me.id) {
+        fail!("Kept {} on {}. {}", j.job, m.name, COLLECTION_HOLD);
+    }
     if starting(m, lease, j.terminal.as_ref()) {
         fail!(
             "{} on {} is still starting or unconfirmed. Cancel setup with Ctrl-C where you started it, or check herdr-pool ls --all.",
@@ -1249,11 +1257,11 @@ fn remove(hc: &mut Hc, world: &World, here: Option<&Repo>, name: &str, force: bo
     // The tree is ours alone from here: no other rm or gc cleans it, and no
     // new job checks out into it until it is given back.
     let me = sync::cleaner(&tree.lease, &world.me.id);
-    if !sync::swap(hc, m, &tree.key, tree.slot, Some(&tree.lease), Then::Held(me.clone()))? {
+    if !sync::swap(hc, m, &tree.key, tree.slot, Some(&tree.lease), Then::Held(&me))? {
         fail!("{}'s tree changed hands just now (another rm or gc?): herdr-pool ls", j.job);
     }
     if let Err(e) = end(hc, &terminals) {
-        let _ = sync::swap(hc, m, &tree.key, tree.slot, Some(&me), Then::Held(tree.lease.clone()));
+        let _ = sync::swap(hc, m, &tree.key, tree.slot, Some(&me), Then::Held(&tree.lease));
         return Err(e);
     }
     let dropped = sync::drop_tree(hc, m, &tree.key, tree.slot, &j.job, purge, &env);
@@ -1326,7 +1334,7 @@ fn end(hc: &mut Hc, terminals: &[Value]) -> Result<()> {
 }
 
 /// hc can reuse a short address after removal. Never act on its new owner.
-fn still_there(hc: &mut Hc, expected: &Value) -> Result<bool> {
+pub(crate) fn still_there(hc: &mut Hc, expected: &Value) -> Result<bool> {
     let address = expected["address"].as_str().ok_or("missing terminal address")?;
     let t = match hc.call("terminal.get", json!({"terminal": address})) {
         Ok(t) => t,
@@ -1341,11 +1349,13 @@ fn still_there(hc: &mut Hc, expected: &Value) -> Result<bool> {
     Ok(true)
 }
 
+pub const COLLECTION_HOLD: &str = "The caller may still be collecting the result.\nUse Ctrl-C where you started exec, or run cleanup there after it exits.";
+
 pub fn gc(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["force", "purge"], &[], false)?;
     if a.flag("help") {
         println!(
-            "herdr-pool gc [--force] [--purge]\n\nGives back trees of jobs that ended and whose work is pulled or empty, and\nremoves finished pool terminals. --force also drops unpulled work; --purge\nalso deletes free trees (their dependencies with them) to free disk. The\nrepositories' mirrors stay: herdr-pool repos rm deletes those."
+            "herdr-pool gc [--force] [--purge]\n\nGives back trees of jobs that ended and whose work is pulled or empty, and\nremoves finished pool terminals. --force also drops unpulled work; --purge\nalso deletes free trees (their dependencies with them) to free disk. The\nrepositories' mirrors stay: herdr-pool repos rm deletes those.\nEven with --force, results stay while exec may still be collecting them."
         );
         return Ok(0);
     }
@@ -1357,6 +1367,7 @@ pub fn gc(argv: &[String]) -> Result<i32> {
     let s = ui::spin("Cleaning up finished work");
     let (mut freed, mut purged) = (0, 0);
     let (mut kept, mut unsure, mut keep) = (Vec::new(), Vec::new(), HashSet::new());
+    let mut collecting = Vec::new();
     let mut checked = HashSet::new();
     for m in world.machines.iter().filter(|m| m.reachable()) {
         let Ok((doc, _)) = sync::leases(&mut hc, m) else { continue };
@@ -1377,6 +1388,10 @@ pub fn gc(argv: &[String]) -> Result<i32> {
                         continue;
                     }
                     GaveBack::Busy(job) => job,
+                    GaveBack::Collecting(job) => {
+                        collecting.push(format!("{job} ({})", m.name));
+                        job
+                    }
                     GaveBack::Kept(job) => {
                         kept.push(format!("{job} ({})", m.name));
                         job
@@ -1411,9 +1426,16 @@ pub fn gc(argv: &[String]) -> Result<i32> {
     if purged > 0 {
         msg += &format!(", deleted {purged} free tree(s)");
     }
+    let hold = || {
+        if !collecting.is_empty() {
+            let label = if ui::pretty() { ui::warn("Kept") } else { "kept".into() };
+            println!("{label} {}\n{COLLECTION_HOLD}", collecting.join(", "));
+        }
+    };
     if !ui::pretty() {
         s.clear();
         println!("{msg}");
+        hold();
         if !kept.is_empty() {
             println!("kept, with unpulled work: {} (herdr-pool pull <job>, or gc --force)", kept.join(", "));
         }
@@ -1429,6 +1451,7 @@ pub fn gc(argv: &[String]) -> Result<i32> {
         parts.push(format!("deleted {}", count(purged, "free tree")));
     }
     println!("{} {}", ui::good(g.ok), capitalised(&parts.join(&format!(" {} ", g.sep))));
+    hold();
     if !kept.is_empty() {
         println!("{} Kept, with work you haven't pulled: {}", ui::warn(g.warn), kept.join(", "));
         println!("  {} {}  {}", ui::accent(g.arrow), ui::accent("herdr-pool pull <job>"), ui::dim("or gc --force to drop it"));
@@ -1484,6 +1507,8 @@ pub enum GaveBack {
     Freed(String),
     /// The job still runs, or someone else is cleaning its tree up.
     Busy(String),
+    /// The caller still owns the result, or only it can verify delivery.
+    Collecting(String),
     /// The job ended with work you haven't pulled.
     Kept(String),
     /// The job ended; whether you pulled its work couldn't be told.
@@ -1511,6 +1536,9 @@ pub fn give_back(
         _ => l.job.as_str(),
     }
     .to_string();
+    if l.collecting(&world.me.id) {
+        return GaveBack::Collecting(job);
+    }
     if active(hc, world, m, l) {
         return GaveBack::Busy(job);
     }
@@ -1523,7 +1551,7 @@ pub fn give_back(
         }
     }
     let me = sync::cleaner(l, &world.me.id);
-    if !matches!(sync::swap(hc, m, key, slot, Some(l), Then::Held(me.clone())), Ok(true)) {
+    if !matches!(sync::swap(hc, m, key, slot, Some(l), Then::Held(&me)), Ok(true)) {
         return GaveBack::Busy(job); // someone else is at it
     }
     let dropped = sync::drop_tree(hc, m, key, slot, &job, purge, env);
@@ -1542,10 +1570,10 @@ pub fn give_back(
 fn purge_free(hc: &mut Hc, world: &World, m: &pool::Machine, key: &str, slot: u32, env: &hc::Env) -> bool {
     let free = Lease {
         job: String::new(), kind: String::new(), terminal: None, base: String::new(),
-        since: 0, by: String::new(), claim: None, pulled: None,
+        since: 0, by: String::new(), claim: None, collector: None, pulled: None,
     };
     let me = sync::cleaner(&free, &world.me.id); // job `-`: no job's refs to drop
-    if !matches!(sync::swap(hc, m, key, slot, None, Then::Held(me.clone())), Ok(true)) {
+    if !matches!(sync::swap(hc, m, key, slot, None, Then::Held(&me)), Ok(true)) {
         return false;
     }
     let dropped = sync::drop_tree(hc, m, key, slot, "", true, env).is_ok();

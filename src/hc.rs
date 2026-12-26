@@ -286,9 +286,9 @@ impl Hc {
         Ok(self.call("doc.set", p)?["version"].as_u64().unwrap_or(0))
     }
 
-    /// Only for preparation before terminal.run. Closing this dedicated
-    /// connection cancels its machine.exec. The caller keeps a separate
-    /// connection to give the tree back, even after an interruption.
+    /// Preparation, observation and result transfer only. Never dispatch
+    /// terminal.run here. Closing the dedicated line cancels its pending
+    /// request. The caller keeps a separate line to supervise or clean up.
     pub fn interruptible<T>(check: impl Fn() -> Result<()> + Sync, work: impl FnOnce(&mut Hc) -> Result<T>) -> Result<T> {
         check()?;
         let mut hc = Self::connect()?;

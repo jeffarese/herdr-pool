@@ -464,6 +464,7 @@ impl Lane<'_> {
             since: now_ms(),
             by: self.world.me.id.clone(),
             claim: Some(claim.id().into()),
+            collector: None,
             pulled: None,
         };
         let key = &self.repo.key;

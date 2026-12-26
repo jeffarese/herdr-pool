@@ -19,6 +19,9 @@ use crate::pool::{self, Machine, BASE, JOB, KIND, RUN};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod collector;
+pub use collector::Collector;
+
 pub const DOC: &str = "herdr-pool";
 
 /// Raw bytes per call: hc takes up to 8 MB in one exec's input or output.
@@ -34,7 +37,7 @@ pub struct Doc {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Lease {
     pub job: String,
-    /// agent, cmd or shard.
+    /// agent, cmd, exec (foreground cmd), shard or cleanup.
     pub kind: String,
     /// Its terminal on that machine (`t7`), once started.
     pub terminal: Option<String>,
@@ -45,12 +48,31 @@ pub struct Lease {
     /// Unique per launch, even for identical snapshots on one core.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<String>,
+    /// Only foreground commands have a caller collecting a result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector: Option<Collector>,
     /// The result last brought back, if any.
     #[serde(default)]
     pub pulled: Option<String>,
 }
 
 impl Lease {
+    /// Keep foreground leases distinct even if an older writer strips
+    /// the collector field. The terminal always counts as a normal job.
+    pub fn terminal_kind(&self) -> &str {
+        if self.kind == "exec" { pool::Kind::Job.label() } else { &self.kind }
+    }
+
+    /// Only the originating core can prove a foreground caller has gone.
+    pub fn collecting(&self, here: &str) -> bool {
+        let Some(lock) = &self.collector else { return self.kind == "exec" };
+        here.is_empty() || self.by != here || self.claim.as_deref().is_none_or(|id| !lock.abandoned(id))
+    }
+
+    pub fn owned_by(&self, owner: &Self) -> bool {
+        owner.claim.is_some() && self.same_owner(owner) && (self.terminal.is_none() || self.terminal == owner.terminal)
+    }
+
     /// A terminal address can be reused and two machines may have the
     /// same job name. New launches carry the lease's unique claim label.
     pub fn matches(&self, t: &serde_json::Value) -> bool {
@@ -63,12 +85,13 @@ impl Lease {
         name_matches
             && pool::label(t, reservation::LABEL) == self.claim.as_deref()
             && pool::label(t, BASE) == Some(&self.base)
-            && pool::label(t, KIND) == Some(&self.kind)
+            && pool::label(t, KIND) == Some(self.terminal_kind())
+            && (self.kind != "exec" || self.collector.is_some())
     }
 
     fn same_owner(&self, expected: &Self) -> bool {
         self.job == expected.job && self.kind == expected.kind && self.claim == expected.claim
-            && self.by == expected.by && self.base == expected.base
+            && self.by == expected.by && self.base == expected.base && self.collector == expected.collector
             && (self.claim.is_some() || self.since == expected.since)
     }
 }
@@ -94,6 +117,7 @@ pub fn cleaner(of: &Lease, by: &str) -> Lease {
     Lease {
         job: format!("-{}", of.job),
         kind: "cleanup".into(),
+        collector: None,
         terminal: None,
         since: crate::state::now_ms(),
         by: by.into(),
@@ -133,6 +157,9 @@ fn edit<T>(hc: &mut Hc, m: &Machine, mut change: impl FnMut(&mut Doc) -> Result<
 /// there (`repos rm`): `take` hands out none of its trees meanwhile. Not a
 /// number, so nothing counts it as a tree.
 pub const CLOSED: &str = "closed";
+// Not a valid repository key. The final sweep of repositories shares the
+// same CAS as checkout so a new job can't appear between survey and sweep.
+const ALL_COPIES: &str = ".sweep";
 
 /// The mark of a `repos rm` that died stops counting after this.
 const CLOSED_FOR_MS: u64 = 10 * 60 * 1000;
@@ -157,6 +184,9 @@ pub fn take(claim: &Slot, m: &Machine, key: &str, lease: &Lease) -> Result<u32> 
         for _ in 0..30 {
             let (mut doc, version) = leases(hc, m)?;
             doc.check_name(&lease.job, m)?;
+            if doc.trees.get(ALL_COPIES).and_then(closed).is_some() {
+                fail!("{}: repos rm is clearing temporary files. Try again in a moment", m.name);
+            }
             let slots = doc.trees.entry(key.into()).or_default();
             if closed(slots).is_some() {
                 fail!("{}: this repository's copy there is being deleted (repos rm); try again in a moment", m.name);
@@ -218,10 +248,10 @@ pub fn update(hc: &mut Hc, m: &Machine, key: &str, slot: u32, expected: &Lease, 
 }
 
 /// What a slot becomes in a `swap`.
-pub enum Then {
+pub enum Then<'a> {
     /// Free: the tree stays on disk, warm for the next job.
     Free,
-    Held(Lease),
+    Held(&'a Lease),
     /// No slot any more (its tree was deleted).
     Gone,
 }
@@ -231,7 +261,7 @@ pub enum Then {
 pub fn finish_owned(hc: &mut Hc, m: &Machine, key: &str, slot: u32, owner: &Lease, cleaner: &Lease) -> Result<bool> {
     edit(hc, m, |doc| {
         let Some(Some(l)) = doc.trees.get_mut(key).and_then(|s| s.get_mut(&slot.to_string())) else { return Ok(false) };
-        if owner.claim.is_none() || !l.same_owner(owner) || (l.terminal.is_some() && l.terminal != owner.terminal) {
+        if !l.owned_by(owner) {
             return Ok(false);
         }
         *l = cleaner.clone();
@@ -241,13 +271,13 @@ pub fn finish_owned(hc: &mut Hc, m: &Machine, key: &str, slot: u32, owner: &Leas
 
 /// A cleaner acts on the exact state it inspected. This must fail if a
 /// terminal appeared or a lane advanced while rm or gc made its decision.
-pub fn swap(hc: &mut Hc, m: &Machine, key: &str, slot: u32, expected: Option<&Lease>, then: Then) -> Result<bool> {
+pub fn swap(hc: &mut Hc, m: &Machine, key: &str, slot: u32, expected: Option<&Lease>, then: Then<'_>) -> Result<bool> {
     let slot = slot.to_string();
     edit(hc, m, |doc| {
         let Some(slots) = doc.trees.get_mut(key) else { return Ok(false) };
         let holds = slots.get(&slot).is_some_and(|entry| entry.as_ref() == expected);
         if holds {
-            match &then {
+            match then {
                 Then::Free => slots.insert(slot.clone(), None),
                 Then::Held(l) => slots.insert(slot.clone(), Some(l.clone())),
                 Then::Gone => slots.remove(&slot),
@@ -261,8 +291,11 @@ pub fn swap(hc: &mut Hc, m: &Machine, key: &str, slot: u32, expected: Option<&Le
 /// has it marked.
 pub fn close(hc: &mut Hc, m: &Machine, key: &str, mark: &Lease) -> Result<bool> {
     edit(hc, m, |doc| {
+        if key == ALL_COPIES && doc.trees.iter().any(|(k, slots)| k != ALL_COPIES && !slots.is_empty()) {
+            return Ok(false);
+        }
         let slots = doc.trees.entry(key.into()).or_default();
-        if closed(slots).is_some_and(|l| l.job != mark.job) {
+        if closed(slots).is_some_and(|l| l != mark) {
             return Ok(false);
         }
         slots.insert(CLOSED.into(), Some(mark.clone()));
@@ -275,7 +308,7 @@ pub fn reopen(hc: &mut Hc, m: &Machine, key: &str, mark: &Lease) -> Result<()> {
     edit(hc, m, |doc| {
         let empty = match doc.trees.get_mut(key) {
             Some(slots) => {
-                if slots.get(CLOSED).is_some_and(|l| l.as_ref().is_some_and(|l| l.job == mark.job)) {
+                if slots.get(CLOSED).and_then(Option::as_ref) == Some(mark) {
                     slots.remove(CLOSED);
                 }
                 slots.is_empty()
@@ -297,7 +330,7 @@ pub fn forget_copy(hc: &mut Hc, m: &Machine, key: &str, mark: &Lease) -> Result<
             Some(slots) => {
                 slots.retain(|slot, l| match l {
                     None => false,
-                    Some(l) => slot != CLOSED || l.job != mark.job,
+                    Some(l) => slot != CLOSED || l != mark,
                 });
                 slots.is_empty()
             }
@@ -612,9 +645,14 @@ pub fn delete_copy(hc: &mut Hc, m: &Machine, key: &str, logs: bool, env: &Env) -
 }
 
 /// After every copy on `m` went: what is left of the pool's folder there.
-pub fn sweep(hc: &mut Hc, m: &Machine, logs: bool, env: &Env) -> Result<Deleted> {
+pub fn sweep(hc: &mut Hc, m: &Machine, logs: bool, env: &Env, mark: &Lease) -> Result<Deleted> {
+    if !close(hc, m, ALL_COPIES, mark)? {
+        fail!("the pool changed during cleanup. Kept temporary files and logs");
+    }
     let body = format!("{CLAUDE_LOGS}{SWEEP}");
-    run(hc, m, &body, &[m.root(), "", if logs { "1" } else { "0" }], env, 300.0).map(|t| deleted(&t))
+    let result = run(hc, m, &body, &[m.root(), "", if logs { "1" } else { "0" }], env, 300.0);
+    reopen(hc, m, ALL_COPIES, mark)?;
+    result.map(|t| deleted(&t))
 }
 
 fn run(hc: &mut Hc, m: &Machine, body: &str, args: &[&str], env: &Env, timeout: f64) -> Result<String> {
@@ -869,6 +907,27 @@ mod tests {
         assert!(!held.same_owner(&Lease { claim: Some("two".into()), ..held.clone() }));
         assert!(held.same_owner(&Lease { terminal: Some("t8".into()), ..held.clone() }));
         assert!(!held.same_owner(&cleaner(&held, "studio")));
+    }
+
+    #[test]
+    fn a_foreground_lease_without_its_proof_stays_protected() {
+        let mut record = serde_json::json!({
+            "job": "check", "kind": "exec", "base": "abc", "by": "studio", "since": 10,
+            "claim": "one", "collector": {"device": 4, "inode": 7, "byte": 8}
+        });
+        let owner: Lease = serde_json::from_value(record.clone()).unwrap();
+        let t = serde_json::json!({"labels": {JOB: "check", KIND: "cmd", BASE: "abc", reservation::LABEL: "one"}});
+        assert!(owner.matches(&t));
+        assert!(owner.collecting("laptop"));
+        assert!(owner.owned_by(&owner));
+        record.as_object_mut().unwrap().remove("collector");
+        let stripped: Lease = serde_json::from_value(record).unwrap();
+        assert!(stripped.collecting("studio"));
+        assert!(!stripped.matches(&t));
+        assert!(!stripped.owned_by(&owner));
+        let normal = Lease { kind: "cmd".into(), ..stripped };
+        assert!(!normal.collecting("studio"));
+        assert!(normal.matches(&t));
     }
 
     #[test]
