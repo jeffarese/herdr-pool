@@ -320,7 +320,9 @@ weight = 200.0
         assert place("cold-spare", "--cwd", repo, "codex", "Check") == ["studio"]
         (root / "slow-shell").unlink()
         state("codex", "once", "out")
-        out = run("--wait-slot=1", "--cwd", repo, "codex", "Check", success=False)
+        # A changed login must end the wait on the second probe, well
+        # before the slot deadline. capacity.py covers late slot replies.
+        out = run("--wait-slot=60", "--cwd", repo, "codex", "Check", success=False, timeout=8)
         assert "local signed out" in out and checks.read_text().count("local|") == 2, out
         call(POOL, "rm", "--force", "held")
         state("codex", "ready", "out")

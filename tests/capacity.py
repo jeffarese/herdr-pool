@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cargo build --locked && python3 tests/capacity.py [race|cancel|lanes|faults|routing|manual|late]
+"""cargo build --locked && python3 tests/capacity.py [race|cancel|lanes|faults|routing|manual|late|names|deadline|leases]
 
 Two independent hc callers both reach a single worker. Reuse exec.py's
 disposable cores, fixture repository and clean environments. No ssh, live
@@ -43,6 +43,12 @@ def event(text):
     with (home / "observe").open("w") as f:
         print(text, file=f)
 
+def pause():
+    if not (home / "paused").exists():
+        (home / "paused").touch()
+        event(mode)
+        (home / "resume").open().readline()
+
 def reply(result):
     print(json.dumps({"id": r["id"], "result": result}), flush=True)
 
@@ -53,6 +59,28 @@ with subprocess.Popen(["hc", "connect"], stdin=subprocess.PIPE, stdout=subproces
         on = p.get("on", "local")
         slots = method == "doc.set" and p["name"] == "herdr-pool-slots"
         launch = method == "terminal.run" and "herdr-pool" in p["labels"]
+        tree = p.get("name") == "herdr-pool" and on == "mini"
+        if mode == "get-tree" and tree and method == "doc.get":
+            if os.environ.get("SKIP_NAME_LOOKUP") and not (home / "seen").exists():
+                (home / "seen").touch()
+            else:
+                pause()
+        if mode == "defer-tree" and tree and method == "doc.set" and not (home / "paused").exists():
+            (home / "pending").write_text(json.dumps(p))
+            pause()
+        if mode == "ship" and method == "machine.exec" and b"new_mirror from_origin" in line:
+            pause()
+        if mode == "rediscover" and method == "terminal.list" and p.get("all"):
+            if (home / "seen").exists():
+                pause()
+            (home / "seen").touch()
+        if mode == "reserve" and method == "terminal.list" and p.get("all"):
+            if (home / "seen").exists():
+                (home / "seen").unlink()
+                event("retry")
+            elif not (home / "retry").exists():
+                (home / "seen").touch()
+                (home / "retry").touch()
         if method == "machine.exec" and b"kern.memorystatus_level" in line:
             if mode == "slow" and on == "mini":
                 sys.stdin.read()
@@ -76,13 +104,19 @@ with subprocess.Popen(["hc", "connect"], stdin=subprocess.PIPE, stdout=subproces
             response = json.loads(data)
             if response.get("id") != r["id"]:
                 continue
+            if mode == "set-tree" and tree and method == "doc.set" and "result" in response:
+                pause()
+            if mode == "reserve" and slots and "result" in response:
+                pause()
             if mode == "late" and launch and "result" in response:
                 sys.stdin.read()
                 sys.exit(0)
             if (mode == "lost" and launch and on == "mini") or (mode == "lost-slot" and slots):
                 sys.exit(0)
             if mode == "renew" and slots and p["value"]["claims"]:
-                event(next(iter(p["value"]["claims"].values()))["until"])
+                claim = next(iter(p["value"]["claims"].values()))
+                if claim.get("name"):
+                    event(claim["until"])
             if mode == "wait" and method == "terminal.list" and p.get("all"):
                 event("discovered")
             sys.stdout.buffer.write(data)
@@ -112,12 +146,15 @@ class Pool(fixtures["Lab"]):
         for caller in ("laptop", "studio"):
             (self.base / caller / ".config/herdr-pool/config.toml").write_text(text)
 
-    def call(self, method, host="mini", **params):
+    def call(self, method, host="mini", expect_error=None, **params):
         with sp.Popen(["hc", "connect"], stdin=sp.PIPE, stdout=sp.PIPE, cwd=self.base, env=self.env[host]) as hc:
             hc.stdin.write(json.dumps(dict(id=1, jsonrpc="2.0", method=method, params=params)).encode() + b"\n")
             hc.stdin.flush()
             assert select.select([hc.stdout], [], [], 5)[0]
             response = json.loads(hc.stdout.readline())
+            if expect_error:
+                assert response["error"]["data"]["kind"] == expect_error, response
+                return
             assert "result" in response, response
             return response["result"]
 
@@ -144,6 +181,172 @@ class Pool(fixtures["Lab"]):
                     except sp.TimeoutExpired:
                         p.kill()
                         p.communicate()
+
+    def names(self):
+        self.config_for_both("[defaults]\nmax_agents = 2\nmax_jobs = 2\n")
+        other = self.base / "studio/shop"
+        self.run("git", "clone", "-q", "--no-local", self.repo, other, host="studio")
+        self.run("git", "remote", "remove", "origin", host="studio", cwd=other)
+        (other / "item").write_text("studio\n")
+        script(self.base / "mini/bin/codex", """#!/bin/sh
+set -e
+if [ "$1" = login ]; then echo "Logged in using ChatGPT"; exit; fi
+echo answer >> item
+git commit -qam answer
+""" + HOLD + "\n")
+        for stem, folder, cmd in [("same", other, ("codex",)), ("shared", self.repo, ("sh", "-c", HOLD))]:
+            args = ("run", "--on", "mini", "--json", "--name", stem, "--raw", "--no-setup", *cmd)
+            with self.gates() as (ready, _), self.pause() as (observed, resume):
+                with self.process(*args, extra=self.relay("ship")) as first:
+                    assert event(observed) == b"ship"
+                    if folder == self.repo:
+                        (folder / "item").write_text("newer snapshot\n")
+                    first_pin = self.run("git", "rev-parse", "refs/herdr-pool/" + stem).stdout
+                    b = json.loads(self.run("herdr-pool", *args, host="studio", cwd=folder).stdout)[0]
+                    assert event(ready) == b"ready"
+                    before = self.run("git", "rev-parse", "HEAD", cwd=b["dir"]).stdout
+                    os.write(resume, b"resume\n")
+                    out, err = first.communicate(timeout=15)
+                    assert self.run("git", "rev-parse", "HEAD", cwd=b["dir"]).stdout == before, "live branch moved"
+                    assert not self.run("git", "status", "--porcelain", cwd=b["dir"]).stdout
+                    assert self.run("git", "rev-parse", "refs/herdr-pool/" + b["job"], cwd=folder).stdout.strip().decode() == b["base"]
+                    assert self.run("git", "rev-parse", "refs/herdr-pool/" + stem).stdout == first_pin
+                    assert first.returncode == 0 and json.loads(out)[0]["job"] == stem and b["job"] == stem + "-2", (out, err, b)
+                    assert event(ready) == b"ready"
+                    self.run("herdr-pool", "rm", "--force", b["job"], host="studio", cwd=folder)
+                    self.run("herdr-pool", "rm", "--force", stem)
+        print("ok  two clones and a shared checkout retain separate live branches, indexes and pins", flush=True)
+
+        # A pair without trees can both choose the same name before
+        # either terminal exists. Only the name claim can catch that.
+        with self.pause() as (observed, resume):
+            args = ("run", "--on", "mini", "--name", "outside", "true")
+            env = dict(self.relay("get-tree"), SKIP_NAME_LOOKUP="1")
+            with self.process(*args, cwd=self.base, extra=env) as first:
+                assert event(observed) == b"get-tree"
+                b = self.run("herdr-pool", *args, host="studio", cwd=self.base, code=1)
+                assert b"outside is already in use" in b.stderr, b
+                os.write(resume, b"resume\n")
+                out, err = first.communicate(timeout=8)
+                assert first.returncode == 0 and out.startswith(b"outside "), (out, err)
+        print("ok  two pending jobs outside Git cannot use the same name", flush=True)
+
+        self.run("herdr-pool", "run", "--on", "mini", "--name", "draft", "sh", "-c", "echo old > output")
+        self.run("herdr-pool", "wait", "draft", "--timeout", "8")
+        self.run("hc", "rm", "mini/draft")
+        base = self.run("git", "rev-parse", "refs/herdr-pool/draft").stdout
+        (self.repo / "item").write_text("next draft\n")
+        second = self.run("herdr-pool", "run", "--json", "--name", "draft", "sh", "-c", "echo new > output", extra=self.relay("slow"))
+        assert json.loads(second.stdout)[0]["job"] == "draft-2"
+        assert self.run("git", "rev-parse", "refs/herdr-pool/draft").stdout == base
+        assert self.run("herdr-pool", "cat", "draft", "output").stdout.strip() == b"old"
+        print("ok  a slow target without a listed terminal retains its name and unpulled result", flush=True)
+
+    @contextmanager
+    def pause(self):
+        home = self.base / "laptop"
+        (home / "paused").unlink(missing_ok=True)
+        (home / "seen").unlink(missing_ok=True)
+        with pipe(home / "observe") as observed, pipe(home / "resume") as resume:
+            yield observed, resume
+
+    def deadline(self):
+        with self.gates() as (ready, gate), self.pause() as (observed, resume):
+            self.run("herdr-pool", "run", "--on", "mini", "--name", "first", "sh", "-c", HOLD, cwd=self.base)
+            assert event(ready) == b"ready"
+            with self.process("run", "--on", "mini", "--name", "late", "--wait-slot=0.75", "true",
+                              cwd=self.base, extra=self.relay("rediscover")) as late:
+                assert event(observed) == b"rediscover"
+                # Hold the reply while a whole second wait expires, then
+                # present a genuinely free target to the overdue caller.
+                self.run("herdr-pool", "run", "--on", "mini", "--wait-slot=1", "true",
+                         host="studio", cwd=self.base, code=1)
+                os.write(gate, b"done\n")
+                self.run("herdr-pool", "wait", "first", "--timeout", "8")
+                os.write(resume, b"resume\n")
+                out, err = late.communicate(timeout=5)
+                assert late.returncode == 1 and b"0.75s" in err, (out, err)
+                assert not self.claims()
+                assert all(t.get("name") != "late" for t in self.call("terminal.list", all=True)["terminals"])
+            self.run("herdr-pool", "run", "--on", "mini", "--wait-slot=0", "true", cwd=self.base)
+        print("ok  late discovery cannot start work after --wait-slot, zero still tries immediately", flush=True)
+
+        # A retry may *start* in time, but the CAS reply can arrive
+        # after the deadline. The caller must release the acquired slot.
+        with self.gates() as (ready, gate), self.pause() as (observed, resume):
+            self.run("herdr-pool", "run", "--on", "mini", "--name", "busy", "sh", "-c", HOLD, cwd=self.base)
+            assert event(ready) == b"ready"
+            with self.process("run", "--on", "mini", "--name", "late-cas", "--wait-slot=2", "true",
+                              cwd=self.base, extra=self.relay("reserve")) as late:
+                assert event(observed) == b"retry"
+                os.write(gate, b"done\n")
+                assert event(observed) == b"reserve"
+                assert len(self.claims()) == 1
+                self.run("herdr-pool", "run", "--on", "mini", "--wait-slot=1.75", "true",
+                         host="studio", cwd=self.base, code=1)
+                os.write(resume, b"resume\n")
+                out, err = late.communicate(timeout=6)
+                assert late.returncode == 1 and b"within 2s" in err, (out, err)
+                assert not self.claims()
+                assert all(t.get("name") != "late-cas" for t in self.call("terminal.list", all=True)["terminals"])
+        print("ok  a late reservation is released without dispatch", flush=True)
+
+    def leases(self):
+        self.config_for_both("[defaults]\nlocal = false\nmax_jobs = 1\n")
+        cases = [
+            ("exec", "--", "true"),
+            ("run", "--on", "mini", "--name", "cancel", "true"),
+            ("test", "--on", "mini", "--", "true"),
+        ]
+        for args in cases:
+            for mode in ("get-tree", "defer-tree", "set-tree"):
+                with self.pause() as (observed, resume):
+                    env = self.relay(mode)
+                    if args[0] in ("run", "test"):
+                        env["SKIP_NAME_LOOKUP"] = "1"
+                    with self.process(*args, extra=env) as p:
+                        assert event(observed) == mode.encode()
+                        assert len(self.claims()) == 1
+                        p.terminate()
+                        try:
+                            out, err = p.communicate(timeout=5)
+                        except sp.TimeoutExpired:
+                            os.write(resume, b"release\n")
+                            raise
+                        assert p.returncode == 130, (args, mode, out, err)
+                    assert not self.claims(), args
+                    if mode == "defer-tree":
+                        # Deliver the original request after cancellation.
+                        # It must no longer be able to take a tree.
+                        pending = json.loads((self.base / "laptop/pending").read_text())
+                        assert pending.pop("on") == "mini"
+                        self.call("doc.set", expect_error="conflict", **pending)
+                    doc = self.call("doc.get", name="herdr-pool")["value"] or {}
+                    assert not any(l for slots in doc.get("trees", {}).values() for l in slots.values()), doc
+                    assert not self.run("git", "for-each-ref", "refs/herdr-pool").stdout
+                    assert not self.call("terminal.list", all=True)["terminals"]
+            print(f"ok  {args[0]} interruptible reads, rejected late write and lost tree acknowledgement", flush=True)
+
+        # A newer writer may have taken over, or an older writer may
+        # have dropped the new identity field. Neither tree is ours to free.
+        for change in ("replace", "legacy"):
+            with self.pause() as (observed, _):
+                with self.process("run", "--on", "mini", "--name", change, "true", extra=self.relay("set-tree")) as p:
+                    assert event(observed) == b"set-tree"
+                    doc = self.call("doc.get", name="herdr-pool")
+                    leases = doc["value"]["trees"][self.key]
+                    entry = next(v for v in leases.values() if v and v["job"] == change)
+                    assert entry.pop("claim")
+                    if change == "replace":
+                        entry["claim"] = "another-launch"
+                    self.call("doc.set", name="herdr-pool", value=doc["value"], version=doc["version"])
+                    p.terminate()
+                    p.communicate(timeout=5)
+                    assert p.returncode == 130
+                assert not self.claims() and self.call("doc.get", name="herdr-pool")["value"] == doc["value"]
+        rows = json.loads(self.run("herdr-pool", "ls", "--all", "--json").stdout)
+        assert sorted(row["job"] for row in rows) == ["legacy", "replace"], rows
+        print("ok  rollback leaves replaced and legacy leases intact and readable", flush=True)
 
     def cancel(self):
         for host, target in [("mini", "mini"), ("laptop", "local")]:
@@ -439,7 +642,7 @@ fi
 
 
 def main():
-    for name in sys.argv[1:] or ["race", "cancel", "lanes", "faults", "routing", "manual", "late"]:
+    for name in sys.argv[1:] or ["race", "cancel", "lanes", "faults", "routing", "manual", "late", "names", "deadline", "leases"]:
         with tempfile.TemporaryDirectory(prefix="hpc.", dir="/tmp") as work:
             lab = Pool(Path(work))
             try:

@@ -13,7 +13,7 @@ use crate::pool::reservation::Slot;
 use crate::pool::{self, Kind, World, BASE, JOB, KIND, RUN, TREE};
 use crate::signal;
 use crate::state::now_ms;
-use crate::sync::{self, Lease};
+use crate::sync::{self, Lease, Then};
 use crate::ui;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -136,7 +136,7 @@ pub fn test(argv: &[String]) -> Result<i32> {
         println!("test {run}: {total} shard(s) on {} · {}{dirty} · {command}", names.join(", "), out::short(&snap.sha));
     }
     for (_, claim) in &lanes {
-        claim.check().inspect_err(|_| repo.unpin(&run))?;
+        claim.check().inspect_err(|_| repo.unpin(&run, &snap.sha))?;
     }
     let sending = ui::spin(format!("Sending the snapshot to {}", names.join(", ")));
 
@@ -151,6 +151,8 @@ pub fn test(argv: &[String]) -> Result<i32> {
                 (
                     i,
                     s.spawn(move || {
+                        claim.name(run)?;
+                        claim.metadata(|line| sync::leases(line, m)?.0.check_name(run, m))?;
                         claim.prepare(|hc| {
                             let env = pool::env_for(hc, m);
                             sync::ship(hc, m, repo, run, sha, &env)?;
@@ -164,7 +166,7 @@ pub fn test(argv: &[String]) -> Result<i32> {
     });
     sending.clear();
     if signal::stopped() {
-        repo.unpin(&run);
+        repo.unpin(&run, &snap.sha);
         stopped(&run);
         return Ok(130);
     }
@@ -250,12 +252,12 @@ pub fn test(argv: &[String]) -> Result<i32> {
     });
     board.close();
     if !lane.retained.load(Ordering::SeqCst) {
-        repo.unpin(&run);
+        repo.unpin(&run, &snap.sha);
     }
     for &i in machines.iter().filter(|_| !lane.retained.load(Ordering::SeqCst)) {
         if let Some(env) = envs.get(&i) {
             // The run's ref in that mirror (its trees went back already).
-            let _ = sync::drop_tree(&mut hc, &world.machines[i], &repo.key, 0, &run, false, env);
+            let _ = sync::bounded(|line| sync::drop_tree(line, &world.machines[i], &repo.key, 0, &run, false, env));
         }
     }
     if signal::stopped() {
@@ -461,30 +463,37 @@ impl Lane<'_> {
             base: self.sha.into(),
             since: now_ms(),
             by: self.world.me.id.clone(),
+            claim: Some(claim.id().into()),
             pulled: None,
         };
         let key = &self.repo.key;
         if signal::stopped() {
             return Ok(());
         }
-        let slot = sync::take(&mut hc, m, key, &lease)?;
-        let worked = self.shards(&mut hc, i, n, slot, &job, env, &mut claim);
+        let slot = sync::take(&claim, m, key, &lease)?;
+        let worked = self.shards(&mut hc, i, n, slot, &lease, env, &mut claim);
         if claim.is_uncertain() {
             // The terminal may still be using this tree. Leave the lease
             // and pinned snapshot for inspection and normal cleanup.
             self.retained.store(true, Ordering::SeqCst);
             return worked;
         }
-        let _ = sync::drop_tree(&mut hc, m, key, slot, &job, false, env);
-        let _ = sync::release(&mut hc, m, key, slot, &job);
+        let _ = sync::bounded(|line| {
+            let cleaner = sync::cleaner(&lease, &lease.by);
+            if sync::swap(line, m, key, slot, Some(&lease), Then::Held(cleaner.clone()))? {
+                let _ = sync::drop_tree(line, m, key, slot, &job, false, env);
+                sync::release(line, m, key, slot, &cleaner)?;
+            }
+            Ok(())
+        });
         worked
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn shards(&self, hc: &mut Hc, i: usize, n: usize, slot: u32, job: &str, env: &Env, claim: &mut Slot) -> Result<()> {
+    fn shards(&self, hc: &mut Hc, i: usize, n: usize, slot: u32, lease: &Lease, env: &Env, claim: &mut Slot) -> Result<()> {
         let m = &self.world.machines[i];
         let key = &self.repo.key;
-        let dir = claim.prepare(|line| sync::checkout(line, m, key, slot, self.sha, None, self.fresh, job, env))?;
+        let dir = claim.prepare(|line| sync::checkout(line, m, key, slot, self.sha, None, self.fresh, &lease.job, env))?;
         claim.check()?;
         if let Some((cmd, files)) = &self.setup {
             if let Ok(mut v) = self.view.lock() {
@@ -544,17 +553,17 @@ impl Lane<'_> {
             if let Ok(mut v) = self.view.lock() {
                 v.shards[shard - 1] = Line::Running(m.name.clone(), Instant::now());
             }
-            let _ = sync::update(hc, m, key, slot, job, |l| l.terminal = Some(there.to_string()));
+            let _ = sync::bounded(|line| sync::update(line, m, key, slot, lease, |l| l.terminal = Some(there.to_string())));
             let shard = self.watch(hc, shard, &m.name, &address).inspect_err(|_| claim.uncertain())?;
             if let Ok(mut v) = self.view.lock() {
                 let line = Line::Done { passed: shard.passed, machine: shard.machine.clone(), ms: shard.ms, what: shard.what.clone() };
                 v.shards[shard.shard - 1] = line;
             }
             // Until the next shard starts the lane is between shards, not gone.
-            let _ = sync::update(hc, m, key, slot, job, |l| {
+            let _ = sync::bounded(|line| sync::update(line, m, key, slot, lease, |l| {
                 l.terminal = None;
                 l.since = now_ms();
-            });
+            }));
             if shard.passed {
                 let _ = hc.call("terminal.rm", json!({"terminal": address}));
             }

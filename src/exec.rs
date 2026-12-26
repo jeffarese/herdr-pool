@@ -123,7 +123,11 @@ pub fn exec(argv: &[String]) -> Result<i32> {
     claim.check()?;
     let cwd = std::env::current_dir()?;
     let mut repo = Repo::find(&cwd);
-    let mut setup = repo.as_mut().and_then(|r| bound_setup(&mut hc, &world, r)).unwrap_or(Setup::Normal);
+    let mut setup = if std::env::var_os("HERDR_POOL_REPO").is_some() {
+        claim.metadata(|line| Ok(repo.as_mut().and_then(|r| bound_setup(line, &world, r)).unwrap_or(Setup::Normal)))?
+    } else {
+        Setup::Normal
+    };
     if a.flag("no-setup") {
         setup = Setup::Skip;
     }
@@ -153,12 +157,13 @@ pub fn exec(argv: &[String]) -> Result<i32> {
             base: snap.sha.clone(),
             since: crate::state::now_ms(),
             by: world.me.id.clone(),
+            claim: Some(claim.id().into()),
             pulled: None,
         },
         slot: 0,
     };
     claim.check()?;
-    let prepare = run.begin(&mut hc, (setup != Setup::Skip).then_some(&cfg), &claim);
+    let prepare = run.begin((setup != Setup::Skip).then_some(&cfg), &claim);
     let paths = match prepare {
         Ok(paths) => paths,
         Err(_) if signal::stopped() => return Ok(130),
@@ -404,13 +409,14 @@ exec "$@"
 impl Run<'_> {
     /// Only this phase may fall back to local: neither setup nor the user's
     /// command has been submitted to the worker yet.
-    fn begin(&mut self, hc: &mut Hc, setup: Option<&Config>, claim: &Slot) -> Result<(String, String)> {
+    fn begin(&mut self, setup: Option<&Config>, claim: &Slot) -> Result<(String, String)> {
         let job = &self.lease.job;
+        claim.name(job)?;
         self.repo.pin(job, &self.lease.base)?;
-        self.slot = sync::take(hc, self.m, &self.repo.key, &self.lease).inspect_err(|_| self.repo.unpin(job))?;
+        self.slot = sync::take(claim, self.m, &self.repo.key, &self.lease).inspect_err(|_| self.repo.unpin(job, &self.lease.base))?;
         claim.prepare(|line| self.prepare(line, setup)).inspect_err(|_| {
-            if let Err(e) = self.release(hc) {
-                self.repo.unpin(&self.lease.job);
+            if let Err(e) = self.release() {
+                self.repo.unpin(&self.lease.job, &self.lease.base);
                 eprintln!("herdr-pool: couldn't release {} on {} ({e}). Check herdr-pool ls --all", self.lease.job, self.m.name);
             }
         })
@@ -418,7 +424,7 @@ impl Run<'_> {
 
     fn start(&mut self, hc: &mut Hc, (dir, logs): (String, String), relative: &str, argv: &[String], mut claim: Slot) -> Result<i32> {
         if signal::stopped() {
-            self.release(hc)?;
+            self.release()?;
             return Ok(130);
         }
         let mut command =
@@ -437,14 +443,16 @@ impl Run<'_> {
             Ok(t) => t,
             Err(e) if claim.is_uncertain() => return Err(self.recover(&logs, e)),
             Err(e) => {
-                self.release(hc)?;
+                self.release()?;
                 return Err(e);
             }
         };
         drop(claim); // the labelled live terminal counts from here
         let terminal = pool::split_address(&launched.address).1.to_string();
         self.lease.terminal = Some(terminal.clone());
-        if let Err(e) = sync::update(hc, self.m, &self.repo.key, self.slot, &self.lease.job, |l| l.terminal = Some(terminal.clone())) {
+        if let Err(e) = sync::bounded(|line| {
+            sync::update(line, self.m, &self.repo.key, self.slot, &self.lease, |l| l.terminal = Some(terminal.clone()))
+        }) {
             notice(&format!("herdr-pool: {} started but could not record its terminal: {e}", self.lease.job));
         }
         // hc can reuse a terminal id after removal. Address this job by
@@ -459,7 +467,7 @@ impl Run<'_> {
         // problem must never change it and trigger another build.
         let report = match self.collect(hc, apply) {
             Ok(report) => {
-                if let Err(e) = self.release(hc) {
+                if let Err(e) = self.release() {
                     notice(&format!("herdr-pool: could not finish cleaning up {} ({e}). Check herdr-pool ls --all", self.lease.job));
                 }
                 report
@@ -575,10 +583,13 @@ impl Run<'_> {
         Ok(Some(report))
     }
 
-    fn release(&self, hc: &mut Hc) -> Result<()> {
+    fn release(&self) -> Result<()> {
         let (key, job) = (&self.repo.key, &self.lease.job);
         let cleaner = sync::cleaner(&self.lease, &self.lease.by);
-        if sync::swap(hc, self.m, key, self.slot, Some(job), Then::Held(cleaner.clone()))? {
+        sync::bounded(|hc| {
+            if !sync::swap(hc, self.m, key, self.slot, Some(&self.lease), Then::Held(cleaner.clone()))? {
+                fail!("tree lease changed hands");
+            }
             if self.lease.terminal.is_some() {
                 let address = pool::address_on(self.m, job);
                 if let Err(e) = hc.call("terminal.rm", json!({"terminal": address})) {
@@ -588,10 +599,10 @@ impl Run<'_> {
                 }
             }
             let dropped = sync::drop_tree(hc, self.m, key, self.slot, job, false, &self.env);
-            sync::release(hc, self.m, key, self.slot, &cleaner.job)?;
-            dropped?;
-        }
-        self.repo.unpin(job);
+            sync::release(hc, self.m, key, self.slot, &cleaner)?;
+            dropped
+        })?;
+        self.repo.unpin(job, &self.lease.base);
         Ok(())
     }
 }

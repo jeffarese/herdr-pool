@@ -37,6 +37,8 @@ struct Document {
 struct Claim {
     kind: Kind,
     until: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 fn read(hc: &mut Hc, on: Option<&str>) -> Result<(Document, u64)> {
@@ -187,12 +189,12 @@ fn take(m: &Machine, kind: Kind, cap: u32) -> Result<(Usage, Option<Slot>)> {
         for _ in 0..24 {
             let (mut doc, version) = read(hc, on)?;
             let clock = now(hc, on)?;
-            let mut used = owner.current(hc, &doc, clock)?;
+            let mut used = owner.current(hc, &doc, clock, None)?;
             if used.used(kind) >= cap {
                 return Ok((used, false));
             }
             doc.claims.retain(|_, claim| claim.until > clock);
-            doc.claims.insert(owner.id.clone(), Claim { kind, until: clock + TTL });
+            doc.claims.insert(owner.id.clone(), Claim { kind, until: clock + TTL, name: None });
             if write(hc, on, &doc, version)? {
                 used.add(kind);
                 return Ok((used, true));
@@ -211,15 +213,16 @@ struct Owner {
     id: String,
 }
 
-enum Edit {
+enum Edit<'a> {
+    Name(&'a str),
     Renew,
     Confirm,
     Release,
 }
 
 impl Owner {
-    fn current(&self, hc: &mut Hc, doc: &Document, clock: u64) -> Result<Usage> {
-        let list = hc.call("terminal.list", json!({}))?;
+    fn current(&self, hc: &mut Hc, doc: &Document, clock: u64, name: Option<&str>) -> Result<Usage> {
+        let list = hc.call("terminal.list", json!({"all": name.is_some()}))?;
         if let Some(host) = &self.on {
             let connected = list["machines"]
                 .as_array()
@@ -231,12 +234,22 @@ impl Owner {
             }
         }
         let terminals = list["terminals"].as_array().ok_or("missing terminal list")?;
-        Ok(usage(self.on.as_deref().unwrap_or(super::LOCAL), terminals, doc, clock))
+        let host = self.on.as_deref().unwrap_or(super::LOCAL);
+        if let Some(name) = name {
+            let exists = terminals.iter().any(|t| {
+                split_address(t["address"].as_str().unwrap_or_default()).0 == host
+                    && (label(t, JOB) == Some(name) || is_live(t) && t["name"] == name)
+            });
+            if exists || doc.claims.iter().any(|(id, c)| *id != self.id && c.until > clock && c.name.as_deref() == Some(name)) {
+                fail!("{name} is already in use on {host}. Choose a different --name");
+            }
+        }
+        Ok(usage(host, terminals, doc, clock))
     }
 
     /// Only touch our own entry. An expired or removed claim is never
     /// recreated by a late heartbeat, including after suspend/resume.
-    fn change(&self, edit: Edit) -> Result<bool> {
+    fn change(&self, edit: Edit<'_>) -> Result<bool> {
         let on = self.on.as_deref();
         bounded(|hc| {
             for _ in 0..24 {
@@ -253,7 +266,10 @@ impl Owner {
                     // Manual agents can become busy during a long install.
                     // Our own claim already occupies one of these places.
                     let kind = claim.kind;
-                    if matches!(edit, Edit::Confirm) && self.current(hc, &doc, clock)?.used(kind) > self.cap {
+                    if let Edit::Name(name) = edit {
+                        claim.name = Some(name.into());
+                        self.current(hc, &doc, clock, Some(name))?;
+                    } else if matches!(edit, Edit::Confirm) && self.current(hc, &doc, clock, None)?.used(kind) > self.cap {
                         fail!("machine reached its limit during preparation");
                     }
                 }
@@ -317,6 +333,29 @@ impl Slot {
             fail!("lost the reserved slot");
         }
         Ok(())
+    }
+
+    /// Serialize a new name with pending launches and terminal handoff.
+    /// A tree lease keeps that name protected after the slot goes away.
+    pub fn name(&self, name: &str) -> Result<()> {
+        self.check()?;
+        if !self.owner.change(Edit::Name(name))? {
+            fail!("lost the reserved slot before naming the job");
+        }
+        self.check()
+    }
+
+    /// Keep a stalled document request from holding a slot indefinitely.
+    /// Preparation itself may legitimately take much longer.
+    pub fn metadata<T>(&self, work: impl FnOnce(&mut Hc) -> Result<T>) -> Result<T> {
+        let began = Instant::now();
+        Hc::interruptible(|| {
+            self.check()?;
+            if began.elapsed() >= LIMIT {
+                fail!("tree lease request timed out");
+            }
+            Ok(())
+        }, work)
     }
 
     /// Fence a launch after slow preparation, even if the caller was paused.
@@ -397,9 +436,9 @@ mod tests {
     fn in_flight_and_live_occupy_one_slot() {
         let doc = Document {
             claims: [
-                ("started".into(), Claim { kind: Kind::Job, until: 124 }),
-                ("starting".into(), Claim { kind: Kind::Agent, until: 124 }),
-                ("expired".into(), Claim { kind: Kind::Job, until: 100 }),
+                ("started".into(), Claim { kind: Kind::Job, until: 124, name: None }),
+                ("starting".into(), Claim { kind: Kind::Agent, until: 124, name: None }),
+                ("expired".into(), Claim { kind: Kind::Job, until: 100, name: None }),
             ]
             .into(),
         };

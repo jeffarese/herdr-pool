@@ -159,13 +159,23 @@ impl Repo {
         Ok(Snap { sha, dirty: true })
     }
 
-    /// Keeps `sha` alive (and findable as the job's base) while the job lives.
-    pub fn pin(&self, job: &str, sha: &str) -> Result<()> {
-        git(&self.root, &["update-ref", &format!("refs/herdr-pool/{job}"), sha]).map(|_| ())
+    /// Also protect results on a machine whose lease document we can't
+    /// currently reach. The lookup is a naming hint, not a lock.
+    pub fn pins(dir: &Path) -> Result<Vec<String>> {
+        let pins = git(dir, &["for-each-ref", "--format=%(refname:strip=2)", "refs/herdr-pool/"])?;
+        Ok(pins.lines().map(String::from).collect())
     }
 
-    pub fn unpin(&self, job: &str) {
-        let _ = git(&self.root, &["update-ref", "-d", &format!("refs/herdr-pool/{job}")]);
+    /// Create only. Concurrent launches from one checkout must never
+    /// repoint the ref that a different process will bundle or pull.
+    pub fn pin(&self, job: &str, sha: &str) -> Result<()> {
+        git(&self.root, &["update-ref", "--no-deref", &format!("refs/herdr-pool/{job}"), sha, ""])
+            .map(|_| ())
+            .map_err(|e| e.context(&format!("cannot reserve {job} in this repository")))
+    }
+
+    pub fn unpin(&self, job: &str, sha: &str) {
+        let _ = git(&self.root, &["update-ref", "--no-deref", "-d", &format!("refs/herdr-pool/{job}"), sha]);
     }
 
     pub fn pinned(&self, job: &str) -> Option<String> {
@@ -567,6 +577,11 @@ mod tests {
         sh(&user, "git add -A && git commit -qm two");
         let snap2 = repo.snapshot(false).unwrap();
         assert!(!snap2.dirty);
+        assert!(repo.pin("job", &snap.sha).is_err(), "even an identical snapshot must not steal ownership");
+        assert!(repo.pin("job", &snap2.sha).is_err());
+        repo.unpin("job", &snap2.sha);
+        assert_eq!(repo.pinned("job").as_ref(), Some(&snap.sha));
+        assert_eq!(Repo::pins(&repo.root).unwrap(), ["job"]);
         repo.pin("job2", &snap2.sha).unwrap();
         let known = vec![snap.sha.clone(), "0123456789012345678901234567890123456789".into()];
         let small = repo.bundle("job2", &known).unwrap();

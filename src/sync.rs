@@ -14,6 +14,7 @@
 use crate::error::{Error, Result};
 use crate::git::Repo;
 use crate::hc::{Env, Hc};
+use crate::pool::reservation::Slot;
 use crate::pool::Machine;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -30,7 +31,7 @@ pub struct Doc {
     pub trees: BTreeMap<String, BTreeMap<String, Option<Lease>>>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Lease {
     pub job: String,
     /// agent, cmd or shard.
@@ -41,12 +42,29 @@ pub struct Lease {
     pub since: u64,
     /// The core that started it.
     pub by: String,
+    /// Unique per launch, even for identical snapshots on one core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
     /// The result last brought back, if any.
     #[serde(default)]
     pub pulled: Option<String>,
 }
 
+impl Lease {
+    fn same_owner(&self, expected: &Self) -> bool {
+        self.job == expected.job && self.claim == expected.claim && self.by == expected.by && self.base == expected.base
+            && (self.claim.is_some() || self.since == expected.since)
+    }
+}
+
 impl Doc {
+    pub fn check_name(&self, name: &str, m: &Machine) -> Result<()> {
+        if self.trees.values().flat_map(|slots| slots.values()).flatten().any(|l| l.job.trim_start_matches('-') == name) {
+            fail!("{name} already holds a tree on {}. Choose a different --name", m.name);
+        }
+        Ok(())
+    }
+
     /// Who holds `slot` of `key`, if anyone.
     pub fn held(&self, key: &str, slot: u32) -> Option<&Lease> {
         self.trees.get(key)?.get(&slot.to_string())?.as_ref()
@@ -107,25 +125,75 @@ fn closed(slots: &BTreeMap<String, Option<Lease>>) -> Option<&Lease> {
     slots.get(CLOSED)?.as_ref().filter(|l| crate::state::now_ms().saturating_sub(l.since) < CLOSED_FOR_MS)
 }
 
-/// A tree for `lease.job`: the lowest free (warm) slot, else a new one.
-pub fn take(hc: &mut Hc, m: &Machine, key: &str, lease: &Lease) -> Result<u32> {
-    edit(hc, m, |doc| {
-        let slots = doc.trees.entry(key.into()).or_default();
-        if closed(slots).is_some() {
-            return Err(Error::new(format!("{}: this repository's copy there is being deleted (repos rm); try again in a moment", m.name)));
-        }
-        let free = slots.iter().filter(|(_, l)| l.is_none()).filter_map(|(s, _)| s.parse::<u32>().ok()).min();
-        let slot = free.unwrap_or_else(|| slots.keys().filter_map(|s| s.parse::<u32>().ok()).max().unwrap_or(0) + 1);
-        slots.insert(slot.to_string(), Some(lease.clone()));
-        Ok(slot)
-    })
+/// A fresh line for small post-launch edits and cleanup. Interrupting a
+/// previous request must not break cleanup or leave it waiting forever.
+pub fn bounded<T>(edit: impl FnOnce(&mut Hc) -> Result<T>) -> Result<T> {
+    Hc::probe(std::time::Duration::from_secs(2), edit).ok_or("tree lease cleanup timed out")?
 }
 
-/// Changes the lease on `slot` if `job` still holds it.
-pub fn update(hc: &mut Hc, m: &Machine, key: &str, slot: u32, job: &str, f: impl Fn(&mut Lease)) -> Result<()> {
+/// Reserve both the name and a warm tree before any mirror work. Remember
+/// which version an interrupted write could have changed, even when we
+/// never received its acknowledgement.
+pub fn take(claim: &Slot, m: &Machine, key: &str, lease: &Lease) -> Result<u32> {
+    let mut attempted = None;
+    let on = m.on.as_deref();
+    let result = claim.metadata(|hc| {
+        for _ in 0..30 {
+            let (mut doc, version) = leases(hc, m)?;
+            doc.check_name(&lease.job, m)?;
+            let slots = doc.trees.entry(key.into()).or_default();
+            if closed(slots).is_some() {
+                fail!("{}: this repository's copy there is being deleted (repos rm); try again in a moment", m.name);
+            }
+            let free = slots.iter().filter(|(_, l)| l.is_none()).filter_map(|(s, _)| s.parse::<u32>().ok()).min();
+            let slot = free.unwrap_or_else(|| slots.keys().filter_map(|s| s.parse::<u32>().ok()).max().unwrap_or(0) + 1);
+            slots.insert(slot.to_string(), Some(lease.clone()));
+            attempted = Some((slot, version));
+            match hc.doc_set(on, DOC, &serde_json::json!(doc), version) {
+                Ok(next) if next > version => return Ok(slot),
+                Ok(_) => fail!("missing tree lease acknowledgement"),
+                Err(e) if e.kind == "conflict" => attempted = None,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        fail!("{}: the lease document keeps changing; try again in a moment", m.name);
+    });
+    if let (Err(_), Some((slot, version))) = (&result, attempted) {
+        if let Err(e) = bounded(|hc| reconcile(hc, m, key, slot, lease, version)) {
+            eprintln!("herdr-pool: could not confirm cleanup of {} on {} ({e}). Check herdr-pool ls --all", lease.job, m.name);
+        }
+    }
+    result
+}
+
+/// A cancelled CAS can be in flight, accepted, or superseded. Advance the
+/// old version to reject a late write. Once the version changed, only free
+/// an exact, unstarted claim. An older client can have stripped its ID.
+fn reconcile(hc: &mut Hc, m: &Machine, key: &str, slot: u32, lease: &Lease, attempted: u64) -> Result<()> {
+    for _ in 0..30 {
+        let (mut doc, version) = leases(hc, m)?;
+        if version != attempted {
+            let Some(entry) = doc.trees.get_mut(key).and_then(|s| s.get_mut(&slot.to_string())) else { return Ok(()) };
+            if lease.claim.is_none() || entry.as_ref() != Some(lease) {
+                return Ok(());
+            }
+            *entry = None;
+        }
+        match hc.doc_set(m.on.as_deref(), DOC, &serde_json::json!(doc), version) {
+            Ok(next) if next > version => return Ok(()),
+            Ok(_) => fail!("missing cleanup acknowledgement"),
+            Err(e) if e.kind == "conflict" => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    fail!("tree lease document kept changing")
+}
+
+/// Change only the original lease, even when a name has been reused.
+pub fn update(hc: &mut Hc, m: &Machine, key: &str, slot: u32, expected: &Lease, f: impl Fn(&mut Lease)) -> Result<()> {
     edit(hc, m, |doc| {
         if let Some(Some(l)) = doc.trees.get_mut(key).and_then(|s| s.get_mut(&slot.to_string())) {
-            if l.job == job {
+            if l.same_owner(expected) {
                 f(l);
             }
         }
@@ -142,15 +210,16 @@ pub enum Then {
     Gone,
 }
 
-/// If `job` holds `slot` (None: if it is free), makes it `then`, in one step
+/// If `expected` holds `slot` (None: if it is free), makes it `then`, in one step
 /// nobody can come between. Says whether it did.
-pub fn swap(hc: &mut Hc, m: &Machine, key: &str, slot: u32, job: Option<&str>, then: Then) -> Result<bool> {
+pub fn swap(hc: &mut Hc, m: &Machine, key: &str, slot: u32, expected: Option<&Lease>, then: Then) -> Result<bool> {
     let slot = slot.to_string();
     edit(hc, m, |doc| {
         let Some(slots) = doc.trees.get_mut(key) else { return Ok(false) };
-        let holds = match slots.get(&slot) {
-            Some(entry) => entry.as_ref().map(|l| l.job.as_str()) == job,
-            None => false,
+        let holds = match (slots.get(&slot), expected) {
+            (Some(Some(actual)), Some(lease)) => actual.same_owner(lease),
+            (Some(None), None) => true,
+            _ => false,
         };
         if holds {
             match &then {
@@ -216,9 +285,9 @@ pub fn forget_copy(hc: &mut Hc, m: &Machine, key: &str, mark: &Lease) -> Result<
     })
 }
 
-/// Gives the tree back if `job` still holds it (it stays on disk, warm).
-pub fn release(hc: &mut Hc, m: &Machine, key: &str, slot: u32, job: &str) -> Result<()> {
-    swap(hc, m, key, slot, Some(job), Then::Free).map(|_| ())
+/// Gives the tree back if `lease` still holds it (it stays on disk, warm).
+pub fn release(hc: &mut Hc, m: &Machine, key: &str, slot: u32, lease: &Lease) -> Result<()> {
+    swap(hc, m, key, slot, Some(lease), Then::Free).map(|_| ())
 }
 
 /// `~/.herdr-pool`, `/data/pool`: every script starts by resolving it there.
@@ -752,6 +821,22 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::process::Command;
+
+    #[test]
+    fn lease_ownership_survives_terminal_changes_but_never_a_new_claim() {
+        let legacy: Lease = serde_json::from_value(serde_json::json!({
+            "job": "check", "kind": "cmd", "base": "abc", "by": "studio", "since": 10
+        })).unwrap();
+        assert!(serde_json::to_value(&legacy).unwrap().get("claim").is_none());
+        assert!(legacy.same_owner(&legacy));
+        assert!(!legacy.same_owner(&Lease { since: 20, ..legacy.clone() }));
+        let held = Lease { claim: Some("one".into()), ..legacy.clone() };
+        assert!(!held.same_owner(&legacy));
+        assert!(!legacy.same_owner(&held));
+        assert!(!held.same_owner(&Lease { claim: Some("two".into()), ..held.clone() }));
+        assert!(held.same_owner(&Lease { terminal: Some("t8".into()), ..held.clone() }));
+        assert!(!held.same_owner(&cleaner(&held, "studio")));
+    }
 
     #[test]
     fn lockfiles_pick_their_installer() {
