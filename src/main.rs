@@ -26,6 +26,7 @@ mod sharing_tests;
 mod signal;
 mod state;
 mod sync;
+mod transfer;
 mod trust;
 mod ui;
 
