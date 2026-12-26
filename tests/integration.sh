@@ -28,6 +28,18 @@ printf '[user]\n\tname = t\n\temail = t@t\n[init]\n\tdefaultBranch = main\n' > "
 export CLAUDE_CONFIG_DIR="$work/claude"
 mkdir "$CLAUDE_CONFIG_DIR" && printf '{"projects": {}}\n' > "$CLAUDE_CONFIG_DIR/.claude.json"
 
+# On macOS a core started by launchd can lose GIT_CONFIG_GLOBAL and
+# CLAUDE_CONFIG_DIR. Give the local stand-ins their own HOME too. The login
+# shell keeps doctor on the fixture PATH, away from installed agents.
+if [ -z "$remote" ]; then
+  export HOME="$work/home" SHELL="$here/docs/demo/bin/login-shell"
+  mkdir -p "$HOME/.local/bin"
+  ln -s "$hc" "$HOME/.local/bin/herdr-core"
+  ln -s "$GIT_CONFIG_GLOBAL" "$HOME/.gitconfig"
+  ln -s "$CLAUDE_CONFIG_DIR" "$HOME/.claude"
+  export PATH="$work/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+fi
+
 there() { # there <script>: runs on the remote machine, with b's scratch core
   ssh -o BatchMode=yes -o ConnectTimeout=10 "$remote" \
     "export XDG_STATE_HOME='$work/rs' XDG_CONFIG_HOME='$work/rc' CLAUDE_CONFIG_DIR='$work/claude' HC_SESSION=hpit-b; $1"
@@ -80,6 +92,8 @@ EOF
 mkdir "$work/bin"
 cat > "$work/bin/claude" <<'EOF'
 #!/bin/sh
+[ "$*" = "auth status" ] && exit 0
+[ "$*" = "--version" ] && { echo '2.1.0 (fake Claude Code)'; exit 0; }
 HC=$(command -v herdr-core 2>/dev/null || echo "$HOME/.local/bin/herdr-core")
 st() { printf '\033]7501;state=%s\033\\' "$1"; }
 st idle
@@ -101,7 +115,7 @@ chmod +x "$work/bin/claude"
 cat > "$XDG_CONFIG_HOME/herdr-core/templates/fakeagent.md" <<EOF
 ---
 description: a fake agent for tests
-command: $work/bin/claude
+command: env CLAUDE_CONFIG_DIR=$work/claude $work/bin/claude
 ---
 You are a fake agent.
 EOF

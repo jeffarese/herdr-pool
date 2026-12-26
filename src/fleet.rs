@@ -6,6 +6,7 @@ use crate::config::{self, Config};
 use crate::error::{Error, Result};
 use crate::hc::{self, Env, Hc};
 use crate::out::{self, plural};
+use crate::pool::agent::{Agent, Readiness};
 use crate::pool::{self, Kind, Machine, World, JOB};
 use crate::ui::{self, Tone};
 use serde_json::{json, Value};
@@ -345,7 +346,10 @@ pub fn each(argv: &[String]) -> Result<i32> {
 /// as, and free disk.
 const CHECK: &str = r#"for c in "$@"; do
   if command -v "$c" >/dev/null 2>&1; then
-    v=$("$c" --version </dev/null 2>/dev/null | head -n 1)
+    v=$("$c" --version </dev/null 2>/dev/null | awk 'NR == 1 {
+        for (i=1; i<=NF; i++) if ($i ~ /^v?[0-9]+[.][0-9]+([.][0-9]+)*$/) { print $i; break }
+        exit
+    }')
     printf '%s\t%s\n' "$c" "${v:-?}"
   fi
 done
@@ -358,6 +362,9 @@ printf '@os\t%s\n' "$(uname -s 2>/dev/null)"
 pub struct Health {
     /// Programs found, with their versions: git first, then the agents.
     pub tools: Vec<(String, String)>,
+    /// Only installed agents with a supported login check. An absent
+    /// executable is already accounted for by `tools`.
+    pub logins: Vec<(String, Readiness)>,
     pub email: String,
     pub user: String,
     pub disk_gb: Option<u64>,
@@ -376,7 +383,7 @@ impl Health {
 }
 
 fn parse_health(text: &str) -> Health {
-    let mut h = Health { tools: Vec::new(), email: String::new(), user: String::new(), disk_gb: None, os: String::new() };
+    let mut h = Health { tools: Vec::new(), logins: Vec::new(), email: String::new(), user: String::new(), disk_gb: None, os: String::new() };
     for line in text.lines() {
         let Some((k, v)) = line.split_once('\t') else { continue };
         match k {
@@ -408,10 +415,20 @@ pub fn health_of<'m>(ms: &[&'m Machine], cfg: &Config, refresh: bool) -> Vec<(&'
                     let env = pool::env_for(&mut hc, m);
                     let args: Vec<&str> = programs.iter().map(String::as_str).collect();
                     let o = hc.sh(m.on.as_deref(), CHECK, &args, &env, 60.0)?;
-                    match o.ok() {
-                        true => Ok(parse_health(&o.text())),
-                        false => Err(Error::new(o.why())),
+                    if !o.ok() {
+                        return Err(Error::new(o.why()));
                     }
+                    let mut health = parse_health(&o.text());
+                    for (tool, _) in &health.tools {
+                        let agent = Agent::direct(tool);
+                        if agent.has_login() {
+                            let launch_env = agent.launch_env(m, env.clone());
+                            let status = Hc::probe(std::time::Duration::from_secs(3), |line| agent.check(line, m, &launch_env))
+                                .unwrap_or(Readiness::Unavailable);
+                            health.logins.push((tool.clone(), status));
+                        }
+                    }
+                    Ok(health)
                 }))
             })
             .collect();
@@ -448,7 +465,7 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["refresh", "fix", "yes"], &["on", "needs"], false)?;
     if a.flag("help") {
         println!(
-            "herdr-pool doctor [--on M,N] [--needs T] [--refresh] [--fix [--yes]]\n\nChecks hc, git, the agents and disk on every machine. --refresh asks each\nmachine's login PATH again; --fix puts right what it can on those machines\n(git identity, hc versions, logins, the agent skill): it asks first, and\nwith no terminal to ask in it changes only what --yes allows."
+            "herdr-pool doctor [--on M,N] [--needs T] [--refresh] [--fix [--yes]]\n\nChecks hc, git, agents, Codex and Claude logins, and disk space. --refresh\nasks each machine for its login PATH again. --fix can help with Git identity,\nhc versions, SSH and the agent skill. Agent sign-in stays in your terminal.\nWithout a terminal, --fix changes only what --yes allows."
         );
         return Ok(0);
     }
@@ -503,8 +520,18 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
         if let Some(gb) = h.disk_gb {
             parts.push(format!("{gb} GB free"));
         }
-        parts.extend(h.agents().iter().map(|(t, v)| format!("{t} {v}")));
-        let summary = parts.join(&format!(" {} ", ui::sep()));
+        let agents = h.agents().iter().map(|(t, v)| {
+            let ready = h.logins.iter().any(|(tool, status)| tool == t && status.verified());
+            format!("{t} {v}{}", if ready { " ready" } else { "" })
+        }).collect::<Vec<_>>();
+        let sep = format!(" {} ", ui::sep());
+        let mut summary = parts.join(&sep);
+        if !agents.is_empty() {
+            let agents = agents.join(&sep);
+            let wide = ui::width(&summary) + ui::width(&agents) + ui::width(&m.name) + 10;
+            summary.push_str(if ui::pretty() && wide > ui::columns() { "\n" } else { &sep });
+            summary += &agents;
+        }
         if !h.has_git() {
             f.push(Finding { tone: Tone::Bad, what: "git is missing (or not on its login PATH)".into(), fix: Some("install git there".into()) });
         }
@@ -515,6 +542,16 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
                 what: format!("none of the agents ({names}, ...) is on its login PATH"),
                 fix: Some("install one there and log in once; doctor --refresh if it is installed".into()),
             });
+        }
+        for (tool, status) in &h.logins {
+            if !status.verified() {
+                let agent = Agent::direct(tool);
+                f.push(Finding {
+                    tone: if status.usable() { Tone::Warn } else { Tone::Bad },
+                    what: format!("{} {}", agent.name(), status.label()),
+                    fix: Some(agent.remedy(*status)),
+                });
+            }
         }
         if h.email.is_empty() {
             f.push(Finding {
@@ -545,6 +582,8 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
         local.push(Finding { tone: Tone::Warn, what: "the agent skill is out of date".into(), fix: Some("herdr-pool skill install".into()) });
     }
     let problems: usize = found.iter().map(|(_, f, _)| f.len()).sum::<usize>() + local.len();
+    let signed_out = reports.iter().filter_map(|(_, r)| r.as_ref().ok())
+        .flat_map(|h| &h.logins).filter(|(_, s)| *s == Readiness::SignedOut).count();
     if !ui::pretty() {
         // Plain: one line per machine, then the problems, as agents expect.
         println!("hc {} ({}) · config {}", world.me.version, hc::binary().display(), config::path().display());
@@ -553,9 +592,10 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
         }
         let mut lines = Vec::new();
         for (name, f, summary) in &found {
-            match reports.iter().any(|(m, r)| m.name == *name && r.is_ok()) {
-                true => println!("{name}  ok{}", if summary.is_empty() { String::new() } else { format!(" · {summary}") }),
-                false => println!("{name}  {summary}"),
+            match reports.iter().find(|(m, _)| m.name == *name).and_then(|(_, r)| r.as_ref().ok()) {
+                Some(h) if h.logins.iter().any(|(_, s)| !s.verified()) => println!("{name}  check login · {summary}"),
+                Some(_) => println!("{name}  ok · {summary}"),
+                None => println!("{name}  {summary}"),
             }
             lines.extend(f.iter().map(|x| format!("{name}: {}{}", x.what, x.fix.as_ref().map(|f| format!(": {f}")).unwrap_or_default())));
         }
@@ -588,14 +628,20 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
     println!();
     for (name, f, summary) in &found {
         let head = format!("  {} {}  ", mark(worst(f)), ui::pad(&ui::bold(name), name_w));
-        let summary = ui::fit(summary, cols.saturating_sub(ui::width(&head) + 1));
-        let summary = if reports.iter().any(|(m, r)| m.name == *name && r.is_ok()) { ui::dim(summary) } else { ui::bad(summary) };
-        println!("{head}{summary}");
+        let ok = reports.iter().any(|(m, r)| m.name == *name && r.is_ok());
+        let indent = " ".repeat(ui::width(&head));
+        for (i, line) in summary.split('\n').enumerate() {
+            let line = ui::fit(line, cols.saturating_sub(indent.len() + 1));
+            let line = if ok { ui::dim(line) } else { ui::bad(line) };
+            println!("{}{line}", if i == 0 { &head } else { &indent });
+        }
         f.iter().for_each(show);
     }
     // This machine's own part: the skill, the config.
     let mut here = Vec::new();
-    if !skills.is_empty() {
+    if skills.len() == 1 {
+        here.push("agent skill installed".into());
+    } else if !skills.is_empty() {
         here.push(format!("agent skill in {}", plural(skills.len(), "Claude Code folder")));
     }
     here.push(format!("config {}", crate::onboard::tilde(&config::path().to_string_lossy())));
@@ -605,6 +651,12 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
     println!();
     match problems {
         0 => println!("  {} {}", ui::good(g.ok), ui::good("All good: every machine is ready for agents and tests")),
+        n if n == signed_out => println!(
+            "  {} {}  {}",
+            ui::warn(g.warn),
+            ui::warn(plural(n, "agent login")),
+            ui::dim("Sign in where you want these agents to run")
+        ),
         n => println!(
             "  {} {}  {}",
             ui::bad(g.bad),

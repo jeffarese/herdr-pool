@@ -160,6 +160,11 @@ TITLE = (TASK.strip().splitlines() or ["Waiting for a task"])[0]
 
 
 def main():
+    if sys.argv[1:] == ["auth", "status"]:
+        return
+    if sys.argv[1:] == ["--version"]:
+        print("2.1.0 (demo Claude Code)")
+        return
     if sys.stdin.isatty():
         tty.setraw(sys.stdin.fileno())
     s = Screen()

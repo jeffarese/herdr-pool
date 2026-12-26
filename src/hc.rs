@@ -107,6 +107,28 @@ impl ExecOut {
 }
 
 impl Hc {
+    /// A short-lived line for a probe. machine.exec bounds the program on the
+    /// other end, but a stuck connection might never return that result.
+    pub fn probe<T>(limit: std::time::Duration, check: impl FnOnce(&mut Hc) -> T) -> Option<T> {
+        let mut hc = Self::connect().ok()?;
+        let pid = hc.child.id() as libc::pid_t;
+        std::thread::scope(|s| {
+            let (done, end) = std::sync::mpsc::channel::<()>();
+            let guard = s.spawn(move || {
+                if matches!(end.recv_timeout(limit), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                    // SAFETY: connect gave this child its own process group.
+                    // Drop reaps it only after this scope, so the PID stays ours.
+                    unsafe { libc::kill(-pid, libc::SIGKILL) };
+                    return false;
+                }
+                true
+            });
+            let result = check(&mut hc);
+            drop(done);
+            guard.join().ok()?.then_some(result)
+        })
+    }
+
     pub fn connect() -> Result<Hc> {
         use std::os::unix::process::CommandExt;
         let bin = binary();
