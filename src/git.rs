@@ -122,8 +122,7 @@ impl Repo {
     /// stat cache makes this cheap even for a big checkout.
     fn with_work_index<T>(&self, f: impl FnOnce(&[(&str, &str)]) -> Result<T>) -> Result<T> {
         let index = PathBuf::from(git(&self.root, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?);
-        let dir = std::env::temp_dir().join(format!("herdr-pool-index-{}-{}", std::process::id(), crate::state::now_ms()));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let dir = index_dir()?;
         let scratch = dir.join("index");
         let result = (|| {
             match std::fs::copy(&index, &scratch) {
@@ -331,13 +330,30 @@ fn pool_key(root: &Path) -> Option<String> {
     (mirror.canonicalize().ok()? == Path::new(&common).canonicalize().ok()?).then(|| key.to_string())
 }
 
+/// Threads can start in the same millisecond. Give each operation a
+/// distinct number within this process, independent of the clock.
+fn next_temp_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn index_dir() -> std::io::Result<PathBuf> {
+    loop {
+        let dir = std::env::temp_dir().join(format!("herdr-pool-index-{}-{}", std::process::id(), next_temp_id()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            // An earlier process with the same PID may have left one.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// A temp file for one bundle. Its own even when threads bundle the same job
 /// at once, as a test run does shipping to every machine together: git
 /// refuses a bundle whose `.lock` another one holds.
 fn temp_bundle(what: &str) -> PathBuf {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    std::env::temp_dir().join(format!("herdr-pool-{what}-{}-{n}.bundle", std::process::id()))
+    std::env::temp_dir().join(format!("herdr-pool-{what}-{}-{}.bundle", std::process::id(), next_temp_id()))
 }
 
 /// `git@github.com:Acme/web.git`, `https://github.com/Acme/web` ->
@@ -389,6 +405,23 @@ mod tests {
         assert_eq!(origin_path("ssh://git@host:2222/a/b/c.git").as_deref(), Some("b/c"));
         assert_eq!(slug("Acme-Web"), "acme-web");
         assert_eq!(slug("a//b  c"), "a-b-c");
+    }
+
+    #[test]
+    fn simultaneous_work_indexes_have_private_directories() {
+        let start = std::sync::Barrier::new(8);
+        let dirs: Vec<_> = std::thread::scope(|s| {
+            let make = || {
+                start.wait();
+                index_dir()
+            };
+            let each: Vec<_> = (0..8).map(|_| s.spawn(make)).collect();
+            each.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for dir in dirs.iter().flatten() {
+            std::fs::remove_dir(dir).unwrap();
+        }
+        assert_eq!(dirs.into_iter().collect::<std::io::Result<HashSet<_>>>().unwrap().len(), 8);
     }
 
     fn run_in(dir: &Path, script: &str) {

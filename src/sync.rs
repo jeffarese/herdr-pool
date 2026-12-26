@@ -226,9 +226,9 @@ const PRELUDE: &str = r#"set -e
 case $1 in "~"|"~/"*) root="$HOME${1#"~"}" ;; *) root=$1 ;; esac
 key=$2
 mirror="$root/repos/$key.git"
-# The mirror is made once, by one run at a time (two first runs at once are
-# common), aside and then renamed, so whoever sees it sees it whole. `$1`
-# makes a bare repository at the path it is given.
+# Avoid duplicate clones on simultaneous first runs. The lock is only an
+# optimization: a contender recovering a stale lock must never remove or
+# write into another clone, even if the original creator is still running.
 new_mirror() {
   [ ! -d "$mirror" ] || return 0
   mkdir -p "$root/repos" "$root/tmp"
@@ -236,21 +236,32 @@ new_mirror() {
   until mkdir "$lock" 2>/dev/null; do
     owner=$(cat "$lock/pid" 2>/dev/null || :)
     if { [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; } || [ -n "$(find "$lock" -maxdepth 0 -mmin +15 2>/dev/null)" ]; then
-      rm -rf "$lock"; continue # its maker died
+      if [ "$(cat "$lock/pid" 2>/dev/null || :)" = "$owner" ]; then rm -rf "$lock"; fi
+      continue
     fi
     n=$((n + 1))
     [ "$n" -lt 570 ] || { echo "another run is still making the mirror there ($lock)" >&2; exit 1; }
     sleep 1
   done
   echo $$ > "$lock/pid"
-  trap 'rm -rf "$lock"' EXIT
+  stage=
+  finish_mirror() {
+    if [ -n "$stage" ]; then rm -rf "$stage"; fi
+    if [ "$(cat "$lock/pid" 2>/dev/null || :)" = "$$" ]; then rm -rf "$lock"; fi
+  }
+  trap finish_mirror EXIT
   if [ ! -d "$mirror" ]; then
-    rm -rf "$mirror.new"
-    "$1" "$mirror.new"
-    printf '.herdr-pool/\n' >> "$mirror.new/info/exclude"
-    mv "$mirror.new" "$mirror"
+    stage=$(mktemp -d "$root/repos/.$key.new.XXXXXX")
+    "$1" "$stage/$key.git"
+    printf '.herdr-pool/\n' >> "$stage/$key.git/info/exclude"
+    # Rename on the same filesystem. Target the parent, so a concurrent
+    # winner's nonempty mirror cannot be replaced or receive a nested one.
+    if ! mv "$stage/$key.git" "$root/repos/" 2>/dev/null && [ ! -d "$mirror" ]; then
+      echo "could not publish the mirror at $mirror" >&2
+      exit 1
+    fi
   fi
-  rm -rf "$lock"
+  finish_mirror
   trap - EXIT
 }
 "#;
@@ -455,7 +466,7 @@ case $key in ""|.*|*/*) echo "not a repository key: $key" >&2; exit 2 ;; esac
 trees="$root/trees/$key"
 kb=$(du -sk "$mirror" "$trees" 2>/dev/null | awk '{n += $1} END {print n + 0}')
 real=$(cd "$root" 2>/dev/null && pwd -P || :)
-rm -rf "$trees" "$mirror" "$mirror.new" "$mirror.lock"
+rm -rf "$trees" "$mirror" "$mirror.new" "$mirror.lock" "$root/repos/.$key.new."??????
 echo "kb $kb"
 claude_logs "$root" "$real" "trees/$key/" exact "$logs"
 "#;
@@ -808,8 +819,25 @@ mod tests {
         dead.wait_with_output().unwrap();
         std::fs::create_dir_all(repos.join("k2.git.lock")).unwrap();
         std::fs::write(repos.join("k2.git.lock/pid"), pid.to_string()).unwrap();
-        run(LOCAL_PREPARE, &["~/.herdr-pool", "k2", &src_s, "j1"]);
+        // Force a lock takeover while the first creator is still inside
+        // its clone. The late finisher must not write into the winner's
+        // staging directory, replace its mirror or nest another one in it.
+        let overlap = format!(r#"src=$3 dead=$4
+slow_clone() {{
+  git clone -q --bare --no-tags "$src" "$1"
+  echo first > "$1/first"
+  echo "$dead" > "$lock/pid"
+  (set -- "$root" "$key" "$src" j1
+{LOCAL_PREPARE}
+  )
+  test -f "$1/first"
+}}
+new_mirror slow_clone
+"#);
+        run(&overlap, &["~/.herdr-pool", "k2", &src_s, &pid.to_string()]);
         assert!(repos.join("k2.git/HEAD").exists() && !repos.join("k2.git.lock").exists());
+        assert!(!repos.join("k2.git/first").exists() && !repos.join("k2.git/k2.git").exists());
+        assert_eq!(std::fs::read_dir(&repos).unwrap().count(), 2);
 
         let tree = run(CHECKOUT, &["~/.herdr-pool", "k", "1", &snap, "pool/j1", "0", "j1"]);
         let tree = tree.trim();
