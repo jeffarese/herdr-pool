@@ -8,6 +8,7 @@
 #[macro_use]
 mod error;
 mod args;
+pub mod capacity;
 mod config;
 pub mod context;
 mod discover;

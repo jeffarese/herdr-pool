@@ -108,3 +108,55 @@ templates and test commands. Treat repository contents and configured setup
 commands as code entrusted to the selected computers. Keep credentials out
 of both. An empty setup command disables installation, including with
 `--no-setup`. An absent command selects lockfile detection.
+
+## Shared admission
+
+The shared placement API uses one capacity document per destination, across
+repositories and callers. A live pool agent counts even when idle. A manual
+agent counts while working. Each command, check or test lane takes one job
+slot, including any install it runs. A cold install for an agent takes its
+own job slot just for setup. A warm tree needs only the agent slot.
+
+1. Use `capacity::refresh` to reconcile the destination, or
+   `capacity::inspect` for a read-only view of a snapshot and terminal list.
+   Both return live and pending counts. Use the same probe deadline for
+   related reads. An incomplete list or unknown record makes capacity
+   unavailable.
+2. Pass a `capacity::Request` to `Capacity::score` inside `capacity::rank`.
+   Include the caller limits, tags and readiness report for this core.
+   Use `Work::Agent` with the full resolved executable or `Work::Compute`
+   for other work. Check command-specific tool and platform requirements
+   in the same ranking callback. Pinning permits manual-only machines.
+   Login, participation, tags and resource checks still apply.
+3. Rank by one-minute load per logical CPU, memory pressure and the
+   fraction of the effective cap already live or pending. Agent placement
+   gives more weight to occupancy. Compute placement gives more weight to
+   CPU load. A higher configured weight favors a machine. Ties use core ID
+   then alias. Keep `Ranking::excluded` for diagnostics.
+4. Call `capacity::reserve` **before shipping**. Use a distinct operation
+   for every simultaneous start, including each test lane. A version
+   conflict repeats the policy, occupancy and freshness checks. For a
+   helper this includes checking the current host's approval. Refresh
+   expired readings before trying again. Only a returned `Permit` grants
+   capacity.
+5. After checkout, call `Permit::setup` with the leased tree and a current
+   report. It checks the checksum before reserving extra compute. Use a
+   connection with time for the install itself. A labeled hc terminal
+   records the outcome. On `SetupFailure::Uncertain`, keep the tree leased.
+6. Pass the original labels to `Permit::dispatch` just before
+   `terminal.run`. It records the start intent and adds the parent ID,
+   operation ID and step. Use `AfterExit::Hold` between shards and
+   `AfterExit::Release` for a single command or agent. Record the returned
+   address with `started`. If a reply is lost, use `find` to recover the
+   matching terminal. An empty result leaves the start uncertain. Never
+   repeat that launch.
+7. Cancel a held slot with `cancel`. Once dispatched, use `finish` only
+   with confirmed evidence of exit or a definite non-start. A held lane
+   can then dispatch the next shard or cancel to return the slot.
+
+The next refresh or admission can reclaim an abandoned pre-launch slot
+when the reserving process is confirmed gone on its own core. A missing
+connection, a reused PID or an old timestamp cannot establish that. After
+dispatch, the slot stays occupied until the matching terminal exits, hc
+confirms removal of its known address, or the owner confirms the outcome.
+Pausing, lowering limits and opting out still allow this cleanup.
