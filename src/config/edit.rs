@@ -33,7 +33,10 @@ fn resolve(path: &Path) -> Result<PathBuf> {
 
 impl Source {
     fn read(path: &Path) -> Result<Self> {
-        let target = resolve(path)?;
+        Self::read_target(resolve(path)?)
+    }
+
+    fn read_target(target: PathBuf) -> Result<Self> {
         let mut text = String::new();
         let identity = match fs::symlink_metadata(&target) {
             Err(e) if e.kind() == ErrorKind::NotFound => None,
@@ -55,7 +58,9 @@ impl Source {
 
     fn replace(&self, path: &Path, text: String) -> Result<Self> {
         let dir = self.target.parent().ok_or("config needs a file name")?;
-        fs::create_dir_all(dir)?;
+        if self.identity.is_none() {
+            fs::create_dir_all(dir)?;
+        }
         let _lock = SaveLock::take(dir)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -67,7 +72,9 @@ impl Source {
         out.set_permissions(Permissions::from_mode(mode))?;
         out.sync_all()?;
         let m = out.metadata()?;
-        if !Self::read(path).is_ok_and(|s| s == *self) {
+        if resolve(path).as_ref().ok() != Some(&self.target)
+            || !Self::read_target(self.target.clone()).is_ok_and(|s| s == *self)
+        {
             fail!("config changed on disk, reopen before saving");
         }
         if let Some((_, _, mode)) = self.identity {
@@ -85,6 +92,22 @@ impl Source {
         }
         Ok(Self { target: self.target.clone(), identity: Some((m.dev(), m.ino(), m.mode())), text })
     }
+}
+
+/// Same locked compare-and-rename for existing settings owned by another
+/// program. Resolve parent directories only. Never follow a final symlink,
+/// create a missing file, or expose the contents in an error.
+pub(crate) fn update_regular<T>(path: &Path, edit: impl FnOnce(&str) -> (T, Option<String>)) -> Result<T> {
+    let parent = path.parent().ok_or("missing parent")?.canonicalize()?;
+    let source = Source::read_target(parent.join(path.file_name().ok_or("missing file name")?))?;
+    if source.identity.is_none() {
+        fail!("missing settings");
+    }
+    let (result, text) = edit(&source.text);
+    if let Some(text) = text {
+        source.replace(path, text)?;
+    }
+    Ok(result)
 }
 
 // Lock the directory since the file's inode changes on publication.
@@ -331,6 +354,35 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn regular_updates_never_create_files_follow_links_or_lose_concurrent_changes() {
+        let tmp = Scratch::new();
+        let path = tmp.0.join("settings");
+        let other = tmp.0.join("other");
+        let untouched = |_: &str| -> ((), Option<String>) { panic!("must not read this file") };
+        assert!(update_regular(&path, untouched).is_err());
+        assert!(!path.exists());
+        fs::write(&other, "keep").unwrap();
+        fs::write(&path, "original").unwrap();
+        let edited = update_regular(&path, |s| {
+            assert_eq!(s, "original");
+            fs::write(&path, "newer").unwrap();
+            ((), Some("stale".into()))
+        });
+        assert!(edited.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "newer");
+        let swapped = update_regular(&path, |_| {
+            fs::remove_file(&path).unwrap();
+            symlink(&other, &path).unwrap();
+            ((), Some("stale".into()))
+        });
+        assert!(swapped.is_err());
+        assert!(update_regular(&path, untouched).is_err());
+        assert!(path.is_symlink());
+        assert_eq!(fs::read_to_string(other).unwrap(), "keep");
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 2);
     }
 
     #[test]

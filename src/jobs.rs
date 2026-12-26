@@ -358,6 +358,8 @@ impl Launch<'_> {
         let mut env = terminal_env.clone();
         env.retain(|key, _| key == "PATH");
         let claude = self.agent.filter(|a| a.name() == "claude");
+        let mut trust_warning = None;
+        let mut default_trust = false;
         let reply = hc::caller().and_then(|c| pool::reply_address(hc, world, m, &c));
         let mut labels = json!({JOB: self.job, KIND: self.kind.label()});
         let mut tree = None;
@@ -393,16 +395,14 @@ impl Launch<'_> {
                 repo.unpin(self.job, &snap.sha);
             })?;
             if let Some(trust_env) = claude.filter(|_| cfg.defaults.trust).and_then(|a| a.trust_env(&terminal_env)) {
+                default_trust = !trust_env.contains_key("CLAUDE_CONFIG_DIR");
                 match crate::trust::ensure(hc, m, &repo.key, &trust_env) {
                     // A person's terminal only: stdout is the job's line (or JSON).
                     Ok(crate::trust::Trust::Added) if ui::live() => {
                         ui::done(&format!("Claude Code on {} trusts this repository's trees now", m.name))
                     }
                     Ok(_) => {}
-                    Err(e) if ui::live() => {
-                        ui::step(Tone::Warn, &format!("Couldn't tell Claude Code on {} to trust the tree: {e}", m.name), &[])
-                    }
-                    Err(_) => {}
+                    Err(e) => trust_warning = Some(e),
                 }
             }
             labels[TREE] = format!("{}/{slot}", repo.key).into();
@@ -448,6 +448,15 @@ impl Launch<'_> {
             (Some(on), false) => format!("{on}/{local}"),
             _ => local.clone(),
         };
+        if let Some(reason) = trust_warning {
+            let title = format!("Check Claude Code folder trust on {}", m.name);
+            let help = format!("Run hc attach {address} and review the folder prompt.");
+            if ui::live() {
+                ui::step(Tone::Warn, &title, &[reason.msg, help]);
+            } else {
+                eprintln!("herdr-pool: {title}. {reason} {help}");
+            }
+        }
         if let Some((key, slot, _, lease)) = &tree {
             let there = pool::split_address(&local).1.to_string();
             if let Err(e) = sync::bounded(|line| sync::update(line, m, key, *slot, lease, |l| l.terminal = Some(there.clone()))) {
@@ -457,7 +466,7 @@ impl Launch<'_> {
         }
         // Claude Code didn't take its task: if it is asking about trust after
         // all (its config was reset), the next run looks again.
-        if claude.is_some() && launched.first_message["sent"] == false {
+        if default_trust && launched.first_message["sent"] == false {
             if let Some(repo) = self.repo {
                 crate::trust::forget(m, &repo.key);
             }
