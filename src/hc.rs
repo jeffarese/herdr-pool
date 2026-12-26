@@ -110,18 +110,38 @@ impl Hc {
     /// A short-lived line for a probe. machine.exec bounds the program on the
     /// other end, but a stuck connection might never return that result.
     pub fn probe<T>(limit: std::time::Duration, check: impl FnOnce(&mut Hc) -> T) -> Option<T> {
+        Self::probe_until(limit, None, check)
+    }
+
+    /// Let a short-lived reader abandon only its own probes on exit.
+    pub fn probe_until<T>(
+        limit: std::time::Duration,
+        stop: Option<&(dyn Fn() -> bool + Sync)>,
+        check: impl FnOnce(&mut Hc) -> T,
+    ) -> Option<T> {
+        use std::time::{Duration, Instant};
+        if stop.is_some_and(|f| f()) {
+            return None;
+        }
+        let start = Instant::now();
         let mut hc = Self::connect().ok()?;
         let pid = hc.child.id() as libc::pid_t;
         std::thread::scope(|s| {
             let (done, end) = std::sync::mpsc::channel::<()>();
             let guard = s.spawn(move || {
-                if matches!(end.recv_timeout(limit), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
-                    // SAFETY: connect gave this child its own process group.
-                    // Drop reaps it only after this scope, so the PID stays ours.
-                    unsafe { libc::kill(-pid, libc::SIGKILL) };
-                    return false;
+                loop {
+                    let left = limit.saturating_sub(start.elapsed());
+                    let interval = if stop.is_some() { left.min(Duration::from_millis(40)) } else { left };
+                    if !matches!(end.recv_timeout(interval), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                        return true;
+                    }
+                    if start.elapsed() >= limit || stop.is_some_and(|f| f()) {
+                        // SAFETY: connect gave this child its own process group.
+                        // Drop reaps it only after this scope, so the PID stays ours.
+                        unsafe { libc::kill(-pid, libc::SIGKILL) };
+                        return false;
+                    }
                 }
-                true
             });
             let result = check(&mut hc);
             drop(done);

@@ -1,0 +1,462 @@
+//! Edit only pool keys in the original document. Neither opening a draft nor
+//! changing it creates a directory, follows a broken link or writes a file.
+
+use super::{Config, STARTER};
+use crate::error::{Error, Result};
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use toml_edit::{value, Array, DocumentMut, Item, Table, TableLike, Value};
+
+#[derive(PartialEq)]
+struct Source {
+    target: PathBuf,
+    // Also detect a replacement that happens to have the same contents.
+    identity: Option<(u64, u64, u32)>,
+    text: String,
+}
+
+/// Resolve existing links even in the middle of a path. A dangling link
+/// means something went wrong, never "replace this link with a new file".
+fn resolve(path: &Path) -> Result<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(path.canonicalize()?),
+        Err(e) if e.kind() == ErrorKind::NotFound && path.file_name().is_some() => {
+            Ok(resolve(path.parent().unwrap())?.join(path.file_name().unwrap()))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl Source {
+    fn read(path: &Path) -> Result<Self> {
+        let target = resolve(path)?;
+        let mut text = String::new();
+        let identity = match fs::symlink_metadata(&target) {
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+            Ok(m) if !m.is_file() => fail!("config must point to a regular file"),
+            Ok(_) => {
+                let mut file =
+                    OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&target)?;
+                let m = file.metadata()?;
+                if !m.is_file() {
+                    fail!("config must point to a regular file");
+                }
+                file.read_to_string(&mut text)?;
+                Some((m.dev(), m.ino(), m.mode()))
+            }
+        };
+        Ok(Self { target, identity, text })
+    }
+
+    fn replace(&self, path: &Path, text: String) -> Result<Self> {
+        let dir = self.target.parent().ok_or("config needs a file name")?;
+        fs::create_dir_all(dir)?;
+        // Serialize the short compare-and-rename between our writers. Lock
+        // the directory, since the inode of the file itself will change.
+        let lock = File::open(dir)?;
+        // SAFETY: the live directory descriptor is released at scope exit.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            fail!("cannot lock the config directory to save, try again");
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp = dir.join(format!(".herdr-pool-{}-{id}.tmp", std::process::id()));
+        let mut out = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+        let temp = Temp(temp);
+        out.write_all(text.as_bytes())?;
+        let mode = self.identity.map_or(0o600, |(_, _, mode)| mode & 0o7777);
+        out.set_permissions(Permissions::from_mode(mode))?;
+        out.sync_all()?;
+        let m = out.metadata()?;
+        if !Self::read(path).is_ok_and(|s| s == *self) {
+            fail!("config changed on disk, reopen before saving");
+        }
+        if self.identity.is_none() {
+            // Publish a complete new file only if no other writer got there first.
+            fs::hard_link(&temp.0, &self.target)?;
+        } else {
+            fs::rename(&temp.0, &self.target)?;
+        }
+        Ok(Self { target: self.target.clone(), identity: Some((m.dev(), m.ino(), m.mode())), text })
+    }
+}
+
+struct Temp(PathBuf);
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub struct Draft {
+    path: PathBuf,
+    source: Source,
+    doc: DocumentMut,
+    dirty: bool,
+    pub saved: Config,
+    pub current: Config,
+}
+
+fn document(text: &str) -> Result<DocumentMut> {
+    text.parse().map_err(|_| Error::new("could not edit config as TOML"))
+}
+
+/// Keep validation specific to edits. Existing read-only commands must
+/// remain available for cleanup even with a bad weight in an old file.
+fn parse(text: &str) -> Result<Config> {
+    let cfg = toml::from_str::<Config>(text).map_err(|error| {
+        // Report the location, never TOML excerpts or account data.
+        let at = error
+            .span()
+            .map(|r| {
+                let line = 1 + text.as_bytes()[..r.start].iter().filter(|&&b| b == b'\n').count();
+                format!(" near line {line}")
+            })
+            .unwrap_or_default();
+        Error::new(format!("Invalid config{at}. Check the TOML, field names and values."))
+    })?;
+    if cfg.machine.values().any(|m| m.weight.is_some_and(|w| !w.is_finite() || w <= 0.0)) {
+        fail!("Machine weight must be a finite number above zero.");
+    }
+    Ok(cfg)
+}
+
+impl Draft {
+    pub fn open(path: PathBuf) -> Result<Self> {
+        let path = std::path::absolute(path)?;
+        let source = Source::read(&path)?;
+        let saved = parse(&source.text)?;
+        let doc = document(&source.text)?;
+        Ok(Self { path, source, doc, dirty: false, current: saved.clone(), saved })
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn has(&self, name: Option<&str>, key: &str) -> bool {
+        let group = match name {
+            Some(m) => self.doc.get("machine").and_then(|ms| ms.get(m)),
+            None => self.doc.get("defaults"),
+        };
+        group.and_then(|t| t.get(key)).is_some()
+    }
+
+    /// Missing values mean "inherit". Check a separate copy before changing
+    /// either the preview or the document a subsequent save will use.
+    pub fn set(&mut self, name: Option<&str>, key: &str, new: Option<Value>) -> Result<()> {
+        if new.is_none() && !self.has(name, key) {
+            return Ok(());
+        }
+        let mut doc = self.doc.clone();
+        let group = section(&mut doc, name)?;
+        let mut notes = String::new();
+        if let Some(array) = group.get(key).and_then(Item::as_array) {
+            for item in array.iter() {
+                keep_comments(&mut notes, item.decor().prefix());
+                keep_comments(&mut notes, item.decor().suffix());
+            }
+            keep_comments(&mut notes, Some(array.trailing()));
+        }
+        if let Some(mut new) = new {
+            if let Some(old) = group.get_mut(key).and_then(Item::as_value_mut) {
+                *new.decor_mut() = old.decor().clone();
+                *old = new;
+            } else {
+                group.insert(key, Item::Value(new));
+            }
+        } else {
+            if let Some(k) = group.key(key) {
+                keep_comments(&mut notes, k.leaf_decor().prefix());
+            }
+            if let Some(Item::Value(old)) = group.remove(key) {
+                keep_comments(&mut notes, old.decor().suffix());
+            }
+            if group.is_empty() {
+                // Resetting the last new field also cancels creation of
+                // its table. Keep pre-existing empty sections.
+                match name {
+                    Some(n) if !self.saved.machine.contains_key(n) => {
+                        if let Some(ms) = doc.get_mut("machine").and_then(Item::as_table_like_mut) {
+                            ms.remove(n);
+                        }
+                    }
+                    None if !document(&self.source.text)?.contains_key("defaults") => {
+                        doc.remove("defaults");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !notes.is_empty() {
+            let tail = doc.trailing().as_str().unwrap_or_default();
+            doc.set_trailing(format!("{notes}{tail}"));
+        }
+        let text = doc.to_string();
+        self.current = parse(&text)?;
+        self.dirty = text != document(&self.source.text)?.to_string();
+        self.doc = doc;
+        Ok(())
+    }
+
+    pub fn save(&mut self) -> Result<()> {
+        if self.dirty() {
+            let text = self.doc.to_string();
+            let saved = parse(&text)?;
+            self.source = self.source.replace(&self.path, text)?;
+            self.dirty = false;
+            self.saved = saved;
+        }
+        Ok(())
+    }
+
+    pub(super) fn add(mut self, name: &str, agents: Option<u32>, jobs: Option<u32>, tags: &[String]) -> Result<bool> {
+        if self.current.machine.contains_key(name) {
+            return Ok(false);
+        }
+        if self.source.text.is_empty() {
+            self.doc = document(STARTER)?;
+        }
+        let group = section(&mut self.doc, Some(name))?;
+        for (key, n) in [("max_agents", agents), ("max_jobs", jobs)] {
+            if let Some(n) = n {
+                group.insert(key, value(i64::from(n)));
+            }
+        }
+        if !tags.is_empty() {
+            group.insert("tags", value(tags.iter().cloned().collect::<Array>()));
+        }
+        self.dirty = true;
+        self.save()?;
+        Ok(true)
+    }
+}
+
+// A removed override can have notes of its own. Preserve those as free
+// comments rather than attaching them to a different setting.
+fn keep_comments(notes: &mut String, raw: Option<&toml_edit::RawString>) {
+    for line in raw.and_then(|s| s.as_str()).unwrap_or_default().lines() {
+        if line.trim_start().starts_with('#') {
+            notes.push_str(line);
+            notes.push('\n');
+        }
+    }
+}
+
+fn section<'a>(doc: &'a mut DocumentMut, name: Option<&str>) -> Result<&'a mut dyn TableLike> {
+    fn table<'a>(parent: &'a mut dyn TableLike, key: &str, implicit: bool) -> Result<&'a mut dyn TableLike> {
+        if !parent.contains_key(key) {
+            let mut child = Table::new();
+            child.set_implicit(implicit);
+            parent.insert(key, Item::Table(child));
+        }
+        parent
+            .get_mut(key)
+            .and_then(Item::as_table_like_mut)
+            .ok_or_else(|| Error::new("expected a configuration table"))
+    }
+    match name {
+        Some(name) => table(table(doc.as_table_mut(), "machine", true)?, name, false),
+        None => table(doc.as_table_mut(), "defaults", false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let name = format!("pool-edit-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+            let dir = std::env::temp_dir().join(name);
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_the_edited_values_change_even_through_a_relative_link() {
+        let tmp = Scratch::new();
+        let target = tmp.0.join("original");
+        let path = tmp.0.join("config.toml");
+        let before = "# welcome\n[defaults]\ntrust = false\nmax_jobs  =  2 # per computer\n\n[machine.'mac.mini']\nroot = 'some folder'\ntags = ['swift']\n\n[repo.'org/repo']\nsetup = 'npm ci'  # keep\n";
+        fs::write(&target, before).unwrap();
+        fs::set_permissions(&target, Permissions::from_mode(0o640)).unwrap();
+        symlink("original", &path).unwrap();
+        let mut d = Draft::open(path.clone()).unwrap();
+        d.set(None, "max_jobs", Some(5i64.into())).unwrap();
+        assert_eq!(d.current.defaults.max_jobs, 5);
+        assert_eq!(d.saved.defaults.max_jobs, 2);
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        d.save().unwrap();
+        assert!(!d.dirty());
+        assert_eq!(fs::read_to_string(&target).unwrap(), before.replace("=  2", "=  5"));
+        assert_eq!(fs::read_link(path).unwrap(), Path::new("original"));
+        assert_eq!(fs::metadata(target).unwrap().mode() & 0o777, 0o640);
+        d.set(None, "max_jobs", None).unwrap();
+        d.save().unwrap();
+        assert!(d.source.text.contains("# per computer"));
+        assert_eq!(d.current.defaults.max_jobs, 2);
+    }
+
+    #[test]
+    fn cancelling_never_creates_anything_and_add_uses_the_same_private_writer() {
+        let tmp = Scratch::new();
+        let path = tmp.0.join("new/config.toml");
+        let mut d = Draft::open(path.clone()).unwrap();
+        d.set(Some("mac.mini"), "max_agents", Some(0i64.into())).unwrap();
+        drop(d);
+        assert!(!path.parent().unwrap().exists());
+        let add =
+            || Draft::open(path.clone()).unwrap().add("mac.mini", Some(0), None, &["O'Brien".into(), "café".into()]);
+        assert!(add().unwrap());
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(before.contains("# herdr-pool"));
+        assert_eq!(parse(&before).unwrap().machine("mac.mini").tags, ["O'Brien", "café"]);
+        assert!(!add().unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        assert!(Draft::open(path.clone()).unwrap().add("empty", None, None, &[]).unwrap());
+        assert!(Draft::open(path).unwrap().current.machine.contains_key("empty"));
+    }
+
+    #[test]
+    fn invalid_or_future_files_and_bad_numbers_are_never_rewritten() {
+        let tmp = Scratch::new();
+        let path = tmp.0.join("config.toml");
+        for bad in [
+            "[",
+            "future = true",
+            "[machine.x]\nweight = inf",
+            "[machine.x]\nweight = nan",
+            "[machine.x]\nweight = -0.5",
+            "[machine.x]\nweight = 0.0",
+            "[defaults]\nmax_jobs = -1",
+            "[defaults]\nmax_agents = 4294967296",
+            "[defaults]\nmax_agents = 2.5",
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert!(Draft::open(path.clone()).is_err(), "{bad}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+        }
+        fs::write(&path, "# no changes\n").unwrap();
+        let mut d = Draft::open(path).unwrap();
+        assert!(d.set(Some("local"), "weight", Some(f64::NAN.into())).is_err());
+        assert!(d.set(None, "max_jobs", Some((-1i64).into())).is_err());
+        assert!(!d.dirty());
+    }
+
+    #[test]
+    fn resetting_overrides_preserves_comments_and_cancels_new_sections() {
+        let tmp = Scratch::new();
+        let path = tmp.0.join("config.toml");
+        let mut d = Draft::open(path.clone()).unwrap();
+        for name in [Some("local"), None] {
+            d.set(name, "max_jobs", Some(0i64.into())).unwrap();
+            d.set(name, "max_jobs", None).unwrap();
+            assert!(!d.dirty());
+        }
+        d.save().unwrap();
+        assert!(!path.exists());
+        let text = "[machine.worker]\n# tools\ntags = [\n  'rust', # rustc\n  'web',\n  # more\n] # list\nroot = '/tmp/work'\n";
+        fs::write(&path, text).unwrap();
+        let mut d = Draft::open(path.clone()).unwrap();
+        d.set(Some("worker"), "tags", None).unwrap();
+        d.save().unwrap();
+        let after = fs::read_to_string(path).unwrap();
+        for note in ["# tools", "# rustc", "# more", "# list", "root = '/tmp/work'"] {
+            assert!(after.contains(note), "{after}");
+        }
+        assert!(parse(&after).unwrap().machine("worker").tags.is_empty());
+    }
+
+    #[test]
+    fn simultaneous_saves_never_publish_two_winners() {
+        let tmp = Scratch::new();
+        let path = tmp.0.join("config.toml");
+        fs::write(&path, "# preserve\n").unwrap();
+        let gate = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (1..=4i64)
+                .map(|limit| {
+                    let mut d = Draft::open(path.clone()).unwrap();
+                    let gate = &gate;
+                    s.spawn(move || {
+                        d.set(None, "max_agents", Some(limit.into())).unwrap();
+                        gate.wait();
+                        d.save().is_ok()
+                    })
+                })
+                .collect();
+            let winners = handles.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count();
+            assert_eq!(winners, 1);
+        });
+        let d = Draft::open(path).unwrap();
+        assert!(d.source.text.contains("# preserve"));
+        assert!((1..=4).contains(&d.current.defaults.max_agents));
+        assert_eq!(fs::read_dir(tmp.0.clone()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn another_writer_or_retargeted_link_wins() {
+        let tmp = Scratch::new();
+        let file = tmp.0.join("a");
+        let other = tmp.0.join("b");
+        let path = tmp.0.join("config.toml");
+        fs::write(&file, "").unwrap();
+        fs::write(&other, "").unwrap();
+        symlink("a", &path).unwrap();
+        let mut d = Draft::open(path.clone()).unwrap();
+        d.set(None, "local", Some(false.into())).unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink("b", &path).unwrap();
+        assert!(d.save().is_err());
+        assert_eq!(fs::read_to_string(&other).unwrap(), "");
+        fs::remove_file(&other).unwrap();
+        assert!(Draft::open(path.clone()).is_err());
+        assert!(d.save().is_err());
+        assert!(path.is_symlink());
+        fs::remove_file(&path).unwrap();
+        let mut stale = Draft::open(path.clone()).unwrap();
+        fs::write(&path, "# another writer\n").unwrap();
+        stale.set(None, "max_agents", Some(3i64.into())).unwrap();
+        assert!(stale.save().is_err());
+        let mut d = Draft::open(path.clone()).unwrap();
+        d.set(None, "max_agents", Some(3i64.into())).unwrap();
+        fs::write(&path, "# changed\n").unwrap();
+        assert!(d.save().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# changed\n");
+        assert_eq!(fs::read_dir(tmp.0.clone()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn dotted_inline_and_quoted_tables_keep_unrelated_keys() {
+        let tmp = Scratch::new();
+        let path = tmp.0.join("config.toml");
+        for text in ["machine.'a.b'.max_jobs = 3\n", "machine = {'a.b' = {max_jobs = 3}} # inline\n"] {
+            fs::write(&path, text).unwrap();
+            let mut d = Draft::open(path.clone()).unwrap();
+            d.set(Some("a.b"), "weight", Some(1.25.into())).unwrap();
+            d.set(Some("a.b"), "max_jobs", Some(0i64.into())).unwrap();
+            d.set(Some("spare"), "disabled", Some(true.into())).unwrap();
+            d.save().unwrap();
+            let c = Draft::open(path.clone()).unwrap().current;
+            assert_eq!(c.machine("a.b").weight, Some(1.25));
+            assert_eq!(c.machine("a.b").max_jobs, Some(0));
+            assert!(c.machine("spare").disabled);
+        }
+    }
+}
