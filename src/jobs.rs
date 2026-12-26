@@ -334,11 +334,13 @@ impl Launch<'_> {
         if let Some(reason) = trust_warning {
             eprintln!("herdr-pool: {reason}. Use hc attach {address} to answer Claude Code's trust question.");
         }
-        if let Some((key, slot, _)) = &tree {
+        if let Some((key, slot, dir)) = &tree {
             let there = pool::split_address(&address).1.to_string();
             if let Err(e) = sync::update(hc, m, key, *slot, self.job, |l| l.terminal = Some(there.clone())) {
                 // It runs all the same, and gc knows it by its labels.
                 eprintln!("herdr-pool: {} started, but its lease doesn't name its terminal: {e}", self.job);
+            } else if let Some(job) = place.context().filter(|_| self.kind == Kind::Agent) {
+                crate::prepare::start(m, job, &there, dir, &env);
             }
         }
         // Claude Code didn't take its task: if it is asking about trust after
@@ -382,7 +384,7 @@ impl Launch<'_> {
         let dir = sync::checkout(hc, m, &repo.key, slot, &snap.sha, branch.as_deref(), self.fresh, self.job, env)?;
         spin.ok(format!("Work tree {}#{slot} on {}", repo.key, m.name));
         if self.setup {
-            if let Some((cmd, files)) = setup_for(cfg, repo, &snap.sha) {
+            if let Some((cmd, files)) = sync::setup_for(cfg, repo, &snap.sha) {
                 let s = ui::spin(format!("Installing dependencies on {}", m.name));
                 let install = sync::Install { key: &repo.key, slot, cmd: &cmd, files: &files, env };
                 match place.setup(hc, m, &install) {
@@ -472,24 +474,6 @@ fn footer(job: &str, machine: &str, snap: Option<&Snap>, reply: Option<&str>) ->
         None => "When done, end with a short summary.".into(),
     };
     s
-}
-
-/// The repo's dependency install: configured, else from its lockfile.
-fn setup_for(cfg: &Config, repo: &Repo, sha: &str) -> Option<(String, Vec<String>)> {
-    let conf = cfg.repo(&repo.names, &repo.root);
-    let files: Vec<String> = crate::git::git(&repo.root, &["ls-tree", "--name-only", sha])
-        .unwrap_or_default()
-        .lines()
-        .map(String::from)
-        .collect();
-    match conf.setup {
-        Some(cmd) if cmd.trim().is_empty() => None,
-        Some(cmd) => {
-            let when = conf.setup_when.unwrap_or_else(|| sync::default_setup(&files).map(|d| d.1).unwrap_or_default());
-            Some((cmd, when))
-        }
-        None => sync::default_setup(&files),
-    }
 }
 
 /// Where the task is: the last argument after the program that isn't a flag
@@ -1331,6 +1315,9 @@ fn active(hc: &mut Hc, world: &World, m: &pool::Machine, l: &Lease) -> bool {
             Ok(t) => pool::is_live(&t) && pool::belongs(&t, &l.job),
             Err(e) => e.kind != "not_found",
         },
+        // A preparation always reserves before taking a tree. Once
+        // reconciled, a lost worker cannot be starting in this tree.
+        None if l.kind == "preparation" && l.operation.is_some() => false,
         None => {
             now_ms().saturating_sub(l.since) < 3_600_000
                 || world.terminals.iter().any(|t| pool::is_live(t) && pool::belongs(t, &l.job))
@@ -1375,7 +1362,7 @@ pub fn give_back(
     if active(hc, world, m, l) {
         return GaveBack::Busy(job);
     }
-    if l.kind != "shard" && l.kind != "cleanup" && !force {
+    if !matches!(l.kind.as_str(), "shard" | "preparation" | "cleanup") && !force {
         match sync::bring_back(hc, m, None, key, slot, &job, &l.base, "", false, env) {
             Ok(Outcome::Same) => {}
             Ok(Outcome::Changed(res)) if l.pulled.as_deref() == Some(res.as_str()) => {}

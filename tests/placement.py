@@ -169,6 +169,12 @@ def rpc(method, p):
         return {"code": 0, "stdout": base64.b64encode(text.encode()).decode(), "stderr": ""}
     if method == "terminal.run":
         labels = p["labels"]
+        if JOB + ".worker" in labels:
+            # The host runs the supervisor independently. tests/prepare.py
+            # exercises its full lifecycle with actual subprocesses.
+            assert p["outlive_parent"] and p["rm"] and p["no_notify"]
+            assert JOB not in labels and KIND not in labels
+            return {"address": name + "/worker"}
         if JOB + ".probe" in labels:
             return {"address": name + "/probe"}
         if case == "rejected" or (case == "reject-install" and labels[KIND] == "install"):

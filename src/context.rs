@@ -97,12 +97,18 @@ impl Repository {
         } else {
             RepoConf { setup: Some(String::new()), ..RepoConf::default() }
         };
+        let mut rules = RepoRules::read(&repo.root)?;
+        // An ignored .env will be absent even on the first hop. Carry its
+        // presence as a prerequisite, never read it or add it to Git.
+        if repo.root.join(".env").symlink_metadata().is_ok() {
+            rules.requires.insert(".env".into());
+        }
         let settings = Self {
             key: repo.key.clone(),
             fresh,
             setup: conf.setup,
             setup_when: conf.setup_when,
-            rules: RepoRules::read(&repo.root)?,
+            rules,
         };
         settings.validate()?;
         Ok(settings)
@@ -143,6 +149,17 @@ pub(crate) fn new_id() -> Result<String> {
     let mut bytes = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+impl Target {
+    /// Expand only on the owning computer, as in sync's shell prelude.
+    pub(crate) fn local_root(&self) -> std::path::PathBuf {
+        match self.root.as_str() {
+            "~" => crate::config::home(),
+            path if path.starts_with("~/") => crate::config::home().join(&path[2..]),
+            path => path.into(),
+        }
+    }
 }
 
 impl JobContext {
