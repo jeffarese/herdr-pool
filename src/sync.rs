@@ -329,13 +329,14 @@ pwd -P
 
 /// Installs dependencies unless the files that decide them are unchanged
 /// since the last install in this tree.
-const SETUP: &str = r#"slot=$3 cmd=$4
-shift 4
+const SETUP: &str = r#"slot=$3 cmd=$4 mode=$5
+shift 5
 tree="$root/trees/$key/$slot"
 mark="$root/trees/$key/.$slot.setup"
 cd "$tree"
 sum=$( { printf '%s\n' "$cmd"; for f in "$@"; do cat "$f" 2>/dev/null || :; done; } | { shasum 2>/dev/null || sha1sum; } | cut -c1-40)
 if [ -f "$mark" ] && [ "$(cat "$mark")" = "$sum" ]; then echo warm; exit 0; fi
+[ "$mode" = install ] || { echo cold; exit 0; }
 rm -f "$mark"
 # A package manager can print account details even when it fails. Keep
 # only the success checksum, and give it no inherited tokens or sessions.
@@ -587,12 +588,8 @@ pub enum Setup {
 }
 
 pub fn setup(hc: &mut Hc, m: &Machine, key: &str, slot: u32, cmd: &str, files: &[String], env: &Env) -> Result<Setup> {
-    crate::transfer::check_setup(cmd, files)?;
-    let slot = slot.to_string();
-    let mut args = vec![m.root(), key, &slot, cmd];
-    args.extend(files.iter().map(String::as_str));
-    let out = hc.sh(m.on.as_deref(), &script(SETUP), &args, env, 600.0)
-        .map_err(|_| Error::new(format!("couldn't run dependency setup on {}", m.name)))?;
+    let install = Install { key, slot, cmd, files, env };
+    let out = install.call(hc, m, false)?;
     match (out.ok() && !out.truncated, out.stdout.as_slice()) {
         (true, b"warm\n") => Ok(Setup::Warm),
         (true, b"ran\n") => Ok(Setup::Ran),
@@ -600,6 +597,53 @@ pub fn setup(hc: &mut Hc, m: &Machine, key: &str, slot: u32, cmd: &str, files: &
         _ => {
             let status = out.code.filter(|c| *c != 0).map(|c| format!(" (exit {c})")).unwrap_or_default();
             fail!("dependency setup failed on {}{status}. Check the dependencies and setup command there", m.name);
+        }
+    }
+}
+
+/// Inspect and install use the same checksum in the exclusively leased tree.
+/// Only an actual install is allowed to change the success mark.
+pub struct Install<'a> {
+    pub key: &'a str,
+    pub slot: u32,
+    pub cmd: &'a str,
+    pub files: &'a [String],
+    pub env: &'a Env,
+}
+
+impl Install<'_> {
+    pub(crate) fn argv(&self, m: &Machine, inspect: bool) -> Result<Vec<String>> {
+        crate::transfer::check_setup(self.cmd, self.files)?;
+        if !crate::repos::is_key(self.key) || self.slot == 0 {
+            fail!("invalid dependency setup tree");
+        }
+        let mode = if inspect { "inspect" } else { "install" };
+        let mut args = vec![
+            "sh".into(),
+            "-c".into(),
+            script(SETUP),
+            "herdr-pool".into(),
+            m.root().into(),
+            self.key.into(),
+            self.slot.to_string(),
+            self.cmd.into(),
+            mode.into(),
+        ];
+        args.extend_from_slice(self.files);
+        Ok(args)
+    }
+
+    fn call(&self, hc: &mut Hc, m: &Machine, inspect: bool) -> Result<crate::hc::ExecOut> {
+        hc.exec(m.on.as_deref(), &self.argv(m, inspect)?, None, self.env, None, 600.0)
+            .map_err(|_| Error::new(format!("couldn't run dependency setup on {}", m.name)))
+    }
+
+    pub fn warm(&self, hc: &mut Hc, m: &Machine) -> Result<bool> {
+        let out = self.call(hc, m, true)?;
+        match (out.ok() && !out.truncated, out.stdout.as_slice()) {
+            (true, b"warm\n") => Ok(true),
+            (true, b"cold\n") => Ok(false),
+            _ => fail!("couldn't check installed dependencies on {}", m.name),
         }
     }
 }
@@ -836,8 +880,12 @@ mod tests {
         // A second job may hold another tree of the same mirror at once.
         run(CHECKOUT, &["~/.herdr-pool", "k", "2", &snap, "pool/j2", "0", "j2"]);
 
-        assert_eq!(run(SETUP, &["~/.herdr-pool", "k", "1", "mkdir -p deps && echo x > deps/x", "lock"]).trim(), "ran");
-        assert_eq!(run(SETUP, &["~/.herdr-pool", "k", "1", "mkdir -p deps && echo x > deps/x", "lock"]).trim(), "warm");
+        let setup = |mode: &str| run(SETUP, &["~/.herdr-pool", "k", "1", "mkdir -p deps && echo x > deps/x", mode, "lock"]);
+        assert_eq!(setup("inspect").trim(), "cold");
+        assert!(!Path::new(tree).join("deps/x").exists());
+        assert_eq!(setup("install").trim(), "ran");
+        assert_eq!(setup("inspect").trim(), "warm");
+        assert_eq!(setup("install").trim(), "warm");
 
         std::fs::write(Path::new(tree).join("new"), "work").unwrap();
         assert!(run(RESULT, &["~/.herdr-pool", "k", "1", "j1", &snap, "check"]).starts_with("changed "));
@@ -858,7 +906,7 @@ mod tests {
         assert!(!Path::new(&gitdir).join("MERGE_HEAD").exists() && !Path::new(&gitdir).join("index.lock").exists());
         assert!(!Path::new(tree).join("new").exists());
         assert!(Path::new(tree).join("deps/x").exists(), "warm: ignored files stay");
-        assert_eq!(run(SETUP, &["~/.herdr-pool", "k", "1", "mkdir -p deps && echo x > deps/x", "lock"]).trim(), "warm");
+        assert_eq!(setup("install").trim(), "warm");
         run(DROP, &["~/.herdr-pool", "k", "1", "j3", "0"]);
         run(DROP, &["~/.herdr-pool", "k", "1", "", "1"]); // a free tree: no job's refs to drop
         assert!(!Path::new(tree).exists(), "purged");

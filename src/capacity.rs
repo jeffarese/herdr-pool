@@ -1,0 +1,610 @@
+//! Admission for a shared core. The capacity document covers the gap between
+//! choosing a machine and seeing its terminal, including preparation. A
+//! checkout can live much longer than its slot. Never consult tree leases.
+
+use crate::config::Config;
+use crate::context::{is_id, JobContext};
+use crate::error::{Error, Result};
+use crate::hc::{Env, Hc};
+use crate::policy::{valid_name, Documents, Policy, Snapshot};
+use crate::pool::{self, label, terminal_kind, Kind, Machine, World, JOB, KIND, OPERATION, PARENT};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(test)]
+mod tests;
+
+pub use crate::pool::{rank, Ranking, Request};
+pub use crate::sync::{Install, Setup};
+
+/// Successive terminals in a lane share a slot. An earlier shard finishing
+/// must never resolve a later shard's uncertain start.
+const STEP: &str = "herdr-pool.step";
+const ATTEMPTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Slots {
+    pub live: u32,
+    pub pending: u32,
+}
+
+impl Slots {
+    pub fn used(self) -> u32 {
+        self.live.saturating_add(self.pending)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Capacity {
+    pub policy: Option<Policy>,
+    pub agents: Slots,
+    pub jobs: Slots,
+}
+
+impl Capacity {
+    fn slots(&mut self, kind: Kind) -> &mut Slots {
+        match kind {
+            Kind::Agent => &mut self.agents,
+            Kind::Job => &mut self.jobs,
+        }
+    }
+
+    pub fn score(&self, m: &Machine, request: Request<'_>) -> Result<f64> {
+        let used = match request.work.kind() {
+            Kind::Agent => self.agents,
+            Kind::Job => self.jobs,
+        };
+        request.score(m, self.policy.as_ref(), used.used())
+    }
+}
+
+/// Read the document first, then the current terminal list. A client
+/// participating in this protocol cannot start between those two reads
+/// without changing the document version or already owning a counted slot.
+pub trait Monitor: Documents {
+    fn world(&mut self) -> Result<World>;
+    /// False also covers inaccessible processes and lost connections.
+    fn process_gone(&mut self, owner: &Machine, pid: u32) -> bool;
+    fn terminal_removed(&mut self, m: &Machine, local: &str) -> bool;
+}
+
+impl Monitor for Hc {
+    fn world(&mut self) -> Result<World> {
+        World::discover(self, &Config::default())
+    }
+
+    fn process_gone(&mut self, owner: &Machine, pid: u32) -> bool {
+        if owner.on.is_none() {
+            // SAFETY: signal zero checks existence and sends no signal. Only
+            // ESRCH is evidence of absence. EPERM is inconclusive.
+            return unsafe { libc::kill(pid as libc::pid_t, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        }
+        // Check the reserving CLI on its own core. Include the shell as a
+        // positive control. Never send a process listing across machines.
+        let check = r#"rows=$(ps -p "$$,$1" -o pid= 2>/dev/null) || exit 1
+set -- "$1" $rows
+[ "$#" = 2 ] && [ "$2" = "$$" ] && [ "$1" != "$$" ] && echo gone"#;
+        self.sh(owner.on.as_deref(), check, &[&pid.to_string()], &Env::new(), 2.0)
+            .is_ok_and(|o| o.ok() && !o.truncated && o.stdout == b"gone\n")
+    }
+
+    fn terminal_removed(&mut self, m: &Machine, local: &str) -> bool {
+        self.call("terminal.get", json!({"terminal": pool::address_on(m, local)})).is_err_and(|e| e.kind == "not_found")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AfterExit {
+    Release,
+    /// A lane between shards or an install followed by a command.
+    Hold,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Phase {
+    /// No dispatch is permitted until the write to Starting succeeds.
+    Held,
+    Starting,
+    /// Always a local address on the destination core.
+    Running(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    parent: String,
+    kind: Kind,
+    owner: String,
+    pid: u32,
+    phase: Phase,
+    step: u32,
+    after: AfterExit,
+    since_ms: u64,
+}
+
+type Records = BTreeMap<String, Record>;
+
+fn decode(snapshot: &Snapshot) -> Result<Records> {
+    snapshot
+        .reservations()
+        .iter()
+        .map(|(op, value)| {
+            let r: Record =
+                serde_json::from_value(value.clone()).map_err(|_| Error::new("unsupported capacity reservation"))?;
+            if !is_id(op)
+                || !is_id(&r.parent)
+                || op == &r.parent
+                || !valid_name(&r.owner)
+                || r.pid == 0
+                || r.pid > i32::MAX as u32
+                || (!matches!(r.phase, Phase::Held) && r.step == 0)
+                || matches!(&r.phase, Phase::Running(address) if !valid_name(address))
+            {
+                fail!("invalid capacity reservation");
+            }
+            Ok((op.clone(), r))
+        })
+        .collect()
+}
+
+/// Re-evaluate the entire decision on a version conflict. A lost write
+/// reply is not a conflict and must not trigger a repeat or another start.
+fn edit<B: Monitor, T>(
+    hc: &mut B,
+    m: &Machine,
+    mut change: impl FnMut(&mut B, &Snapshot, &mut Records) -> Result<T>,
+) -> Result<T> {
+    for _ in 0..ATTEMPTS {
+        let snapshot = Snapshot::read(hc, m)?;
+        let mut records = decode(&snapshot)?;
+        let result = change(hc, &snapshot, &mut records)?;
+        let values = records.into_iter().map(|(op, r)| (op, json!(r))).collect();
+        if snapshot.reservations() == &values || snapshot.save_reservations(hc, m, values)? {
+            return Ok(result);
+        }
+    }
+    fail!("capacity keeps changing on {}. Try again", m.name)
+}
+
+/// Verify the alias again. Count one copy of each local terminal, even if a
+/// caller reaches this core by two names. An unavailable list is never idle.
+fn terminals<'a>(world: &'a World, m: &Machine) -> Result<Vec<&'a Value>> {
+    if !valid_name(&world.me.id) || !world.machines.iter().any(|peer| peer.on == m.on && peer.id == m.id && peer.reachable())
+    {
+        fail!("cannot confirm the connected core for {}", m.name);
+    }
+    let mut rows: BTreeMap<&str, &Value> = BTreeMap::new();
+    for t in &world.terminals {
+        let address = t["address"].as_str().ok_or("missing hc terminal address")?;
+        if world.machine_of(address).is_some_and(|peer| peer.id == m.id && peer.reachable()) {
+            let local = pool::split_address(address).1;
+            if !valid_name(local) || !t["state"].is_string() {
+                fail!("invalid hc terminal record");
+            }
+            if let Some(old) = rows.get(local) {
+                // A stale alias may still show an exit. Preserve any live
+                // owner. Inconsistent live labels cannot prove free space.
+                if pool::is_live(old) && pool::is_live(t) && old["labels"] != t["labels"] {
+                    fail!("conflicting terminal labels on {}", m.name);
+                }
+                if terminal_kind(old).is_some() || !pool::is_live(t) {
+                    continue;
+                }
+            }
+            rows.insert(local, t);
+        }
+    }
+    Ok(rows.into_values().collect())
+}
+
+fn matches_step(t: &Value, op: &str, step: u32) -> bool {
+    label(t, OPERATION) == Some(op)
+        && match label(t, STEP) {
+            Some(s) => s.parse() == Ok(step),
+            None => step == 1,
+        }
+}
+
+fn exited(t: &Value) -> bool {
+    match t["state"].as_str() {
+        Some("exited" | "finished") => true,
+        // hc can recover a kept terminal in place, including after a signal.
+        Some("live" | "lost" | "parked" | "recovering") | None => false,
+        _ => t["exit_code"].is_i64() || t["signal"].is_i64(),
+    }
+}
+
+impl Record {
+    fn matches(&self, t: &Value, op: &str) -> bool {
+        matches_step(t, op, self.step)
+            && match &self.phase {
+                Phase::Held => false,
+                Phase::Starting => true,
+                Phase::Running(local) => t["address"].as_str().is_some_and(|s| pool::split_address(s).1 == local),
+            }
+    }
+}
+
+fn count(policy: Option<&Policy>, records: &Records, rows: &[&Value]) -> Capacity {
+    let mut capacity = Capacity { policy: policy.cloned(), ..Capacity::default() };
+    let mut accounted = BTreeSet::new();
+    for t in rows {
+        let live = terminal_kind(t);
+        if let Some(kind) = live {
+            capacity.slots(kind).live += 1;
+        }
+        // A read-only view may see a confirmed exit before the next write.
+        let Some(op) = label(t, OPERATION) else { continue };
+        let Some(r) = records.get(op) else { continue };
+        if r.matches(t, op) && (live == Some(r.kind) || (r.after == AfterExit::Release && exited(t))) {
+            accounted.insert(op);
+        }
+    }
+    for (op, r) in records {
+        if !accounted.contains(op.as_str()) {
+            capacity.slots(r.kind).pending += 1;
+        }
+    }
+    capacity
+}
+
+/// Read-only display using a previously fetched world. Use refresh before
+/// ranking when abandoned reservations or newly finished jobs may make room.
+pub fn inspect(world: &World, m: &Machine, snapshot: &Snapshot) -> Result<Capacity> {
+    if snapshot.core_id() != m.id {
+        fail!("capacity snapshot belongs to a different core");
+    }
+    Ok(count(snapshot.policy(), &decode(snapshot)?, &terminals(world, m)?))
+}
+
+fn reconcile(hc: &mut impl Monitor, m: &Machine, world: &World, rows: &[&Value], records: &mut Records) {
+    let mut owners = BTreeMap::new();
+    records.retain(|op, r| {
+        let mut gone = |hc: &mut _| {
+            *owners.entry((r.owner.clone(), r.pid)).or_insert_with(|| {
+                world
+                    .machines
+                    .iter()
+                    .find(|peer| peer.id == r.owner && peer.reachable())
+                    .is_some_and(|peer| Monitor::process_gone(hc, peer, r.pid))
+            })
+        };
+        if r.phase == Phase::Held {
+            return !gone(hc);
+        }
+        let mut matching = rows.iter().copied().filter(|t| r.matches(t, op));
+        if let Some(t) = matching.clone().find(|t| terminal_kind(t) == Some(r.kind)) {
+            let address = t["address"].as_str().expect("checked terminal address");
+            r.phase = Phase::Running(pool::split_address(address).1.into());
+            return true;
+        }
+        // An empty list, an old deadline, or a dead caller alone cannot
+        // resolve a lost launch reply. Only check removal for a known address.
+        let ended = matching.any(exited) || matches!(&r.phase, Phase::Running(local) if hc.terminal_removed(m, local));
+        !ended || (r.after == AfterExit::Hold && !gone(hc))
+    });
+}
+
+/// Reconcile even while paused, full or opted out. Existing work drains.
+pub fn refresh(hc: &mut impl Monitor, m: &Machine) -> Result<Capacity> {
+    edit(hc, m, |hc, snapshot, records| {
+        let world = hc.world()?;
+        let rows = terminals(&world, m)?;
+        reconcile(hc, m, &world, &rows, records);
+        Ok(count(snapshot.policy(), records, &rows))
+    })
+}
+
+/// A single owner of one slot. Dropping this token cannot establish that a
+/// launch failed. Resolve it explicitly, or let a subsequent refresh recover.
+#[derive(Debug)]
+#[must_use]
+pub struct Permit {
+    core: String,
+    op: String,
+    record: Record,
+    released: bool,
+}
+
+/// Call before shipping. The operation must have its own ID, including
+/// a cold install alongside an agent. A command or lane reuses its job slot.
+pub fn reserve(hc: &mut impl Monitor, m: &Machine, job: &JobContext, mut request: Request<'_>) -> Result<Permit> {
+    job.validate()?;
+    let target = job.targets.get(&m.id).ok_or("destination outside this job's approved pool")?;
+    let kind = request.work.kind();
+    if kind == Kind::Agent && m.id != job.host_id {
+        fail!("agent must start on its selected host");
+    }
+    request.caller.validate()?;
+    request.caller = request.caller.narrow(target.limits);
+    edit(hc, m, |hc, snapshot, records| {
+        let world = hc.world()?;
+        let rows = terminals(&world, m)?;
+        // A context can only narrow the current host's approved helper
+        // list. Recheck it even if the destination won the previous race.
+        if m.id != job.host_id {
+            let host = world
+                .machines
+                .iter()
+                .find(|peer| peer.id == job.host_id && peer.reachable())
+                .ok_or("cannot confirm the agent host's helper policy")?;
+            if Snapshot::read(hc, host)?.policy().is_none_or(|p| !p.helpers.contains(&m.id)) {
+                fail!("agent host no longer approves this helper");
+            }
+        }
+        let op = &job.operation_id;
+        if records.contains_key(op) || rows.iter().any(|t| label(t, OPERATION) == Some(op)) {
+            fail!("operation already reserved or dispatched on {}", m.name);
+        }
+        reconcile(hc, m, &world, &rows, records);
+        count(snapshot.policy(), records, &rows).score(m, request)?;
+        let record = Record {
+            parent: job.parent_id.clone(),
+            kind,
+            owner: world.me.id,
+            pid: std::process::id(),
+            phase: Phase::Held,
+            step: 0,
+            after: AfterExit::Release,
+            since_ms: crate::state::now_ms(),
+        };
+        records.insert(op.clone(), record.clone());
+        Ok(Permit { core: m.id.clone(), op: op.clone(), record, released: false })
+    })
+}
+
+/// Evidence from the caller. A transport error or an empty list supplies
+/// neither of these. In that case leave the reservation for reconciliation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Confirmed {
+    NeverStarted,
+    Exited,
+}
+
+/// Callers may return the tree after a failed install only when they know
+/// the installer never started or has stopped. Keep uncertain trees leased.
+#[derive(Debug)]
+pub enum SetupFailure {
+    NeverStarted(Error),
+    Uncertain(Error),
+    Exited(Error),
+}
+
+impl From<Error> for SetupFailure {
+    fn from(error: Error) -> Self {
+        Self::NeverStarted(error)
+    }
+}
+
+impl Permit {
+    /// Only a cold agent install needs another slot. A command or test
+    /// lane already holds its compute slot throughout preparation.
+    pub fn setup(
+        &mut self,
+        hc: &mut Hc,
+        m: &Machine,
+        job: &JobContext,
+        request: Request<'_>,
+        install: &Install<'_>,
+    ) -> std::result::Result<Setup, SetupFailure> {
+        job.validate()?;
+        if self.released
+            || self.core != m.id
+            || self.op != job.operation_id
+            || self.record.parent != job.parent_id
+            || self.record.phase != Phase::Held
+            || job.repo.as_ref().is_none_or(|repo| repo.key != install.key)
+        {
+            return Err(Error::new("setup needs the job's reserved destination and repository").into());
+        }
+        if install.warm(hc, m)? {
+            return Ok(Setup::Warm);
+        }
+        let mut argv = install.argv(m, false)?;
+        argv[0] = "/bin/sh".into(); // An hc template named sh must not intercept setup.
+        let mut separate;
+        let (slot, after) = match self.record.kind {
+            Kind::Agent => {
+                let compute = Request { work: crate::policy::Work::Compute, ..request };
+                separate = reserve(hc, m, &job.next_operation()?, compute)?;
+                (&mut separate, AfterExit::Release)
+            }
+            Kind::Job => (self, AfterExit::Hold),
+        };
+        let mut labels = json!({JOB: format!("setup-{}", slot.op), KIND: "install"});
+        if let Err(e) = slot.dispatch(hc, m, &mut labels, after) {
+            if after == AfterExit::Release {
+                let _ = slot.cancel(hc, m);
+            }
+            return Err(e.into());
+        }
+        let (address, t) = slot.run_install(hc, m, argv, labels, install.env).map_err(SetupFailure::Uncertain)?;
+        slot.finish(hc, m, Confirmed::Exited).map_err(SetupFailure::Exited)?;
+        let _ = hc.call("terminal.rm", json!({"terminal":address}));
+        if t["exit_code"] != 0 {
+            return Err(SetupFailure::Exited(Error::new(format!(
+                "dependency setup failed on {}. Check the dependencies and setup command there",
+                m.name
+            ))));
+        }
+        Ok(Setup::Ran)
+    }
+
+    fn run_install(
+        &mut self,
+        hc: &mut Hc,
+        m: &Machine,
+        argv: Vec<String>,
+        labels: Value,
+        env: &Env,
+    ) -> Result<(String, Value)> {
+        // A terminal leaves evidence of completion even if the caller dies.
+        // The script still runs the installer with empty stdin and only the
+        // destination's HOME and PATH. Never include its output in errors.
+        let env = crate::transfer::remote_env(env);
+        let mut params = json!({"argv":argv, "labels":labels, "env":env, "no_notify":true, "keep":false});
+        if let Some(on) = &m.on {
+            params["on"] = on.as_str().into();
+        }
+        let unknown = || Error::new(format!("dependency setup outcome unknown on {}. The slot stays reserved", m.name));
+        let reply = hc.call("terminal.run", params).ok();
+        let address = match reply.as_ref().and_then(|r| r["address"].as_str()).filter(|s| !s.is_empty()) {
+            Some(address) => address.to_string(),
+            None => self
+                .find(hc, m)
+                .map_err(|_| unknown())?
+                .and_then(|t| t["address"].as_str().map(str::to_owned))
+                .ok_or_else(unknown)?,
+        };
+        let local = pool::split_address(&address).1;
+        if !valid_name(local) {
+            return Err(unknown());
+        }
+        let address = pool::address_on(m, local);
+        // A fast exit may already have been reconciled. Always check the
+        // terminal itself and never repeat terminal.run.
+        let _ = self.started(hc, m, &address);
+        let wait = hc.call("terminal.wait", json!({"terminal":address, "timeout":600.0}));
+        let get = |hc: &mut Hc| -> Result<Value> {
+            let t = hc.call("terminal.get", json!({"terminal":address})).map_err(|_| unknown())?;
+            if !matches_step(&t, &self.op, self.record.step) {
+                return Err(unknown());
+            }
+            Ok(t)
+        };
+        let mut t = get(hc)?;
+        if pool::is_live(&t) && wait.is_ok_and(|r| r["reason"] == "timeout") {
+            let _ = hc.call("terminal.kill", json!({"terminal":address}));
+            t = get(hc)?;
+        }
+        if !exited(&t) {
+            return Err(unknown());
+        }
+        Ok((address, t))
+    }
+
+    /// Compare the owner and step as well as the document version. A
+    /// simultaneous refresh can have seen our terminal before we got its ID.
+    fn change(&mut self, hc: &mut impl Monitor, m: &Machine, next: Option<Record>, proof: Option<Confirmed>) -> Result<()> {
+        if m.id != self.core {
+            fail!("reservation belongs to a different core");
+        }
+        if self.released {
+            fail!("reservation already released");
+        }
+        let result = edit(hc, m, |_, _, records| {
+            let Some(r) = records.get(&self.op) else {
+                if next.is_none() {
+                    return Ok(()); // A concurrent refresh already saw the exit.
+                }
+                fail!("reservation no longer held");
+            };
+            let mut observed = self.record.clone();
+            if observed.phase == Phase::Starting
+                && matches!(r.phase, Phase::Running(_))
+                && (proof == Some(Confirmed::Exited) || next.as_ref() == Some(r))
+            {
+                observed.phase = r.phase.clone();
+            }
+            if &observed != r {
+                fail!("reservation owner or step changed");
+            }
+            if let Some(record) = &next {
+                records.insert(self.op.clone(), record.clone());
+            } else {
+                records.remove(&self.op);
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            // Before sending anything, a lost CAS reply can be resolved
+            // by reading back this owner's exact start intent. We never
+            // use this to repeat a terminal.run.
+            if !matches!(&next, Some(Record { phase: Phase::Starting, .. }))
+                || Snapshot::read(hc, m).and_then(|s| decode(&s))?.get(&self.op) != next.as_ref()
+            {
+                return Err(e);
+            }
+        }
+        if let Some(record) = next {
+            self.record = record;
+        } else {
+            self.released = true;
+        }
+        Ok(())
+    }
+
+    /// Cancel preparation before any start, including between shards.
+    pub fn cancel(&mut self, hc: &mut impl Monitor, m: &Machine) -> Result<()> {
+        if self.record.phase != Phase::Held {
+            fail!("cannot cancel a possible start without confirmation");
+        }
+        self.change(hc, m, None, None)
+    }
+
+    /// Call immediately before dispatch. Preserve job, kind, tree, base and
+    /// run labels. Supply an empty object for a synchronous machine.exec.
+    pub fn dispatch(&mut self, hc: &mut impl Monitor, m: &Machine, labels: &mut Value, after: AfterExit) -> Result<()> {
+        if self.record.phase != Phase::Held {
+            fail!("operation already dispatched");
+        }
+        if !labels.is_object()
+            || (labels.get(JOB).is_some() && (labels[KIND] == "agent") != (self.record.kind == Kind::Agent))
+        {
+            fail!("invalid terminal labels for this slot");
+        }
+        let step = self.record.step.checked_add(1).ok_or("too many steps in this lane")?;
+        let next = Record { phase: Phase::Starting, after, step, ..self.record.clone() };
+        self.change(hc, m, Some(next), None)?;
+        labels[OPERATION] = self.op.clone().into();
+        labels[PARENT] = self.record.parent.clone().into();
+        labels[STEP] = step.to_string().into();
+        Ok(())
+    }
+
+    /// Keep the address even if the terminal is removed before the next
+    /// refresh. A failure here never licenses a second launch.
+    pub fn started(&mut self, hc: &mut impl Monitor, m: &Machine, address: &str) -> Result<()> {
+        let (alias, local) = pool::split_address(address);
+        if self.record.phase != Phase::Starting || !valid_name(local) || (address.contains('/') && alias != m.name) {
+            fail!("unexpected terminal for this reservation");
+        }
+        let next = Record { phase: Phase::Running(local.into()), ..self.record.clone() };
+        self.change(hc, m, Some(next), None)
+    }
+
+    /// After a lost reply look for exactly this dispatch, including a fast
+    /// exit. None is inconclusive, never proof that the launch failed.
+    pub fn find(&self, hc: &mut impl Monitor, m: &Machine) -> Result<Option<Value>> {
+        if self.core != m.id || self.record.phase == Phase::Held {
+            fail!("no dispatch on this core");
+        }
+        let world = hc.world()?;
+        let mut found = terminals(&world, m)?.into_iter().filter(|t| matches_step(t, &self.op, self.record.step));
+        let result = found.next().cloned();
+        if found.next().is_some() {
+            fail!("multiple terminals for one dispatch");
+        }
+        Ok(result)
+    }
+
+    /// Only after an authoritative non-start or confirmed exit (including
+    /// a failed install). Keep the slot in place between steps of one lane.
+    pub fn finish(&mut self, hc: &mut impl Monitor, m: &Machine, proof: Confirmed) -> Result<()> {
+        if self.record.phase == Phase::Held {
+            fail!("no start to finish");
+        }
+        if (proof == Confirmed::NeverStarted && self.record.phase != Phase::Starting)
+            || self.find(hc, m)?.is_some_and(|t| proof == Confirmed::NeverStarted || !exited(&t))
+        {
+            fail!("terminal contradicts the reported outcome");
+        }
+        let next = (proof == Confirmed::Exited && self.record.after == AfterExit::Hold)
+            .then(|| Record { phase: Phase::Held, ..self.record.clone() });
+        self.change(hc, m, next, Some(proof))
+    }
+}

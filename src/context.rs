@@ -191,8 +191,7 @@ impl JobContext {
         Ok(Self { operation_id: new_id()?, ..self.clone() })
     }
 
-    fn validate(&self) -> Result<()> {
-        let is_id = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.schema != SCHEMA
             || !is_id(&self.parent_id)
             || !is_id(&self.operation_id)
@@ -224,4 +223,8 @@ impl JobContext {
         job.validate()?;
         Ok(job)
     }
+}
+
+pub(crate) fn is_id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }

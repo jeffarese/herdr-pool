@@ -80,10 +80,20 @@ pub struct Policy {
     pub limits: Limits,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Work<'a> {
     Agent(&'a str),
     /// A check, command, test lane or dependency install.
     Compute,
+}
+
+impl Work<'_> {
+    pub fn kind(self) -> Kind {
+        match self {
+            Self::Agent(_) => Kind::Agent,
+            Self::Compute => Kind::Job,
+        }
+    }
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -207,6 +217,10 @@ impl Snapshot {
 
     pub fn policy(&self) -> Option<&Policy> {
         self.doc.policy.as_ref()
+    }
+
+    pub fn core_id(&self) -> &str {
+        &self.doc.core_id
     }
 
     pub fn reservations(&self) -> &Reservations {
