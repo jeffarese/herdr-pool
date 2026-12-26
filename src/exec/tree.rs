@@ -1,7 +1,7 @@
 //! A warm tree is a cache, never a promise. Only a fresh lease lets a
 //! check reset it. The lease outlasts compute while results are in flight.
 use super::admit::Snapshot;
-use super::{reconnect, streams, Call, Project};
+use super::{reconnect, result, streams, Call, Project};
 use crate::activity::Reason;
 use crate::error::Result;
 use crate::hc::{Env, Hc};
@@ -17,22 +17,22 @@ pub(super) struct Tree<'a> {
     pub name: String,
     pub slot: u32,
     pub env: Env,
-    outputs: bool,
+    pub outputs: result::Files,
     staged: bool,
     checkout_uncertain: bool,
 }
 
 impl<'a> Tree<'a> {
-    pub fn new(m: &'a Machine, key: &'a str, op: &'a str, snapshot: &'a Snapshot) -> Self {
+    pub fn new(m: &'a Machine, key: &'a str, op: &'a str, sha: &'a str) -> Self {
         Self {
             m,
             key,
             op,
-            sha: &snapshot.sha,
+            sha,
             name: format!("check-{op}"),
             slot: 0,
             env: Env::new(),
-            outputs: snapshot.outputs,
+            outputs: result::Files::new(),
             staged: false,
             checkout_uncertain: false,
         }
@@ -45,10 +45,12 @@ impl<'a> Tree<'a> {
             && l.parent.as_ref() == Some(&call.job.parent_id)
             && l.base == self.sha
             && l.by == call.job.host_id
-            && l.check.as_ref().is_some_and(|c| c.pid == std::process::id() && c.root == self.m.root())
+            && l.check.as_ref().is_some_and(|c| {
+                c.pid == std::process::id() && c.root == self.m.root() && !c.pending && c.artifacts == self.outputs
+            })
     }
 
-    fn verify(&self, hc: &mut Hc, call: &Call) -> Result<()> {
+    pub(super) fn verify(&self, hc: &mut Hc, call: &Call) -> Result<()> {
         let (doc, _) = sync::leases(hc, self.m)?;
         if !doc.held(self.key, self.slot).is_some_and(|l| self.owns(l, call)) {
             fail!("lost check tree");
@@ -78,7 +80,9 @@ impl<'a> Tree<'a> {
             check: Some(CheckLease {
                 pid: std::process::id(),
                 root: m.root().into(),
-                outputs: self.outputs,
+                outputs: false,
+                artifacts: result::Files::new(),
+                recovering: None,
                 pending: false,
                 checkout_until: None,
             }),
@@ -146,6 +150,16 @@ impl<'a> Tree<'a> {
                 Reason::MissingTool
             }
         })?;
+        if !snap.outputs.is_empty() {
+            self.outputs = self.before(hc, &snap.outputs).map_err(|_| failure)?;
+            sync::update(hc, m, self.key, self.slot, &self.name, |l| {
+                if let Some(check) = &mut l.check {
+                    check.outputs = true;
+                    check.artifacts = self.outputs.clone();
+                }
+            })
+            .map_err(|_| failure)?;
+        }
         call.revalidate(project)?;
         if call.snapshot(project)? != *snap {
             return Err(Reason::SnapshotChanged);
@@ -158,31 +172,6 @@ impl<'a> Tree<'a> {
         sync::update(hc, self.m, self.key, self.slot, &self.name, |l| l.terminal = Some(local.into()))
     }
 
-    /// Keep a changed tree intact for collection. A transport failure
-    /// checking for changes is never evidence that a result is empty.
-    pub fn collect(&self, call: &Call) -> bool {
-        let same = || -> Result<bool> {
-            let mut hc = Hc::with_timeout(std::time::Duration::from_secs(30))?;
-            self.verify(&mut hc, call)?;
-            let result = sync::bring_back(
-                &mut hc, self.m, None, self.key, self.slot, &self.name, self.sha, "", false, &self.env,
-            )?;
-            Ok(matches!(result, sync::Outcome::Same))
-        };
-        let pending = self.outputs || !same().unwrap_or(false);
-        if pending {
-            let _ = reconnect().and_then(|mut hc| {
-                sync::update(&mut hc, self.m, self.key, self.slot, &self.name, |l| {
-                    if let Some(check) = &mut l.check {
-                        check.pending = true;
-                    }
-                })
-            });
-        }
-        self.cleanup(pending);
-        pending
-    }
-
     pub fn cleanup(&self, pending: bool) {
         if self.slot == 0 || self.checkout_uncertain {
             return;
@@ -193,11 +182,14 @@ impl<'a> Tree<'a> {
             let _ = clean().or_else(|_| clean());
         }
         if !pending {
+            let release = || reconnect().and_then(|mut hc| sync::release(&mut hc, m, self.key, self.slot, &self.name));
+            if release().or_else(|_| release()).is_err() {
+                // Keep the refs usable until the lease release is known.
+                return;
+            }
             let finish =
                 || reconnect().and_then(|mut hc| sync::finish_transfer(&mut hc, m, self.key, &self.name, &self.env));
             let _ = finish().or_else(|_| finish());
-            let release = || reconnect().and_then(|mut hc| sync::release(&mut hc, m, self.key, self.slot, &self.name));
-            let _ = release().or_else(|_| release());
         }
     }
 }

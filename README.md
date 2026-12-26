@@ -241,6 +241,7 @@ there: their session logs (`~/.claude/projects/<tree>`) stay unless you add
 | `status` | Machine roles, CPU, free memory, live and reserved slots, and current work |
 | `run <prog> [task]` | Start an agent, template or command where there is room (`--on`, `--needs`, `--count N`, `--here`, `--wait-slot`) |
 | `exec -- <cmd> [args...]` | [Run a check](docs/sharing.md#running-a-check) from a shared agent tree with the current edits and working directory |
+| `results [operation]` | [Recover a check](docs/sharing.md#returning-check-results) that couldn't return its changes safely |
 | `ls` | Jobs, trees and addresses, with [activity under each shared agent](docs/sharing.md#following-a-job) |
 | `wait [job...]` | Until they stop working (`--any`, `--tail N`). Inside hc, `hc wait --children` does this |
 | `diff <job>` / `cat <job> <path>` | Its changes so far, or a file from its tree |

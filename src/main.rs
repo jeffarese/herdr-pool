@@ -65,6 +65,7 @@ const GROUPS: &[(&str, &[Command])] = &[
         "Bring it back",
         &[
             ("pull", "<job>", "its work as branch pool/<job> (--apply: into your tree)"),
+            ("results", "[operation]", "list held check results or save one as a patch"),
             ("rm", "<job...>", "end it and give its tree back"),
             ("gc", "", "clean up finished work"),
         ],
@@ -156,6 +157,7 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
         "status" | "st" => fleet::status(rest),
         "run" => jobs::run(rest),
         "exec" => exec::command(rest),
+        "results" => exec::results(rest),
         "ls" | "list" => jobs::ls(rest),
         "wait" => jobs::wait(rest),
         "diff" => jobs::diff(rest),

@@ -19,6 +19,12 @@ SCRIPT = Path(__file__).resolve()
 
 
 def rpc(method, args):
+    if method == "machine.exec" and "hp_find_python" in args["argv"][2] and pool.snapshot().get("stub"):
+        # Model a Mac whose login PATH resolves to the system Python
+        # launcher, including on a later manual recovery request.
+        tools = str(pool.root / "stub")
+        args["argv"][2] = args["argv"][2].replace("/usr/bin/python3", tools + "/python3")
+        args["env"]["PATH"] = tools + ":" + pool.TOOLS
     if method == "terminal.run" and args["labels"].get(pool.KIND) == "check":
         assert os.environ["CORE"] == "studio" and args["on"] == "workhorse"
         assert set(args["env"]) <= {"PATH"} and args["caller"].startswith("t")
@@ -52,7 +58,12 @@ def rpc(method, args):
                 lose = s.pop("drop_read", False) or s.get("disconnect") == argv[7]
             if lose:
                 sys.exit(0)
-        if 'job=$4 base=$5 mode=$6' in argv[2] and argv[7].startswith("check-"):
+        if 'root, job, offset, count =' in argv[2] and argv[6] != "clean":
+            with pool.state() as s:
+                s.setdefault("ranges", []).append([int(argv[6]), int(argv[7])])
+                if int(argv[6]) and s.pop("partial", False):
+                    return {"code": 0, "stdout": "YQ==", "stderr": ""}
+        if 'job=$4 base=$5 mode=$6' in argv[2] and argv[7].startswith("check-") and argv[9] == "patch":
             with pool.state() as s:
                 assert argv[7][6:] not in pool.reservations(s, "mini")
                 hold = s.pop("collect", False)
@@ -181,6 +192,7 @@ def idle(host, pending=0):
     assert len(leases) == pending and all(l["check"]["pending"] for l in leases), leases
     assert not list((host.build / "tmp").glob("check-*"))
     assert not list((host.build / "tmp").glob("*.bundle"))
+    assert not list((host.build / "tmp").glob("result-*.patch"))
     assert not list(host.agent.glob("check-*")) and pool.MARKER not in json.dumps(s)
 
 
@@ -248,22 +260,34 @@ def concurrent(host):
     assert sorted(files) == [0, 1]
     host.allow[1].set()
     out, err = finish(children[1])
-    assert out == b"1\n" and b"results pending on workhorse" in err, (out, err)
+    assert out == b"1\n" and not err, (out, err)
     assert len(pool.reservations(pool.snapshot(), "mini")) == 1
-    assert slots(host)[files[1]]["check"]["pending"] and not slots(host)[files[0]]["check"]["pending"]
+    assert slots(host)[files[1]] is None and not slots(host)[files[0]]["check"]["pending"]
+    assert (host.agent / "artifact").read_text() == "1\n"
     host.allow[0].set()
-    out, err = finish(children[0])
-    assert out == b"0\n" and b"results pending on workhorse" in err
-    assert all(r["reason"] == "result_pending" and r["outcome"] == {"exit": 0} for r in entries(host))
-    idle(host, 2)
+    out, err = finish(children[0], 1)
+    op = held[files[0]]["operation"]
+    assert out == b"0\n" and b"check passed" in err and b"kept on workhorse" in err
+    assert ("herdr-pool results " + op).encode() in err, err
+    assert sum(r["reason"] == "result_pending" for r in entries(host)) == 1
+    assert all(r["outcome"] == {"exit": 0} for r in entries(host))
+    idle(host, 1)
     msg = pool.cli("gc", "--force", "--purge", tree=True)
     assert "pending check results" in msg and "gc --force" not in msg, msg
     msg = pool.cli("repos", "rm", "--on", "mini", "--force", tree=True, expected=1)
     assert "pending check results" in msg and "--force drops" not in msg, msg
-    idle(host, 2)
-    for i, slot in files.items():
-        assert (host.trees / slot / "artifact").read_text() == str(i) + "\n"
-    print("ok  two simultaneous operations, distinct leased trees through collection, independent cleanup")
+    idle(host, 1)
+    assert (host.trees / files[0] / "artifact").read_text() == "0\n"
+    assert (host.agent / "artifact").read_text() == "1\n"
+    assert op in pool.cli("results", tree=True)
+    assert "Saved patch" in pool.cli("results", op, tree=True)
+    patch = pool.root / "results" / (op + ".patch")
+    assert b"+0\n" in patch.read_bytes() and patch.stat().st_mode & 0o077 == 0
+    assert "Already saved" in pool.cli("results", op, tree=True)
+    assert (host.agent / "artifact").read_text() == "1\n"
+    assert any(r["reason"] == "result_saved" for r in entries(host))
+    idle(host)
+    print("ok  simultaneous operations with separate leases, first return wins, protected conflict recovered once by ID")
 
 
 def deadline(host):
@@ -561,9 +585,10 @@ def collection(host):
     assert len(checks()) == 2 and slots(host)["2"] is None
     host.allow[2].set()
     out, err = finish(child, 4)
-    assert not out and b"results pending" in err and b"check on workhorse exited with code 4" in err, err
+    assert not out and err == b"herdr-pool: check on workhorse exited with code 4\n", err
     assert (host.trees / "1/change").read_text() == "draft\n"
-    idle(host, 1)
+    assert (host.agent / "change").read_text() == "draft\n"
+    idle(host)
     # gc may see a finished terminal before the owner can read its exit.
     with pool.state() as s:
         s["hold_exit"] = True
@@ -574,8 +599,8 @@ def collection(host):
     assert address in pool.snapshot()["terminals"] and not pool.reservations(pool.snapshot(), "mini")
     host.allow[1].set()
     assert finish(late) == (b"current\n", b"")
-    idle(host, 1)
-    print("ok  compute freed on exit, separate tree during collection, failing work retained, gc preserves exit evidence")
+    idle(host)
+    print("ok  compute freed on exit, separate tree during collection, failing work returned, gc preserves exit evidence")
 
 
 def revalidation(host):
@@ -604,7 +629,8 @@ def fixture(binary, scenario):
         try:
             scenarios = (streams, concurrent, deadline, cancel, faults, installer, aged, revalidation,
                          native, long_run, watchdog, watchdog_real, disconnect, collection, fidelity)
-            next(case for case in scenarios if case.__name__ == scenario)(host)
+            case = scenario if callable(scenario) else next(case for case in scenarios if case.__name__ == scenario)
+            case(host)
         finally:
             for gate in host.allow:
                 gate.set()

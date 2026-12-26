@@ -1278,7 +1278,7 @@ pub fn gc(argv: &[String]) -> Result<i32> {
         s.clear();
         println!("{msg}");
         if !pending.is_empty() {
-            println!("kept pending check results for {}", pending.join(", "));
+            println!("kept pending check results for {}. Recover with herdr-pool results", pending.join(", "));
         }
         if !kept.is_empty() {
             println!("kept, with unpulled work: {} (herdr-pool pull <job>, or gc --force)", kept.join(", "));
@@ -1296,7 +1296,7 @@ pub fn gc(argv: &[String]) -> Result<i32> {
     }
     println!("{} {}", ui::good(g.ok), capitalised(&parts.join(&format!(" {} ", g.sep))));
     if !pending.is_empty() {
-        println!("{} Kept pending check results for {}", ui::warn(g.warn), pending.join(", "));
+        println!("{} Kept pending check results for {}. Recover with herdr-pool results", ui::warn(g.warn), pending.join(", "));
     }
     if !kept.is_empty() {
         println!("{} Kept, with work you haven't pulled: {}", ui::warn(g.warn), kept.join(", "));
@@ -1403,6 +1403,15 @@ pub fn give_back(
             || !matches!(sync::bring_back(hc, m, None, key, slot, &job, &l.base, "", false, env), Ok(Outcome::Same));
         crate::exec::reconcile(hc, world, m, l, pending);
         if pending {
+            // A client may have disappeared after the terminal exited but
+            // before it could advertise the operation for manual recovery.
+            if !check.pending {
+                let _ = sync::update(hc, m, key, slot, &job, |l| {
+                    if let Some(check) = &mut l.check {
+                        check.pending = true;
+                    }
+                });
+            }
             return GaveBack::Pending(job);
         }
     } else if !matches!(l.kind.as_str(), "shard" | "preparation" | "cleanup") && !force {

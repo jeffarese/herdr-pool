@@ -3,10 +3,13 @@
 mod admit;
 mod local;
 mod remote;
+mod result;
 mod streams;
 mod tree;
 
 pub(crate) use remote::reconcile;
+pub(crate) use result::build;
+pub(crate) use result::command as results;
 pub(crate) use streams::clean as clean_spool;
 
 use crate::activity::{Entry, Kind, Outcome, Reason, State};
@@ -30,7 +33,11 @@ const HELP: &str = "herdr-pool exec -- <command> [args...]
 Run an approved check from a shared agent's pool tree. The check sees
 your current edits and working directory. It uses a compatible helper
 when ready, then the agent host if it has compute capacity. Interactive
-commands and piped input stay in the current shell environment.";
+commands and piped input stay in the current shell environment.
+
+Checks return source edits even on failure. Declare exact build files in
+.herdr-pool.shared.toml. If the agent edited the tree in the meantime,
+use herdr-pool results to recover the changes separately.";
 
 #[derive(Debug)]
 pub(crate) enum Failure {

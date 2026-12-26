@@ -541,7 +541,7 @@ fn delete_on(hc: &mut Hc, world: &World, m: &Machine, key: &str, force: bool, lo
         match jobs::give_back(hc, world, m, key, slot, l, force, false, &env, here) {
             GaveBack::Freed(job) => freed.push(job),
             GaveBack::Busy(job) if l.check.is_some() => holds.push(format!("{job} may still be running or collecting results")),
-            GaveBack::Pending(job) => holds.push(format!("{job} has pending check results")),
+            GaveBack::Pending(job) => holds.push(format!("{job} has pending check results. Recover with herdr-pool results")),
             GaveBack::Busy(job) => holds.push(format!("{job} is still at work there (herdr-pool rm {job} ends it)")),
             GaveBack::Kept(job) => holds.push(format!("{job} has work you haven't pulled (herdr-pool pull {job}, or --force drops it)")),
             GaveBack::Unsure(job, why) => holds.push(format!("{job}: couldn't tell whether its work was pulled ({why}); --force drops it")),

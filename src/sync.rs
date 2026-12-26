@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 pub const DOC: &str = "herdr-pool";
 
 /// Raw bytes per call: hc takes up to 8 MB in one exec's input or output.
-const CHUNK_MB: usize = 6;
+pub(crate) const CHUNK_MB: usize = 6;
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Doc {
@@ -60,6 +60,13 @@ pub struct CheckLease {
     pub root: String,
     pub outputs: bool,
     pub pending: bool,
+    /// Exact declarations and the helper's pre-command file fingerprints.
+    /// Recovery must never take new permissions from the command's edits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub artifacts: BTreeMap<String, String>,
+    /// Only one recovery may read or release a pending operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovering: Option<(String, u32)>,
     /// While a checkout RPC may be mutating this slot, gc also observes
     /// its own timeout after the client exits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,7 +104,7 @@ pub fn leases(hc: &mut Hc, m: &Machine) -> Result<(Doc, u64)> {
 }
 
 /// Changes the lease document, retrying when someone else changed it first.
-fn edit<T>(hc: &mut Hc, m: &Machine, mut change: impl FnMut(&mut Doc) -> Result<T>) -> Result<T> {
+pub(crate) fn edit<T>(hc: &mut Hc, m: &Machine, mut change: impl FnMut(&mut Doc) -> Result<T>) -> Result<T> {
     for _ in 0..30 {
         let (mut doc, version) = leases(hc, m)?;
         let before = serde_json::to_value(&doc).expect("lease document serializes");
@@ -375,7 +382,14 @@ echo ran
 
 /// The tree's work as one commit on top of what the job committed:
 /// `same`, `changed`, or ready to fetch (`path` here, `bundle` from afar).
-const RESULT: &str = r#"slot=$3 job=$4 base=$5 mode=$6
+const RESULT: &str = concat!(include_str!("readiness/python.sh"), r#"
+slot=$3 job=$4 base=$5 mode=$6
+if [ "$mode" = patch ] || [ "$mode" = before ]; then
+  # A helper check must never touch a real index or include unrelated
+  # commits, an ignored cache or an ambient Git identity in its result.
+  hp_find_python || exit 1
+  exec /usr/bin/env -i HOME="$HOME" PATH="$PATH" "$hp_python" -I -S -c "$7" "$mode" "$root" "$key" "$slot" "$job" "$base" "$8"
+fi
 cd "$root/trees/$key/$slot"
 i=$(mktemp)
 cp "$(git rev-parse --git-path index)" "$i" 2>/dev/null || :
@@ -400,7 +414,7 @@ mkdir -p "$root/tmp"
 b="$root/tmp/$job.result.bundle"
 git bundle create -q "$b" "refs/herdr-pool/result/$job" "^$base"
 echo "bundle $res $(wc -c < "$b" | tr -d ' ') $b"
-"#;
+"#);
 
 const CHUNK: &str = r#"dd if="$1" bs=1048576 skip="$2" count="$3" 2>/dev/null"#;
 
@@ -725,9 +739,26 @@ pub(crate) fn setup_plan(
 pub(crate) fn finish_transfer(hc: &mut Hc, m: &Machine, key: &str, job: &str, env: &Env) -> Result<()> {
     let cleanup = r#"job=$3
 rm -f "$root/tmp/$job.bundle"
-if [ -d "$mirror" ]; then git -C "$mirror" update-ref -d "refs/herdr-pool/$job"; fi
+case $job in
+  check-*) if [ ! -L "$root/tmp" ]; then rm -f "$root/tmp/result-$job.patch"; fi ;;
+esac
+if [ -d "$mirror" ]; then
+  git -C "$mirror" update-ref -d "refs/herdr-pool/$job"
+  case $job in check-*) git -C "$mirror" update-ref -d "refs/herdr-pool/result/$job" ;; esac
+fi
 "#;
     run(hc, m, cleanup, &[m.root(), key, job], env, 2.0).map(|_| ())
+}
+
+/// Use the same lease paths and result entry point as pull. The helper
+/// emits a self-contained binary diff so even a lost host mirror cannot
+/// make a pending check depend on another copy of its dispatch commit.
+pub(crate) fn check_result(hc: &mut Hc, m: &Machine, args: &[&str], env: &Env) -> Result<String> {
+    let out = hc.sh(m.on.as_deref(), &script(RESULT), args, env, 120.0)?;
+    if !out.ok() || out.truncated {
+        fail!("couldn't prepare check results");
+    }
+    Ok(out.text())
 }
 
 /// The dependency install a tree needs, from the lockfile at its root.
