@@ -17,6 +17,7 @@ mod hc;
 mod jobs;
 mod onboard;
 mod out;
+mod panel;
 mod pool;
 mod repos;
 mod shards;
@@ -61,6 +62,7 @@ const GROUPS: &[(&str, &[Command])] = &[
         "Machines",
         &[
             ("init", "", "set the pool up: find machines, install hc, check them"),
+            ("config", "", "see where work goes and edit pool settings"),
             ("status", "", "every machine: room, CPU, memory"),
             ("add", "[ssh-target]", "add a machine (no target: pick from those found)"),
             ("doctor", "[--fix]", "check every machine, and put right what can be"),
@@ -136,6 +138,7 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
     };
     match cmd {
         "init" => onboard::init(rest),
+        "config" => panel::config(rest),
         "status" | "st" => fleet::status(rest),
         "run" => jobs::run(rest),
         "exec" => exec::exec(rest),

@@ -8,7 +8,9 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Deserialize, Default)]
+pub mod edit;
+
+#[derive(Deserialize, Default, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub defaults: Defaults,
@@ -18,7 +20,7 @@ pub struct Config {
     pub repo: BTreeMap<String, RepoConf>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct Defaults {
     /// Agents a machine takes at once (yours started by hand count when working).
@@ -132,40 +134,9 @@ impl Config {
     }
 }
 
-/// A starting config for `herdr-pool add`: appends a machine's section unless
-/// one is there.
+/// Add an initial section only when the machine has none.
 pub fn add_machine(name: &str, max_agents: Option<u32>, max_jobs: Option<u32>, tags: &[String]) -> Result<bool> {
-    let path = path();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    if parse(&text)?.machine.contains_key(name) {
-        return Ok(false);
-    }
-    let mut section = format!("\n[machine.{}]\n", toml_key(name));
-    if let Some(n) = max_agents {
-        section += &format!("max_agents = {n}\n");
-    }
-    if let Some(n) = max_jobs {
-        section += &format!("max_jobs = {n}\n");
-    }
-    if !tags.is_empty() {
-        let tags: Vec<String> = tags.iter().map(|t| format!("{t:?}")).collect();
-        section += &format!("tags = [{}]\n", tags.join(", "));
-    }
-    let mut text = if text.is_empty() { STARTER.to_string() } else { text };
-    text.push_str(&section);
-    parse(&text)?; // never write a file we can't read back
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(&path, text)?;
-    Ok(true)
-}
-
-fn toml_key(name: &str) -> String {
-    match name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        true => name.into(),
-        false => format!("{name:?}"),
-    }
+    edit::Draft::open(path())?.add(name, max_agents, max_jobs, tags)
 }
 
 const STARTER: &str = "# herdr-pool: see `herdr-pool help config`. Machines come from `hc machine ls`;
@@ -176,11 +147,15 @@ max_agents = 8   # agents a machine takes at once
 max_jobs = 2     # commands and test shards at once (they use its CPUs)
 ";
 
-pub const HELP: &str = "~/.config/herdr-pool/config.toml (all optional):
+pub const HELP: &str = "Use herdr-pool config to preview and edit settings. For a read-only snapshot,
+use herdr-pool config --plain or herdr-pool config --json.
+
+~/.config/herdr-pool/config.toml (all optional)
+HERDR_POOL_CONFIG overrides the file, XDG_CONFIG_HOME the config directory.
 
   [defaults]
   max_agents = 8          agents a machine takes at once
-  max_jobs = 2            commands and test shards at once
+  max_jobs = 2            commands and test shards at once (zero blocks even pinned jobs)
   local = true            this machine is part of the pool
   agents = [\"claude\", \"codex\", ...]   programs that are agents
   tail = 30               lines shown from a failed shard
@@ -190,8 +165,8 @@ pub const HELP: &str = "~/.config/herdr-pool/config.toml (all optional):
   max_agents = 12
   max_jobs = 4
   tags = [\"big\"]          run --needs big / test --needs big
-  weight = 1.5            above 1 favours it
-  disabled = true         only with --on
+  weight = 1.5            above 1 favours it, below 1 spares it, must be positive
+  disabled = true         manual placement only (--on or --here)
   root = \"~/.herdr-pool\"  where its trees live
 
   [repo.\"org/repo\"]       by origin path or folder name; also .herdr-pool.toml in the repo

@@ -27,6 +27,7 @@ pub struct Me {
     pub version: String,
 }
 
+#[derive(Clone, Default)]
 pub struct Machine {
     /// `local`, or what hc calls it (`studio` in `studio/t7`).
     pub name: String,
@@ -336,7 +337,7 @@ fn probe(on: Option<&str>) -> Option<Load> {
     load(&mut hc, on, 15.0)
 }
 
-fn load(hc: &mut Hc, on: Option<&str>, timeout: f64) -> Option<Load> {
+pub(crate) fn load(hc: &mut Hc, on: Option<&str>, timeout: f64) -> Option<Load> {
     let out = hc.sh(on, PROBE, &[], &Env::new(), timeout).ok().filter(|o| o.ok())?;
     parse_load(&out.text())
 }
@@ -378,7 +379,7 @@ fn path_env(path: String) -> Env {
     Env::from([("PATH".into(), path)])
 }
 
-fn known_env(m: &Machine) -> Option<Env> {
+pub(crate) fn known_env(m: &Machine) -> Option<Env> {
     if m.on.is_none() {
         return Some(std::env::var("PATH").map(path_env).unwrap_or_default());
     }
@@ -389,7 +390,7 @@ pub fn capture_path(hc: &mut Hc, m: &Machine) -> Option<String> {
     cache_path(m, login_path(hc, m, 30)?)
 }
 
-fn login_path(hc: &mut Hc, m: &Machine, seconds: u64) -> Option<ExecOut> {
+pub(crate) fn login_path(hc: &mut Hc, m: &Machine, seconds: u64) -> Option<ExecOut> {
     hc.sh(m.on.as_deref(), LOGIN_PATH, &[], &Env::new(), seconds as f64).ok()
 }
 

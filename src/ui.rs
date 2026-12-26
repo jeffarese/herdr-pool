@@ -71,7 +71,7 @@ pub fn columns() -> usize {
     size.or_else(env).unwrap_or(80).clamp(20, 500)
 }
 
-fn rows() -> usize {
+pub(crate) fn rows() -> usize {
     crossterm::terminal::size().ok().map(|(_, r)| usize::from(r)).filter(|r| *r > 0).unwrap_or(24)
 }
 
@@ -750,48 +750,46 @@ pub enum Key {
     Other,
 }
 
-fn read_key() -> Result<Key> {
+pub(crate) fn read_key() -> Result<Key> {
     use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-    loop {
-        match event::read()? {
-            Event::Key(k) if k.kind != KeyEventKind::Release => {
-                let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-                return Ok(match k.code {
-                    KeyCode::Char('c' | 'd') if ctrl => Key::Quit,
-                    KeyCode::Char('u') if ctrl => Key::Clear,
-                    KeyCode::Char('w') if ctrl => Key::WordBack,
-                    KeyCode::Char('p') if ctrl => Key::Up,
-                    KeyCode::Char('n') if ctrl => Key::Down,
-                    KeyCode::Char('a') if ctrl => Key::Home,
-                    KeyCode::Char('e') if ctrl => Key::End,
-                    KeyCode::Char(' ') => Key::Space,
-                    KeyCode::Char(c) if !ctrl => Key::Char(c),
-                    KeyCode::Up => Key::Up,
-                    KeyCode::Down => Key::Down,
-                    KeyCode::Left => Key::Left,
-                    KeyCode::Right => Key::Right,
-                    KeyCode::Home => Key::Home,
-                    KeyCode::End => Key::End,
-                    KeyCode::Enter => Key::Enter,
-                    KeyCode::Tab => Key::Tab,
-                    KeyCode::Backspace => Key::Back,
-                    KeyCode::Delete => Key::Delete,
-                    KeyCode::Esc => Key::Esc,
-                    _ => Key::Other,
-                });
-            }
-            Event::Resize(..) => return Ok(Key::Redraw),
-            _ => {}
+    match event::read()? {
+        Event::Key(k) if k.kind != KeyEventKind::Release => {
+            let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+            Ok(match k.code {
+                KeyCode::Char('c' | 'd') if ctrl => Key::Quit,
+                KeyCode::Char('u') if ctrl => Key::Clear,
+                KeyCode::Char('w') if ctrl => Key::WordBack,
+                KeyCode::Char('p') if ctrl => Key::Up,
+                KeyCode::Char('n') if ctrl => Key::Down,
+                KeyCode::Char('a') if ctrl => Key::Home,
+                KeyCode::Char('e') if ctrl => Key::End,
+                KeyCode::Char(' ') => Key::Space,
+                KeyCode::Char(c) if !ctrl => Key::Char(c),
+                KeyCode::Up => Key::Up,
+                KeyCode::Down => Key::Down,
+                KeyCode::Left => Key::Left,
+                KeyCode::Right => Key::Right,
+                KeyCode::Home => Key::Home,
+                KeyCode::End => Key::End,
+                KeyCode::Enter => Key::Enter,
+                KeyCode::Tab => Key::Tab,
+                KeyCode::Backspace => Key::Back,
+                KeyCode::Delete => Key::Delete,
+                KeyCode::Esc => Key::Esc,
+                _ => Key::Other,
+            })
         }
+        Event::Resize(..) => Ok(Key::Redraw),
+        _ => Ok(Key::Other),
     }
 }
 
 /// Raw mode while a question is open; the terminal as it was after, however
 /// the question ends.
-struct Raw;
+pub(crate) struct Raw;
 
 impl Raw {
-    fn on() -> Result<Raw> {
+    pub(crate) fn on() -> Result<Raw> {
         crate::signal::raw(true);
         if let Err(e) = crossterm::terminal::enable_raw_mode() {
             crate::signal::raw(false);
@@ -829,7 +827,7 @@ impl Canvas {
 }
 
 #[derive(Debug, PartialEq)]
-enum Then {
+pub(crate) enum Then {
     Stay,
     Done,
     Cancel,
@@ -1082,13 +1080,21 @@ pub fn pick(question: &str, items: &[Item], on: &[bool]) -> Result<Vec<usize>> {
 
 /// A line of text being typed.
 #[derive(Default)]
-struct Edit {
+pub(crate) struct Edit {
     text: Vec<char>,
     at: usize,
 }
 
 impl Edit {
-    fn key(&mut self, k: &Key) -> Then {
+    pub(crate) fn new(text: &str) -> Self {
+        Self { text: text.chars().collect(), at: text.chars().count() }
+    }
+
+    pub(crate) fn parts(&self) -> (String, String) {
+        (self.text[..self.at].iter().collect(), self.text[self.at..].iter().collect())
+    }
+
+    pub(crate) fn key(&mut self, k: &Key) -> Then {
         match k {
             Key::Char(c) => {
                 self.text.insert(self.at, *c);
@@ -1131,7 +1137,7 @@ impl Edit {
         Then::Stay
     }
 
-    fn value(&self) -> String {
+    pub(crate) fn value(&self) -> String {
         self.text.iter().collect()
     }
 }
@@ -1139,7 +1145,7 @@ impl Edit {
 /// A line of text. `initial` is there to keep or change; `placeholder`
 /// shows (dim) while it is empty; `check` refuses an answer with a reason.
 pub fn input(question: &str, initial: &str, placeholder: &str, check: impl Fn(&str) -> std::result::Result<(), String>) -> Result<String> {
-    let edit = std::cell::RefCell::new(Edit { text: initial.chars().collect(), at: initial.chars().count() });
+    let edit = std::cell::RefCell::new(Edit::new(initial));
     let problem = std::cell::RefCell::new(None::<String>);
     let key = |k: &Key| {
         let then = edit.borrow_mut().key(k);
