@@ -7,9 +7,11 @@ use crate::args;
 use crate::config::{self, Config};
 use crate::discover::{self, Candidate, Probe, Reach};
 use crate::error::{Error, Result};
+use crate::exec::route::Route;
 use crate::fleet;
 use crate::hc::{self, Hc};
 use crate::out::plural;
+use crate::pool::agent::{Agent, Method, Readiness};
 use crate::pool::{Machine, World};
 use crate::ui::{self, Item, Tone};
 use serde_json::Value;
@@ -22,7 +24,10 @@ Sets the pool up, asking as it goes: hc on this machine; the machines to add
 (found in your ssh config and on Tailscale, or the ones you name); hc
 installed on them; ssh logins that work on their own; git identities; and the
 agent skill for Claude Code. Run it again any time: it does only what is
-missing.
+missing. Sign in once on the agent computer. It needs herdr-pool and
+its own hc link to each build worker. Workers need hc, Git and build tools.
+Before upgrading, finish or recover shared jobs. Update herdr-pool on all
+computers that start or clean up shared jobs before using worker offload.
 
   --yes    no questions: add only the machines named, fix what can be fixed";
 
@@ -727,7 +732,11 @@ pub fn tune(hc: &mut Hc, world: &World, cfg: &Config, yes: bool, only: Option<&[
     s.clear();
     let mut fine = true;
     let me = fleet::git_identity();
-    let nameless: Vec<&Machine> = reports.iter().filter(|(_, r)| r.as_ref().is_ok_and(|h| h.email.is_empty())).map(|(m, _)| *m).collect();
+    let nameless: Vec<&Machine> = reports
+        .iter()
+        .filter(|(_, r)| r.as_ref().is_ok_and(|h| h.email.is_empty() && !h.agents().is_empty()))
+        .map(|(m, _)| *m)
+        .collect();
     if !nameless.is_empty() {
         fine = false;
         let names: Vec<String> = nameless.iter().map(|m| m.name.clone()).collect();
@@ -766,6 +775,7 @@ pub fn tune(hc: &mut Hc, world: &World, cfg: &Config, yes: bool, only: Option<&[
             }
         }
     }
+    let mut example = None;
     for (m, r) in &reports {
         match r {
             Err(e) => {
@@ -777,33 +787,61 @@ pub fn tune(hc: &mut Hc, world: &World, cfg: &Config, yes: bool, only: Option<&[
                 ui::step(Tone::Bad, &format!("{} has no git on its login PATH", m.name), &[ui::dim(git_hint(&h.os))]);
             }
             Ok(h) if h.agents().is_empty() => {
-                fine = false;
-                ui::step(
-                    Tone::Warn,
-                    &format!("{} has no agent on its login PATH ({})", m.name, cfg.defaults.agents.iter().take(4).cloned().collect::<Vec<_>>().join(", ")),
-                    &[ui::dim("install one there and log in once, e.g. curl -fsSL https://claude.ai/install.sh | bash")],
-                );
+                ui::done(&format!("{} has Git. Builds need project tools and no agent login.", m.name));
             }
-            Ok(_) => {}
+            Ok(h) => {
+                for (tool, status) in &h.logins {
+                    let agent = Agent::direct(tool);
+                    // A provider login may need billing permission first.
+                    if only.is_none()
+                        && m.eligible(&[])
+                        && m.cap(crate::pool::Kind::Agent, &cfg.defaults) > 0
+                        && matches!(status, Readiness::Ready(Method::Subscription | Method::Unknown))
+                        && matches!(tool.as_str(), "codex" | "claude")
+                    {
+                        example.get_or_insert(tool);
+                    }
+                    let (tone, what) = match status {
+                        Readiness::Ready(Method::Subscription) => (Tone::Good, "signed in · subscription".into()),
+                        Readiness::Ready(Method::Unknown) => (Tone::Good, "signed in · method unknown".into()),
+                        Readiness::Ready(Method::Provider) => (Tone::Warn, "signed in · API charges possible".into()),
+                        _ => (Tone::Warn, format!("{} · to use it there, {}", status.label(), agent.remedy(*status))),
+                    };
+                    ui::step(tone, &format!("{tool} on {} · {what}", m.name), &[]);
+                }
+                if let Some(route) = &h.route {
+                    match route {
+                        Route::Ready(worker) => ui::done(&format!(
+                            "Agents on {} can use {worker} for setup, builds and tests with herdr-pool exec",
+                            m.name
+                        )),
+                        _ => ui::step(
+                            Tone::Warn,
+                            &format!("Setup stays on {}", m.name),
+                            &[ui::dim(route.advice(&m.name))],
+                        ),
+                    }
+                }
+            }
         }
     }
-    if fine {
-        let agents: Vec<String> = reports
-            .iter()
-            .filter_map(|(_, r)| r.as_ref().ok())
-            .flat_map(|h| h.agents().into_iter().map(|(a, _)| a))
-            .fold(Vec::new(), |mut v, a| {
-                if !v.contains(&a) {
-                    v.push(a);
-                }
-                v
-            });
-        let who = match wanted.len() {
-            1 => format!("{} is ready", wanted[0].name),
-            n => format!("All {n} machines are ready"),
-        };
-        let has = std::iter::once("git".to_string()).chain(agents).collect::<Vec<_>>().join(", ");
-        ui::done(&format!("{who}  {}", ui::dim(has)));
+    if only.is_none() && !reports.iter().any(|(_, r)| r.as_ref().is_ok_and(|h| h.route.is_some())) {
+        ui::step(
+            Tone::Warn,
+            "Choose one computer for agent jobs",
+            &[
+                ui::dim("Install your CLI there, then run codex login or claude auth login in its terminal."),
+                ui::dim("Run herdr-pool config again to check the login and worker route."),
+            ],
+        );
+    } else if fine {
+        ui::done("Check placement and limits with herdr-pool config");
+    }
+    if let Some(tool) = example {
+        ui::note(&[
+            ui::dim("Try this from a Git checkout"),
+            ui::accent(format!("herdr-pool run {tool} \"Fix the flaky test in src/auth.ts\"")),
+        ]);
     }
     Ok(())
 }
@@ -882,10 +920,14 @@ fn finish(hc: &mut Hc, cfg: &Config) -> Result<i32> {
         lines.push(ui::dim("(trust = false turns that off: herdr-pool help config)"));
     }
     lines.push(String::new());
-    lines.push(ui::dim("Try"));
-    for t in ["herdr-pool status", "herdr-pool run claude \"Fix the flaky test in src/auth.ts\"", "herdr-pool test -- npx vitest run"] {
-        lines.push(format!("  {}", ui::accent(t)));
-    }
+    lines.push(ui::dim("Sign in on one computer. Add workers from there with herdr-pool add."));
+    lines.push(ui::dim("Before offload, finish or recover shared jobs and update herdr-pool on every"));
+    lines.push(ui::dim("computer that starts or cleans up jobs. Build-only workers need no pool install."));
+    lines.push(String::new());
+    lines.push(ui::dim("Preview placement from this computer"));
+    lines.push(format!("  {}", ui::accent("herdr-pool config")));
+    lines.push(ui::dim("Check for a worker from a Git checkout on the agent computer"));
+    lines.push(format!("  {}", ui::accent("herdr-pool exec --check")));
     let size = match (cores, mem) {
         (0, _) => String::new(),
         (c, m) if m > 0.0 => format!(" · {c} cores · {m:.0} GB"),
@@ -896,7 +938,7 @@ fn finish(hc: &mut Hc, cfg: &Config) -> Result<i32> {
         false => format!("{} of {} machines up", up.len(), world.machines.len()),
     };
     ui::step(Tone::Good, &format!("Your pool: {count}{size}"), &lines);
-    ui::outro(&format!("Ready. Agents learn the pool from the skill; you, from {}", ui::bold("herdr-pool help")));
+    ui::outro(&format!("See all commands with {}", ui::bold("herdr-pool help")));
     Ok(0)
 }
 

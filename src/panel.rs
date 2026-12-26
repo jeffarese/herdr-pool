@@ -22,9 +22,12 @@ See connected computers, login checks and placement. In a terminal, use
 the arrows and Enter to edit. Preview changes before pressing s to save.
 Use d for defaults, p to spare this laptop, x to reset a field and r to
 check again. Press q to quit. The panel never signs in or starts a job.
+Edit a remote computer's Codex API or Claude API field to allow possible
+charges on its existing login for automatic runs. This shares no credentials.
 
 --plain and --json print a read-only snapshot. Pipes also use plain output.
 The build preview assumes a Git checkout here with a commit and no --needs.
+For a remote agent the panel checks herdr-pool exec from that computer.
 See herdr-pool help config for the config file.";
 
 pub fn config(argv: &[String]) -> Result<i32> {

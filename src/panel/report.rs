@@ -3,6 +3,7 @@
 
 use super::fleet::{Pick, Stage, TOOLS};
 use super::{clean, Panel};
+use crate::exec::route::Route;
 use crate::out;
 use crate::pool::agent::{Agent, Method, Readiness};
 use crate::pool::{Kind, Load, Machine, LOCAL};
@@ -47,6 +48,14 @@ pub fn remedy(tool: &str, status: Readiness, m: &Machine) -> String {
     match status {
         Readiness::Ready(Method::Provider) => format!("{tool} on {name} may incur API usage charges."),
         Readiness::Ready(_) => String::new(),
+        Readiness::Missing => {
+            let host = if name == LOCAL { "here".into() } else { format!("on {name}") };
+            let (cli, command) = match tool {
+                "claude" => ("Claude Code", "claude auth login"),
+                _ => ("Codex", "codex login"),
+            };
+            format!("Install {cli} {host} and run {command} to use it.")
+        }
         Readiness::SignedOut if tool == "codex" => {
             format!("On {name}, run codex login or codex login --device-auth if enabled.")
         }
@@ -83,7 +92,32 @@ fn agent_json(tool: &str, s: Option<Readiness>, m: &Machine) -> Value {
 }
 
 fn choice(pick: &Pick) -> Value {
-    json!({"machine":pick.machine, "reason":pick.reason})
+    let mut choice = json!({"machine":pick.machine, "reason":pick.reason});
+    if let (Some(host), Some(route)) = (&pick.machine, &pick.route) {
+        choice["worker"] = json!(route.worker());
+        choice["worker_help"] = json!(route.advice(host));
+    }
+    choice
+}
+
+/// One line per distinct agent host. A remote agent can reach a worker
+/// that is completely absent from the laptop's list.
+pub fn routes(picks: &[Pick; 3]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for pick in &picks[..2] {
+        let Some(host) = pick.machine.as_deref().map(clean) else { continue };
+        let line = match &pick.route {
+            Some(Route::Ready(worker)) => {
+                format!("Setup + builds   {host} → {} on first herdr-pool exec", clean(worker))
+            }
+            Some(route) => format!("Setup on {host}   {}", route.advice(&host)),
+            None => format!("Checking workers from {host}"),
+        };
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 impl Panel {
@@ -110,14 +144,20 @@ impl Panel {
                     "name": m.name, "state": if core { state(m) } else { "unknown" },
                     "connection_help": (!m.reachable() && core).then(|| connection(m)),
                     "automatic": !m.conf.disabled, "weight": m.conf.weight.unwrap_or(1.0), "tags": m.conf.tags,
+                    "allow_provider_agents": TOOLS.into_iter().filter(|tool| m.conf.allow_provider_agents.iter().any(|v| v == tool)).collect::<Vec<_>>(),
                     "cpus":l.map(|l| l.ncpu), "load":l.map(|l| l.load1), "mem_free":l.map(|l| l.mem_free),
-                    "mem_gb":l.map(|l| l.mem_gb), "compatible":self.fleet.compatible(i),
+                    "mem_gb":l.map(|l| l.mem_gb), "compatible":self.fleet.compatible(i), "git":self.fleet.facts[i].tools.git,
                     "agents":m.reachable().then_some(m.agents), "max_agents":m.cap(Kind::Agent, d),
                     "jobs":m.reachable().then_some(m.jobs), "max_jobs":m.cap(Kind::Job, d),
                     "overrides":{"max_agents":m.conf.max_agents, "max_jobs":m.conf.max_jobs, "weight":m.conf.weight},
                     "codex":agent_json("codex", codex, m), "claude":agent_json("claude", claude, m),
                 })
             }).collect();
+            let mut away = picks[..2].iter().filter(|p| p.machine.as_deref().is_some_and(|m| m != LOCAL));
+            let remote = away
+                .next()
+                .and_then(|p| p.route.as_ref()?.worker())
+                .filter(|&worker| away.all(|p| p.route.as_ref().and_then(Route::worker) == Some(worker)));
             println!(
                 "{}",
                 json!({
@@ -125,7 +165,7 @@ impl Panel {
                     "hint":hint, "defaults":{"max_agents":d.max_agents, "max_jobs":d.max_jobs, "local":d.local},
                     "machines":machines,
                     "preview":{"codex":choice(&picks[0]), "claude":choice(&picks[1]), "build_from_here":choice(&picks[2]),
-                        "remote_agent_worker":null}
+                        "remote_agent_worker":remote}
                 })
             );
             return;
@@ -172,6 +212,14 @@ impl Panel {
             if core && !m.reachable() {
                 help.push(format!("{}  {}", clean(&m.name), connection(m)));
             }
+            if self.fleet.facts[i].tools.git == Some(false) {
+                help.push(format!("{}  Install Git or check the login PATH.", clean(&m.name)));
+                continue;
+            }
+            if statuses == [Some(Readiness::Missing); 2] && picks[..2].iter().any(|p| p.machine.is_some()) {
+                help.push(format!("{} can run builds and tests without an agent login.", clean(&m.name)));
+                continue;
+            }
             for (tool, s) in TOOLS.into_iter().zip(statuses) {
                 if let Some(s) = s {
                     help.push(remedy(tool, s, m));
@@ -182,8 +230,8 @@ impl Panel {
         for (name, p) in ["Codex", "Claude", "Build/test from Git here"].into_iter().zip(&picks) {
             println!("{name}  {}  {}", clean(p.machine.as_deref().unwrap_or("-")), p.reason);
         }
-        if picks[..2].iter().any(|p| p.machine.as_deref().is_some_and(|m| m != LOCAL)) {
-            println!("Setup, builds and tests from a remote agent depend on its own worker check.");
+        for line in routes(&picks) {
+            println!("{line}");
         }
         for line in help.iter().filter(|s| !s.is_empty()) {
             println!("{line}");

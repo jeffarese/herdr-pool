@@ -405,6 +405,9 @@ git -C "$mirror" fetch -q --no-tags "$src" "+refs/herdr-pool/$job:refs/herdr-poo
 /// files go, ignored ones (dependencies, build caches) stay unless fresh.
 const CHECKOUT: &str = r#"slot=$3 snap=$4 branch=$5 fresh=$6 job=$7
 tree="$root/trees/$key/$slot"
+# The warm marker lives outside the checkout. Invalidate it before
+# discarding ignored dependencies, even when setup itself is deferred.
+mark="$root/trees/$key/.$slot.setup"
 git -C "$mirror" update-ref "refs/herdr-pool/$job" "$snap"
 if [ -e "$tree/.git" ] && git -C "$tree" rev-parse --git-dir >/dev/null 2>&1; then
   cd "$tree"
@@ -414,8 +417,9 @@ if [ -e "$tree/.git" ] && git -C "$tree" rev-parse --git-dir >/dev/null 2>&1; th
   rm -rf "$g/index.lock" "$g/rebase-merge" "$g/rebase-apply" "$g/sequencer" \
     "$g/MERGE_HEAD" "$g/MERGE_MSG" "$g/CHERRY_PICK_HEAD" "$g/REVERT_HEAD"
   git checkout -q --detach -f "$snap"
-  if [ "$fresh" = 1 ]; then git clean -q -ffdx; else git clean -q -ffd; fi
+  if [ "$fresh" = 1 ]; then rm -f "$mark"; git clean -q -ffdx; else git clean -q -ffd; fi
 else
+  rm -f "$mark"
   rm -rf "$tree"
   mkdir -p "$root/trees/$key"
   git -C "$mirror" worktree prune
@@ -625,6 +629,19 @@ fn run(hc: &mut Hc, m: &Machine, body: &str, args: &[&str], env: &Env, timeout: 
     }
 }
 
+/// A remote mirror can seed itself from a public address. Never copy
+/// embedded HTTP userinfo, passwords or URL options into hc or Git config.
+/// The normal bundle already handles an absent origin.
+fn mirror_origin(url: &str) -> bool {
+    if url.contains(['?', '#']) || url.chars().any(char::is_control) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else { return true };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let Some((user, _)) = authority.rsplit_once('@') else { return true };
+    scheme.eq_ignore_ascii_case("ssh") && !user.contains([':', '@'])
+}
+
 /// Gets the job's snapshot (already pinned in `repo`) into `m`'s mirror.
 /// Returns how many bytes travelled (none: it was there already, or here).
 pub fn ship(hc: &mut Hc, m: &Machine, repo: &Repo, job: &str, snap: &str, env: &Env) -> Result<u64> {
@@ -633,7 +650,7 @@ pub fn ship(hc: &mut Hc, m: &Machine, repo: &Repo, job: &str, snap: &str, env: &
         let src = repo.root.to_string_lossy();
         return run(hc, m, LOCAL_PREPARE, &[root, key, &src, job], env, 600.0).map(|_| 0);
     }
-    let origin = repo.origin.as_deref().unwrap_or("");
+    let origin = repo.origin.as_deref().filter(|url| mirror_origin(url)).unwrap_or("");
     let said = run(hc, m, PREPARE, &[root, key, origin, snap], env, 600.0)?;
     let mut lines = said.lines();
     if lines.next() == Some("have") {
@@ -846,6 +863,21 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::process::Command;
+
+    #[test]
+    fn remote_mirrors_do_not_receive_access_details() {
+        for origin in [
+            "https://token@host/org/repo",
+            "ssh://git:secret@host/repo",
+            "https://host/repo?a=b",
+            "file:///repo#secret",
+        ] {
+            assert!(!mirror_origin(origin));
+        }
+        for origin in ["git@host:org/repo", "ssh://git@host/org/repo", "https://host/org/repo"] {
+            assert!(mirror_origin(origin));
+        }
+    }
 
     #[test]
     fn lease_ownership_survives_terminal_changes_but_never_a_new_claim() {

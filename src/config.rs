@@ -170,11 +170,21 @@ HERDR_POOL_CONFIG overrides the file, XDG_CONFIG_HOME the config directory.
   weight = 1.5            above 1 favours it, below 1 spares it, must be positive
   disabled = true         manual placement only (--on or --here)
   root = \"~/.herdr-pool\"  where its trees live
+  allow_provider_agents = [\"codex\"]   allow possible API charges on this existing login
+
+Automatic placement prefers a verified subscription. A known API/provider
+login needs the same billing class here for that CLI, an explicit allowance
+there in this config, or a one-time --on choice. No credentials are shared.
+The agent computer runs herdr-pool exec using its own workers and settings.
 
   [repo.\"org/repo\"]       by origin path or folder name; also .herdr-pool.toml in the repo
   setup = \"npm ci\"        default: from the lockfile (npm, pnpm, yarn, bun); \"\" for none
   setup_when = [\"package-lock.json\"]
   test = \"npx vitest run --shard={shard}/{total}\"
+
+The agent computer looks up the original repo name in its user config.
+Missing fields come from .herdr-pool.toml in the checkout. Use run
+--setup-on-agent when editor tools need the dependencies beside the agent.
 ";
 
 #[cfg(test)]

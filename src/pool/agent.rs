@@ -159,6 +159,14 @@ impl Agent {
         matches!(self.name(), "claude" | "codex")
     }
 
+    /// An opaque template or a different user config can change both
+    /// the exec binary and the hc links. Keep normal setup in that case.
+    pub fn uses_launch_path(&self) -> bool {
+        self.template.is_none()
+            || (!self.opaque_login
+                && !["PATH", "HOME", "XDG_CONFIG_HOME"].iter().any(|k| self.settings.contains_key(*k)))
+    }
+
     pub fn arguments<'a>(mut self, words: impl Iterator<Item = &'a str>) -> Option<Self> {
         for word in words {
             let flag = word.split('=').next().unwrap_or_default();

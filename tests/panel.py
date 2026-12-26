@@ -82,10 +82,12 @@ def fake_hc():
             if len(argv) > 2 and "hw.ncpu" in argv[2]:
                 text = {"local": "8 1.92 51 17179869184 M3", "studio": "16 6.56 52 68719476736 M2 Max",
                         "mini": "10 0.9 79 34359738368 M4"}[on]
-            elif argv == ["uname", "-sm"]:
+            elif "exec uname -sm" in argv[2]:
                 text = "Linux x86_64\n" if on == "mini" and scenario == "mixed" else "Darwin arm64\n"
             elif "__HERDR_POOL_PATH__" in argv[2]:
                 text = "__HERDR_POOL_PATH__/usr/bin:/bin__\n"
+            elif argv[-1] == "--for-agent":
+                code = 1
             elif argv[-1] == "login":
                 if scenario == "stuck-login" and on == "local" and argv[-2] == "claude":
                     signal.pause()

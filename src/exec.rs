@@ -18,8 +18,10 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+pub mod route;
+
 const HELP: &str = "herdr-pool exec [--needs TAG] [--no-setup] -- <program> [args...]
-herdr-pool exec --check [--needs TAG]
+herdr-pool exec --check [--for-agent] [--needs TAG]
 
 Run a build or test in the foreground on a compatible worker with room.
 Use this computer when no worker fits and local jobs are allowed.
@@ -27,6 +29,7 @@ Use this computer when no worker fits and local jobs are allowed.
   --needs TAG    require a machine tag (repeatable)
   --no-setup     skip the repository's dependency install
   --check        print a suitable worker, or exit nonzero if none fits
+  --for-agent    with --check, preview a future Git checkout on this host
 
 The worker sees this Git checkout, including uncommitted and untracked
 files, from the same relative directory. Ignored caches stay there.
@@ -51,7 +54,6 @@ pub fn agent_env(env: &mut Env, repo: &Repo, dir: &str) {
 
 /// Launch-side companion to agent_env. True defers setup to the first
 /// exec, false carries an explicit run --no-setup. Absence is standalone.
-#[allow(dead_code)] // called by the agent launch integration
 pub fn agent_setup(env: &mut Env, job: &str, enabled: bool) {
     env.insert(AGENT_SETUP.into(), json!([job, enabled]).to_string());
 }
@@ -91,9 +93,10 @@ fn bound_setup(hc: &mut Hc, world: &World, repo: &mut Repo) -> Option<Setup> {
 }
 
 pub fn exec(argv: &[String]) -> Result<i32> {
-    let a = args::parse(argv, &["check", "no-setup"], &["needs"], true)?;
+    let a = args::parse(argv, &["check", "for-agent", "no-setup"], &["needs"], true)?;
     let check = a.flag("check");
-    if a.flag("help") || a.rest.is_empty() != check {
+    let preview = a.flag("for-agent");
+    if a.flag("help") || a.rest.is_empty() != check || (preview && !check) {
         println!("{HELP}");
         return Ok(if a.flag("help") { 0 } else { 2 });
     }
@@ -111,14 +114,14 @@ pub fn exec(argv: &[String]) -> Result<i32> {
         // here; exiting closes the hc lines and cancels outstanding probes.
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(choose(&needs, true).map(|p| p.world.machines[p.i].name.clone()));
+            let _ = tx.send(choose(&needs, true, preview).map(|p| p.world.machines[p.i].name.clone()));
         });
         let name = rx.recv_timeout(Duration::from_secs(5)).map_err(|_| Error::new("worker check timed out"))??;
         println!("{name}");
         return Ok(0);
     }
     signal::install();
-    let Choice { cfg, mut hc, world, i, fallback, slot } = choose(&needs, false)?;
+    let Choice { cfg, mut hc, world, i, fallback, slot } = choose(&needs, false, false)?;
     let claim = slot.ok_or("no reserved slot")?;
     claim.check()?;
     let cwd = std::env::current_dir()?;
@@ -244,6 +247,7 @@ fn run_here(argv: &[String], cfg: &Config, repo: Option<&Repo>, setup: Setup, cl
 /// exits. A nested exec already has both a supervisor and a reserved slot.
 fn supervise(mut command: Command, claim: &Slot) -> Result<i32> {
     claim.confirm()?;
+    command.env_remove(AGENT_SETUP).env_remove("HERDR_POOL_REPO");
     let mut child = command.env(ACTIVE, "1").process_group(0).spawn().map_err(|e| Error {
         code: if e.kind() == io::ErrorKind::NotFound { 127 } else { 126 },
         msg: format!("{}: {e}", command.get_program().to_string_lossy()),
@@ -277,10 +281,14 @@ struct Choice {
     slot: Option<Slot>,
 }
 
-fn choose(needs: &[String], check: bool) -> Result<Choice> {
+fn choose(needs: &[String], check: bool, preview: bool) -> Result<Choice> {
     let cfg = config::load()?;
     let cwd = std::env::current_dir()?;
-    let can_ship = git::git(&cwd, &["rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"]).is_ok();
+    let can_ship = if preview {
+        git::git(&cwd, &["--version"]).is_ok()
+    } else {
+        git::git(&cwd, &["rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"]).is_ok()
+    };
     let hc = Hc::connect()?;
     let mut world = World::for_placement(&cfg)?;
     let here = world.find(pool::LOCAL)?;
@@ -292,7 +300,7 @@ fn choose(needs: &[String], check: bool) -> Result<Choice> {
     Ok(Choice { cfg, hc, world, i, fallback, slot })
 }
 
-fn room(m: &Machine, cfg: &Config, needs: &[String]) -> bool {
+pub(crate) fn room(m: &Machine, cfg: &Config, needs: &[String]) -> bool {
     m.eligible(needs) && m.used(Kind::Job) < m.cap(Kind::Job, &cfg.defaults)
 }
 
@@ -308,13 +316,13 @@ fn place(world: &mut World, cfg: &Config, needs: &[String], git: bool, check: bo
             .enumerate()
             .filter(|(_, m)| worker(m))
             .map(|(i, m)| {
-                let on = m.on.clone();
+                let target = m.clone();
                 (
                     i,
                     s.spawn(move || {
                         Hc::probe(Duration::from_secs(2), |hc| {
-                            let out = hc.exec(on.as_deref(), &["uname".into(), "-sm".into()], None, &Env::new(), None, 1.5).ok()?;
-                            out.ok().then_some(out.stdout)
+                            let env = route::path(hc, &target).ok()?;
+                            Some(route::tools(hc, &target, &env))
                         })
                         .flatten()
                     }),
@@ -326,7 +334,12 @@ fn place(world: &mut World, cfg: &Config, needs: &[String], git: bool, check: bo
     });
     let mut compatible = vec![false; world.machines.len()];
     for (i, found) in checks {
-        compatible[i] = found.is_some() && found == platform;
+        if let Some(tools) = found {
+            compatible[i] = tools.platform.is_some() && tools.platform == platform;
+            if tools.git == Some(false) {
+                world.machines[i].issue = Some("Git unavailable on login PATH".into());
+            }
+        }
     }
     let decision = loop {
         if signal::stopped() {
@@ -398,7 +411,9 @@ exec </dev/null >"$logs/out" 2>"$logs/err"
 setup=${HERDR_POOL_EXEC_SETUP:-}
 unset HERDR_POOL_EXEC_SETUP
 if [ -n "$setup" ]; then
-  sh -c "$setup" herdr-pool >"$logs/setup" || { echo 'herdr-pool: setup failed' >&2; exit 1; }
+  (unset HERDR_POOL_REPO HERDR_POOL_AGENT_SETUP; exec sh -c "$setup" herdr-pool) >"$logs/setup" || {
+    echo 'herdr-pool: setup failed' >&2; exit 1
+  }
 fi
 # Git omits empty directories and directories containing only ignored files.
 [ -d "$dir" ] || mkdir -p "$dir"

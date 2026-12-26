@@ -304,11 +304,21 @@ impl Panel {
                 info.push(format!("{} {}", pad(name, 7), status(s)));
             }
         }
-        for (tool, s) in TOOLS.into_iter().zip(statuses) {
-            let Some(s) = s else { continue };
-            let remedy = report::remedy(tool, s, m);
-            if !remedy.is_empty() {
-                info.extend(ui::wrap(&remedy, w).into_iter().map(warn));
+        if self.fleet.facts[i].tools.git == Some(false) {
+            info.push(warn("Install Git or check the login PATH before sending a checkout."));
+        } else if statuses == [Some(Readiness::Missing); 2]
+            && self.fleet.facts.iter().any(|f| f.login.iter().flatten().any(|s| s.verified()))
+        {
+            info.push(dim("Builds and tests need no agent login."));
+        } else {
+            for (tool, s) in TOOLS.into_iter().zip(statuses) {
+                let Some(s) = s else { continue };
+                let remedy = report::remedy(tool, s, m);
+                if !remedy.is_empty() {
+                    let optional = s == Readiness::Missing && statuses.iter().flatten().any(|other| other.verified());
+                    let tone = if optional { Tone::Dim } else { Tone::Warn };
+                    info.extend(ui::wrap(&remedy, w).into_iter().map(|line| ui::paint(tone, line)));
+                }
             }
         }
         if self.fleet.compatible(i) == Some(false) {
@@ -330,7 +340,10 @@ impl Panel {
             let scope = match name {
                 None => "Computers inherit these limits unless they have an override.",
                 Some(LOCAL) => "This computer inherits pool defaults until you override them.",
-                Some(_) => "Overrides apply to automatic placement and pinned starts.",
+                Some(_) if matches!(field, Field::Billing(_)) => {
+                    "API permissions apply to automatic runs. A pinned --on choice applies only once."
+                }
+                Some(_) => "Slot limits apply to automatic placement and pinned starts.",
             };
             rows.push(dim(scope));
             rows.push(String::new());
@@ -448,16 +461,12 @@ impl Panel {
         if big {
             rows.push(String::new());
         }
-        let mut away: Vec<_> =
-            picks[..2].iter().filter_map(|p| p.machine.as_deref()).filter(|s| *s != LOCAL).map(clean).collect();
-        away.dedup();
-        let note = if !away.is_empty() {
-            format!("Setup, builds and tests from {}   Worker route unknown until checked.", fit(&away.join(", "), 11))
-        } else {
-            "Setup, builds and tests can use a worker without an agent login.".into()
-        };
         if w >= 53 {
-            rows.push(dim(note));
+            let routes = report::routes(&picks);
+            if routes.is_empty() {
+                rows.push(dim("Builds and tests can use a worker without an agent login."));
+            }
+            rows.extend(routes.into_iter().map(dim));
         }
         rows
     }

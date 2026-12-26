@@ -68,6 +68,13 @@ jobs:
       - name: End to end with a real hc
         if: matrix.integration
         run: cargo build --release --locked && sh tests/integration.sh
+      - name: Login checks, pool settings and the one-sign-in workflow
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          export HERDR_POOL_BIN="$PWD/target/release/herdr-pool"
+          python3 -B tests/readiness.py
+          python3 -B tests/panel.py
+          python3 -B tests/workflow.py
 
   wsl:
     name: test (WSL 2, Ubuntu 24.04)

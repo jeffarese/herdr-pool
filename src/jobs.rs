@@ -6,6 +6,7 @@
 use crate::args;
 use crate::config::{self, Config};
 use crate::error::{Error, Result};
+use crate::exec::{self, route::Route as WorkerRoute};
 use crate::git::{Repo, Snap};
 use crate::hc::{self, Hc};
 use crate::out;
@@ -27,6 +28,8 @@ Checks Codex or Claude login before choosing a machine with room. Inside a git
 repository it runs in a work tree there holding a snapshot of yours
 (uncommitted and untracked files included); `pull` brings the work back.
 Agents get a footer on their task saying where they are and how to report.
+With a ready worker, the footer asks them to use herdr-pool exec for
+dependencies, builds and tests. Otherwise setup runs on the agent host.
 Claude Code is told to trust the repository's pool trees on that machine
 first, so it doesn't stop to ask (trust = false in the config: it asks).
 
@@ -38,7 +41,8 @@ first, so it doesn't stop to ask (trust = false in the config: it asks).
   --cwd DIR        no work tree: run in DIR on that machine
   --clean          snapshot HEAD only, not uncommitted changes
   --fresh          a reused tree also loses ignored files (deps, caches)
-  --no-setup       skip installing dependencies in the tree
+  --no-setup       skip dependency setup here and in the agent's exec calls
+  --setup-on-agent install dependencies on the agent for editors and tools
   --raw            don't add the footer to the task
   --keep           restart a lost program as a shell (hc --keep)
   --outlive        keep running when the terminal that started it ends
@@ -46,11 +50,14 @@ first, so it doesn't stop to ask (trust = false in the config: it asks).
   --json           JSON output";
 
 pub fn run(argv: &[String]) -> Result<i32> {
-    let flags = ["here", "clean", "fresh", "no-setup", "raw", "keep", "outlive", "wait-slot", "json"];
+    let flags = ["here", "clean", "fresh", "no-setup", "setup-on-agent", "raw", "keep", "outlive", "wait-slot", "json"];
     let a = args::parse(argv, &flags, &["name", "on", "needs", "count", "cwd"], true)?;
     if a.flag("help") || a.rest.is_empty() {
         println!("{RUN_HELP}");
         return Ok(if a.flag("help") { 0 } else { 2 });
+    }
+    if a.flag("no-setup") && a.flag("setup-on-agent") {
+        return Err(Error::usage("choose either --no-setup or --setup-on-agent"));
     }
     let cfg = config::load()?;
     signal::install();
@@ -151,7 +158,8 @@ pub fn run(argv: &[String]) -> Result<i32> {
             cwd: cwd.clone(),
             fresh: a.flag("fresh"),
             setup: !a.flag("no-setup"),
-            footer: !a.flag("raw"),
+            setup_on_agent: a.flag("setup-on-agent"),
+            task: task_at(&program).filter(|_| kind == Kind::Agent && !a.flag("raw")),
             keep: a.flag("keep"),
             outlive: a.flag("outlive"),
         };
@@ -328,7 +336,8 @@ struct Launch<'a> {
     cwd: Option<String>,
     fresh: bool,
     setup: bool,
-    footer: bool,
+    setup_on_agent: bool,
+    task: Option<usize>,
     keep: bool,
     outlive: bool,
 }
@@ -351,7 +360,7 @@ impl Launch<'_> {
         if self.repo.is_none() {
             claim.metadata(|line| sync::leases(line, m)?.0.check_name(self.job, m))?;
         }
-        let terminal_env = match &m.launch_env {
+        let mut terminal_env = match &m.launch_env {
             Some(env) => env.clone(),
             None => claim.prepare(|line| Ok(pool::env_for(line, m)))?,
         };
@@ -363,6 +372,7 @@ impl Launch<'_> {
         let reply = hc::caller().and_then(|c| pool::reply_address(hc, world, m, &c));
         let mut labels = json!({JOB: self.job, KIND: self.kind.label()});
         let mut tree = None;
+        let mut worker = None;
         let mut cwd = self.cwd.clone();
         if let (Some(repo), Some(snap)) = (self.repo, self.snap) {
             claim.check()?;
@@ -390,7 +400,7 @@ impl Launch<'_> {
                 claim.check()?;
                 self.prepare(line, m, repo, snap, slot, cfg, &env, s, &claim)
             });
-            let dir = prepared.inspect_err(|_| {
+            let (dir, route) = prepared.inspect_err(|_| {
                 let _ = sync::bounded(|line| sync::release(line, m, &repo.key, slot, &lease));
                 repo.unpin(self.job, &snap.sha);
             })?;
@@ -405,14 +415,24 @@ impl Launch<'_> {
                     Err(e) => trust_warning = Some(e),
                 }
             }
+            if self.kind == Kind::Agent {
+                // Only the agent needs this context. Keep it out of shipping,
+                // setup, login checks and the trust helper.
+                exec::agent_env(&mut terminal_env, repo, &dir);
+                worker = route;
+                if !self.setup || (worker.is_some() && !self.setup_on_agent) {
+                    exec::agent_setup(&mut terminal_env, self.job, self.setup);
+                }
+            }
             labels[TREE] = format!("{}/{slot}", repo.key).into();
             labels[BASE] = snap.sha.clone().into();
             cwd = Some(dir.clone());
             tree = Some((repo.key.clone(), slot, dir, lease));
         }
         let mut argv = self.program.to_vec();
-        if let Some(i) = task_at(&argv).filter(|_| self.kind == Kind::Agent && self.footer) {
-            argv[i] += &footer(self.job, &m.name, self.snap.filter(|_| tree.is_some()), reply.as_deref());
+        if let Some(i) = self.task {
+            argv[i] +=
+                &footer(self.job, &m.name, self.snap.filter(|_| tree.is_some()), reply.as_deref(), worker.as_deref());
         }
         let mut params = json!({
             "argv": argv, "name": self.job, "labels": labels, "env": terminal_env,
@@ -483,7 +503,8 @@ impl Launch<'_> {
         })
     }
 
-    /// The tree on `m`: snapshot checked out, dependencies installed.
+    /// Return the checkout and, only when verified from it, the worker
+    /// available for this agent's first foreground command.
     #[allow(clippy::too_many_arguments)]
     fn prepare(
         &self,
@@ -496,12 +517,33 @@ impl Launch<'_> {
         env: &hc::Env,
         spin: ui::Spin,
         claim: &Slot,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<String>)> {
         let branch = (self.kind == Kind::Agent).then(|| format!("pool/{}", self.job));
         let dir = sync::checkout(hc, m, &repo.key, slot, &snap.sha, branch.as_deref(), self.fresh, self.job, env)?;
         claim.check()?;
         spin.ok(format!("Work tree {}#{slot} on {}", repo.key, m.name));
-        if self.setup {
+        let mut worker = None;
+        if self.task.is_some() && self.agent.is_some_and(Agent::uses_launch_path) {
+            let s = ui::spin(format!("Checking for a build worker from {}", m.name));
+            let route = exec::route::check(m, Some(&dir), env, &|| claim.check().is_err());
+            claim.check()?;
+            if let WorkerRoute::Ready(name) = route {
+                let setup = match (self.setup, self.setup_on_agent) {
+                    (false, _) => "setup skipped".into(),
+                    (true, true) => format!("setup on {}", m.name),
+                    (true, false) => "setup on first exec".into(),
+                };
+                s.ok(format!("Builds from {} can use {name} · {setup}", m.name));
+                worker = Some(name);
+            } else {
+                s.clear();
+                if ui::live() {
+                    let setup = if self.setup { format!("Setup stays on {}", m.name) } else { "Setup skipped".into() };
+                    ui::step(Tone::Warn, &setup, &[route.advice(&m.name)]);
+                }
+            }
+        }
+        if self.setup && (worker.is_none() || self.setup_on_agent) {
             if let Some((cmd, files)) = setup_for(cfg, repo, &snap.sha) {
                 let s = ui::spin(format!("Installing dependencies on {}  {}", m.name, ui::dim(&cmd)));
                 match sync::setup(hc, m, &repo.key, slot, &cmd, &files, env) {
@@ -517,7 +559,7 @@ impl Launch<'_> {
                 }
             }
         }
-        Ok(dir)
+        Ok((dir, worker))
     }
 }
 
@@ -579,13 +621,17 @@ impl Started {
 }
 
 /// What the job reads at the end of its task: where it is and how to report.
-fn footer(job: &str, machine: &str, snap: Option<&Snap>, reply: Option<&str>) -> String {
+fn footer(job: &str, machine: &str, snap: Option<&Snap>, reply: Option<&str>, worker: Option<&str>) -> String {
     let mut s = format!("\n\n[herdr-pool] You are job {job} on {machine}");
     if let Some(snap) = snap {
         let what = if snap.dirty { "a snapshot of the repository with uncommitted changes" } else { "a snapshot of the repository" };
         s += &format!(", in a work tree holding {what} ({}). Edit and commit there; never push: your work is collected from the tree", out::short(&snap.sha));
     }
     s += ". ";
+    if let Some(worker) = worker {
+        s += &format!("Dependencies may be absent here. Use `herdr-pool exec -- <command>` for dependency tools, builds and tests ({worker} is available now). ");
+        s += "Only start another agent if asked. ";
+    }
     s += &match reply {
         Some(to) => format!("When done or stuck, report with: hc send {to} \"<short result>\" (put long output in a file and send its path)."),
         None => "When done, end with a short summary.".into(),
@@ -618,7 +664,37 @@ fn basename(program: &str) -> &str {
 /// Where the task is: the last argument after the program that isn't a flag
 /// (`claude --model opus "Fix it" --verbose`).
 fn task_at(program: &[String]) -> Option<usize> {
-    (1..program.len()).rev().find(|&i| !program[i].starts_with('-'))
+    let codex = basename(&program[0]) == "codex";
+    (1..program.len()).rev().find(|&i| {
+        // A bare subcommand, session id or option value isn't a prompt.
+        // In particular, keep normal setup for an interactive resume.
+        if codex
+            && (matches!(program[i].as_str(), "exec" | "resume" | "fork")
+                || matches!(
+                    program[i - 1].as_str(),
+                    "resume" | "fork" | "-c" | "-p" | "--sandbox" | "-s" | "--cd" | "-C" | "--image" | "-i"
+                ))
+        {
+            return false;
+        }
+        !program[i].starts_with('-')
+            && !program[i].trim().is_empty()
+            && !matches!(
+                program[i - 1].as_str(),
+                "--model"
+                    | "-m"
+                    | "--profile"
+                    | "--config"
+                    | "--settings"
+                    | "--cwd"
+                    | "--add-dir"
+                    | "--resume"
+                    | "--system-prompt"
+                    | "--append-system-prompt"
+                    | "--permission-mode"
+                    | "--output-format"
+            )
+    })
 }
 
 /// A name from the task's first words: `fix-the-failing` for "Fix the failing
@@ -1592,15 +1668,24 @@ mod tests {
         assert_eq!(task_at(&s(&["claude", "--model", "opus", "Fix it"])), Some(3));
         assert_eq!(task_at(&s(&["claude"])), None);
         assert_eq!(task_at(&s(&["claude", "--continue"])), None);
+        assert_eq!(task_at(&s(&["codex", "--model", "fast"])), None);
+        assert_eq!(task_at(&s(&["codex", "--no-daemon", "exec", "-"])), None);
+        assert_eq!(task_at(&s(&["codex", "exec", "Fix it"])), Some(2));
+        assert_eq!(task_at(&s(&["codex", "resume", "some-session"])), None);
+        assert_eq!(task_at(&s(&["codex", "resume", "--last"])), None);
+        assert_eq!(task_at(&s(&["claude", "-c", "Fix it"])), Some(2));
+        assert_eq!(task_at(&s(&["pi", "  "])), None);
     }
 
     #[test]
     fn the_footer_says_where_and_how_to_report() {
         let snap = Snap { sha: "1234567890".into(), dirty: true };
-        let f = footer("fix", "studio", Some(&snap), Some("laptop/t5"));
+        let f = footer("fix", "studio", Some(&snap), Some("laptop/t5"), Some("mini"));
         assert!(f.contains("job fix on studio"));
         assert!(f.contains("uncommitted changes (1234567)"));
         assert!(f.contains("hc send laptop/t5"));
-        assert!(footer("fix", "local", None, None).ends_with("end with a short summary."));
+        assert!(f.contains("herdr-pool exec --") && f.contains("mini"));
+        let local = footer("fix", "local", None, None, None);
+        assert!(local.ends_with("end with a short summary.") && !local.contains("herdr-pool exec"));
     }
 }

@@ -2,7 +2,8 @@
 //! computers. Publish partial results so a slow shell cannot hide a fast peer.
 
 use crate::config::Config;
-use crate::hc::{Env, Hc};
+use crate::exec::{self, route::Route};
+use crate::hc::Hc;
 use crate::pool::agent::{Agent, Method, Readiness};
 use crate::pool::{self, Kind, Load, Machine, Me, World, LOCAL};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +20,8 @@ const FIRST_REPLY_LIMIT: Duration = Duration::from_secs(3);
 #[derive(Default, Clone)]
 pub struct Facts {
     pub login: [Option<Readiness>; 2],
-    platform: Option<Vec<u8>>,
+    pub route: Option<Route>,
+    pub tools: exec::route::Tools,
     load: Option<Load>,
 }
 
@@ -119,30 +121,18 @@ fn probe_machine(
 }
 
 fn inspect(hc: &mut Hc, m: &Machine, deadline: Instant, load: Option<Load>, emit: impl Fn(&Facts)) {
-    let on = m.on.as_deref();
     let mut facts = Facts { load, ..Facts::default() };
     emit(&facts);
-    facts.platform = hc
-        .exec(on, &["uname".into(), "-sm".into()], None, &Env::new(), None, 1.0)
-        .ok()
-        .filter(|o| o.ok() && !o.stdout.is_empty())
-        .map(|o| o.stdout);
-    emit(&facts);
-    // Use the same PATH as a launch, but don't update the pool cache.
-    let env = match pool::known_env(m) {
-        Some(env) => env,
-        None => match pool::login_path(hc, m, 2) {
-            None => return,
-            Some(out) if out.timed_out => {
-                facts.login.fill(Some(Readiness::SlowPath));
-                emit(&facts);
-                return;
-            }
-            Some(out) => {
-                pool::parse_login_path(&out.text()).map(|p| Env::from([("PATH".into(), p)])).unwrap_or_default()
-            }
-        },
+    let env = match exec::route::path(hc, m) {
+        Ok(env) => env,
+        Err(status) => {
+            facts.login.fill(Some(status));
+            emit(&facts);
+            return;
+        }
     };
+    facts.tools = exec::route::tools(hc, m, &env);
+    emit(&facts);
     if Instant::now() >= deadline {
         return; // No working connection reached the login checks.
     }
@@ -157,6 +147,16 @@ fn inspect(hc: &mut Hc, m: &Machine, deadline: Instant, load: Option<Load>, emit
             break;
         }
         facts.login[i] = Some(status);
+        emit(&facts);
+    }
+    if facts.login.iter().flatten().any(|s| s.usable()) && Instant::now() < deadline {
+        facts.route = if m.on.is_some() {
+            Some(exec::route::inspect(hc, m, None, &env))
+        } else {
+            // Local placement reflects the unsaved draft, so compute it
+            // below. The remote host uses its own settings and hc links.
+            crate::hc::on_path("herdr-pool").is_none().then_some(Route::Missing)
+        };
         emit(&facts);
     }
 }
@@ -246,7 +246,7 @@ impl Fleet {
     }
 
     pub fn compatible(&self, index: usize) -> Option<bool> {
-        Some(self.facts[index].platform.as_ref()? == self.facts.first()?.platform.as_ref()?)
+        Some(self.facts[index].tools.platform.as_ref()? == self.facts.first()?.tools.platform.as_ref()?)
     }
 
     pub fn preview(&self, cfg: &Config) -> [Pick; 3] {
@@ -255,36 +255,43 @@ impl Fleet {
             machines: self.machines.clone(),
             terminals: Vec::new(),
         };
+        for m in &mut world.machines {
+            m.conf = cfg.machine(&m.name);
+            m.conf.disabled |= m.name == LOCAL && !cfg.defaults.local;
+        }
+        let compatible: Vec<_> = (0..world.machines.len()).map(|i| self.compatible(i) == Some(true)).collect();
+        let worker = world.worker_decision(&[], &cfg.defaults, &compatible).pick;
+        let build = worker.or_else(|| {
+            let m = &world.machines[0];
+            (m.issue.is_none() && exec::room(m, cfg, &[]) && self.stage == Stage::Ready).then_some(0)
+        });
         std::array::from_fn(|task| {
-            let kind = if task < TOOLS.len() { Kind::Agent } else { Kind::Job };
-            let mut worker = false;
+            let Some(&tool) = TOOLS.get(task) else {
+                return self.choose(&world, cfg, Kind::Job, build, None);
+            };
             for (i, m) in world.machines.iter_mut().enumerate() {
-                m.conf = cfg.machine(&m.name);
-                m.conf.disabled |= m.name == LOCAL && !cfg.defaults.local;
-                if kind == Kind::Agent {
-                    m.readiness = self.facts[i].login[task].unwrap_or(Readiness::Unavailable);
-                    // A provider login can incur usage charges. A subscription
-                    // or unknown local method must never imply consent.
-                    if m.readiness == Readiness::Ready(Method::Provider)
-                        && self.facts[0].login[task] != Some(Readiness::Ready(Method::Provider))
-                    {
-                        m.conf.disabled = true;
+                // Include the initiating computer even if automatic local
+                // placement is disabled. Its login is the billing baseline.
+                m.readiness = self.facts[i].login[task].unwrap_or(Readiness::Unavailable);
+            }
+            let decision = world.decision(Kind::Agent, &[], &cfg.defaults, Some(tool));
+            let mut pick = self.choose(&world, cfg, Kind::Agent, decision.pick, Some(tool));
+            if let Some(i) = decision.pick {
+                pick.route = self.facts[i].route.clone().or_else(|| {
+                    if self.stage != Stage::Ready {
+                        None
+                    } else if i == 0 {
+                        Some(worker.map_or(Route::NoWorker, |j| Route::Ready(world.machines[j].name.clone())))
+                    } else {
+                        Some(Route::Unknown)
                     }
-                } else if i > 0 {
-                    m.conf.disabled |= self.compatible(i) != Some(true) || m.load.is_none();
-                    worker |= m.eligible(&[]) && m.jobs < m.cap(kind, &cfg.defaults);
-                }
+                });
             }
-            if worker {
-                // exec prefers a compatible worker. Keep the local computer
-                // for fallback only, even when it would win on score.
-                world.machines[0].conf.disabled = true;
-            }
-            self.choose(&world, cfg, kind)
+            pick
         })
     }
 
-    fn choose(&self, world: &World, cfg: &Config, kind: Kind) -> Pick {
+    fn choose(&self, world: &World, cfg: &Config, kind: Kind, selected: Option<usize>, tool: Option<&str>) -> Pick {
         if self.stage == Stage::NoCore {
             return Pick::none("Connect to herdr-core to check placement");
         }
@@ -295,7 +302,7 @@ impl Fleet {
             return Pick::none("Finding computers");
         }
         let d = &cfg.defaults;
-        let Some(&i) = world.spread(kind, &[], 1, d).first() else {
+        let Some(i) = selected else {
             let mut eligible = world.machines.iter().filter(|m| m.eligible(&[]));
             let why = if self.stage == Stage::Checking {
                 "Checking computers"
@@ -313,6 +320,18 @@ impl Fleet {
                 } else {
                     "All agent slots in use"
                 }
+            } else if kind == Kind::Job {
+                "No compatible worker or local slot"
+            } else if eligible.clone().any(|m| {
+                m.used(kind) < m.cap(kind, d)
+                    && m.readiness == Readiness::Ready(Method::Provider)
+                    && tool.is_some_and(|t| !world.provider_allowed(m, t))
+            }) {
+                "Check API billing permission"
+            } else if eligible.clone().all(|m| m.readiness == Readiness::Missing) {
+                "CLI missing on enabled computers"
+            } else if eligible.clone().any(|m| m.readiness.verified() && m.used(kind) >= m.cap(kind, d)) {
+                "Signed-in computers are full"
             } else if eligible.any(|m| m.readiness == Readiness::SignedOut) {
                 "Sign in on a computer with room"
             } else {
@@ -327,10 +346,12 @@ impl Fleet {
             Kind::Job => "Compatible worker",
             Kind::Agent if !m.readiness.verified() => "Login unverified",
             Kind::Agent if m.readiness == Readiness::Ready(Method::Provider) => "Usage billing possible",
+            Kind::Agent if m.readiness == Readiness::Ready(Method::Unknown) => "Signed in, method unknown",
             Kind::Agent => "Signed in",
         };
         Pick {
             machine: Some(m.name.clone()),
+            route: None,
             reason: format!("{reason}, {open} free slot{}", if open == 1 { "" } else { "s" }),
         }
     }
@@ -338,11 +359,12 @@ impl Fleet {
 
 pub struct Pick {
     pub machine: Option<String>,
+    pub route: Option<Route>,
     pub reason: String,
 }
 
 impl Pick {
     fn none(reason: &str) -> Self {
-        Self { machine: None, reason: reason.into() }
+        Self { machine: None, reason: reason.into(), route: None }
     }
 }

@@ -6,17 +6,18 @@ Your machines as one pool for coding agents and test runs, built on
 [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`).
 
 ```sh
-herdr-pool run claude "Fix the flaky test in src/auth.ts"   # on whichever machine has room
+herdr-pool config                                           # preview placement and edit limits
+herdr-pool run claude "Fix the flaky test in src/auth.ts"   # find a signed-in computer with room
+herdr-pool exec -- npm run build                            # foreground build on a spare worker
 herdr-pool test -- npx vitest run                           # one suite, split across machines
 herdr-pool pull fix-the-flaky --apply                       # the agent's work, into your tree
 ```
 
-hc already runs terminals that outlive you, on any machine you add, and routes an
-agent's reports to the terminal that started it, across machines too. What it leaves
-to you is the part that makes several machines feel like one: deciding **where** work
-goes, getting **your code** there, and bringing the **work back**. herdr-pool does
-those three things and nothing else. It keeps no daemon and no state of its own
-beyond a cache.
+Sign in to your agent on one computer. Start a task from your laptop and
+herdr-pool finds that computer, sends your code and brings the work back.
+The agent can use other computers for dependency installs, builds and tests.
+hc runs the terminals, routes replies back to the parent and stores the
+reservations. There is no extra service to run.
 
 <p align="center">
   <img src="docs/media/demo.gif" width="960" alt="A terminal session. herdr-pool status shows three machines with very different room: this laptop at 38% CPU, an idle studio and a busy mini. Two Claude Code agents start, one on studio and one on the laptop. hc attach shows one of them at work on studio. A test suite runs as six shards over studio and the laptop and passes in 5 seconds. herdr-pool wait sees both agents finish, diff shows what one changed, and pull --apply brings it into the work tree.">
@@ -35,8 +36,13 @@ brew install jeffarese/tap/herdr-pool
 herdr-pool init          # sets the pool up and installs the agent skill
 ```
 
-`brew upgrade herdr-pool` updates it; then `herdr-pool skill install` refreshes the
-agent skill (`herdr-pool doctor` says when it is out of date). Apple silicon
+**Upgrading a shared pool?** Finish or recover existing jobs first. Before
+using worker offload, update herdr-pool wherever people or agents start
+or clean up shared jobs. Older clients can lose track of results in transit.
+Build-only workers need no herdr-pool install.
+
+Run `brew upgrade herdr-pool`, then `herdr-pool skill install` to refresh
+the agent skill. `herdr-pool doctor` reports stale copies. Apple silicon
 Macs and Linux get a prebuilt binary; Intel Macs build from source (Homebrew
 fetches Rust for that).
 
@@ -69,9 +75,9 @@ doesn't shadow the new one.
    lets you check its host key once.
 4. **hc there.** It asks before copying hc to machines that lack it (or have
    one too old to work with this one).
-5. **Ready to work.** For each machine it reads the login PATH, copies your hc
-   templates, and checks git, the agents and disk. It offers to set your git
-   identity where it is missing and to update hc where it is behind.
+5. **Ready to work.** It reads the login PATH, copies your hc templates and
+   checks Git, agent logins, worker routes and disk. Keep secrets out of
+   templates. It offers to set Git identity for agents and update old hc versions.
 6. **The skill.** It installs or updates the agent skill for Claude Code.
 
 One machine at a time: `herdr-pool add` (pick from what was found),
@@ -89,9 +95,76 @@ on each machine. So when you `run` Claude Code, herdr-pool records the trust
 Claude Code's own message suggests (`projects[<mirror>].hasTrustDialogAccepted`
 in `~/.claude.json` there). It does this once per repository and machine, and again
 after a run where Claude Code didn't take its task, and only where Claude Code is set
-up already. The file is replaced whole, and only if nothing changed it meanwhile.
-`trust = false` in the config turns it off; agents then wait at the question until
-you answer it with `hc attach`.
+up already. Update herdr-pool on that computer for the local trust helper.
+It can also use an installed Python 3 in isolated mode. If the check fails,
+attach to the named terminal and review the prompt there.
+`trust = false` in the config leaves the question for you to answer with
+`hc attach`.
+
+## One sign-in, two ways to work
+
+Install herdr-pool on the laptop where you type and on the computer that
+runs your agent. Sign in on the agent computer with `codex login` or
+`claude auth login` in its terminal. A headless Codex host can use
+`codex login --device-auth` if enabled. Keep credentials on that computer.
+
+| Where the agent runs | On the laptop | On studio |
+|---|---|---|
+| Laptop | Sign in and run `herdr-pool add mini` | No setup needed |
+| Studio | Run `herdr-pool add studio` | Sign in and run `herdr-pool add mini` |
+
+Here `mini` lends compute. It needs hc, Git and your project's tools.
+The agent host needs **its own hc link** to mini, even if the laptop
+already has one. The laptop can be signed out and have no link to mini.
+You can use `herdr-pool init` on each caller to set up those links.
+
+1. Open `herdr-pool config` on the laptop. Check the login, available slots
+   and setup route for your CLI. **Build / test** previews a command launched
+   from this laptop. The line below shows the worker reachable from the
+   selected agent host. `config --plain` and `config --json` are read-only.
+2. From a Git checkout with a commit, run
+   `herdr-pool run --name totals codex "Fix checkout totals and test the change"`.
+   Use `claude` instead if that's your signed-in agent. No host flag is needed.
+3. Follow the work with `herdr-pool wait totals --tail 20`, review
+   `herdr-pool diff totals`, then `herdr-pool pull totals --apply` and
+   `herdr-pool rm totals`.
+
+If setup stays on studio, run `herdr-pool doctor` and check that
+`herdr-pool` is on studio's login PATH. Run `herdr-pool exec --check` in
+a checkout **on studio** to see its choice or the reason no worker fits.
+`--check --for-agent` previews a future checkout without needing one.
+Check `hc machine ls` there and add the worker from studio if missing.
+After a PATH change, run `herdr-pool doctor --refresh` on the caller.
+
+### Setup, builds and tests
+
+After checkout, `run` checks from the agent's own directory. With a ready
+worker, the task footer asks the agent to use `herdr-pool exec -- <command>`
+for dependency tools, builds and tests. The first such command prepares the
+worker tree. Dependencies may be absent beside the agent. This works through
+the task instructions, so an agent that runs `npm test` directly runs it on
+the agent computer. The pool installs no shell hooks or command replacements.
+
+- Use `run --setup-on-agent` when editor or type tools need dependencies
+  beside the agent, even when that's studio. Workers still prepare their own trees.
+- With no suitable worker, a failed check, `--raw` or no usable task footer,
+  setup runs beside the agent as usual. `run --no-setup` skips automatic
+  setup for that tree and its agent's `exec` calls. Ordinary command jobs
+  and sharded tests keep their own setup.
+- Each `exec` picks again, preferring a worker with matching OS and CPU
+  architecture and a free job slot. If none fits or the copy fails before
+  launch, it can run on the agent computer when allowed and under its cap.
+  Deferred dependencies are installed there once if needed. A command that
+  may have started is never replayed automatically.
+
+Use foreground commands that need no login, input or interactive terminal.
+`exec` sends the current checkout, including untracked files, and runs from
+the same relative directory. Keep secrets out of the snapshot, setup and
+command arguments. The worker receives no agent login. Output, exit status
+and file changes come back, even on a test failure. Changes arrive unstaged.
+Ignored dependencies and build outputs stay on the worker. If both sides
+changed a file, your version stays and `exec` prints a recovery branch and
+the commands to inspect it and restore individual files.
 
 ## A session
 
@@ -106,8 +179,8 @@ and a small mini is busy with somebody's dev servers:
 
 **Hand out work.** `run` takes a snapshot of your work tree with your uncommitted
 changes, sends the machine only what it lacks of it (480 bytes here), gives the job
-a work tree of its own there with its dependencies installed, and starts the agent
-on its task. It ends with what to do next:
+a work tree of its own there and starts the agent. This example shows setup
+on the agent computer.
 
 ![herdr-pool run --name retries claude "Add retries to the webhook client": the snapshot, sent to studio, a work tree there, dependencies already installed, Claude Code told to trust the trees, and a card with the commands to watch it, wait for it and bring its work back](docs/media/run.png)
 
@@ -147,38 +220,43 @@ for them and pulls their work ([For agents](#for-agents)).
 
 ### Where work goes
 
-Machines differ, and so does how busy they are. Every time it places a job,
-herdr-pool asks each machine for its load and scores the ones with room. The
-lowest score wins:
+The scheduler checks the requested CLI on each candidate. For Codex and
+Claude it prefers verified subscription logins, then verified logins of
+unknown billing method. An unverified login is a last resort. A known API
+or provider login can incur usage charges. Automatic placement can use it
+when the same CLI uses that billing class here, or you explicitly allow that
+CLI on that destination. A one-time `--on` pin can also select it.
+
+Among suitable machines with room, load and limits matter.
 
 - **Agents** mostly wait on a model, so what counts most is how many the machine
   already runs against its `max_agents`, then its CPU and memory.
 - **Commands and test shards** use the CPU, so its load counts most, then how
   many it runs against `max_jobs`, then memory.
-- This machine starts a little ahead, since nothing has to be copied to it.
-  `weight` in the config favours a machine, `--needs big` keeps a job to machines
-  tagged `big`, and `--on` picks one yourself.
+- A busy laptop gets less work. `weight` can favour or spare a machine.
+  `--needs big` requires the tag. `--on` and `--here` stay pinned, including
+  on manual-only computers. Tags, reachability, login checks and caps still
+  apply. Use `--wait-slot` to wait for a busy slot.
 
 ## What happens on `run`
 
-1. **Place.** Every machine reports CPU load, free memory, and how many pool
-   agents and jobs it runs. The job goes to the machine with the lowest score
-   that still has room. Room is `max_agents` for agents and `max_jobs` for
-   commands and test shards. Agents you started by hand count while they are
-   working. `--on` picks the machine yourself; `--needs big` limits the choice
-   to tagged machines.
+1. **Place.** Reserve a slot before copying. The pool counts other launches
+   in progress and active agents you started by hand. `max_agents` limits
+   agents and `max_jobs` limits commands and test shards.
 2. **Snapshot.** Your work tree as it is now (uncommitted and untracked files
    included, ignored ones left out) becomes a commit, built in a scratch index.
    Your index and files are never touched.
-3. **Ship.** Each machine keeps a bare mirror of the repository, seeded from
-   `origin` the first time. Only the objects it lacks travel, as a git bundle over
+3. **Ship.** Each machine keeps a bare mirror of the repository. The first
+   copy can use `origin` unless its URL contains private options or embedded
+   access details. A build worker gets a bundle without the agent's origin.
+   Only the objects it lacks travel, as a git bundle over
    hc's connection: usually a few kilobytes. On this machine the mirror is a
    hardlinked clone and nothing is copied.
 4. **Lease a tree.** Each job gets its own git worktree, leased through a
    compare-and-swap document in that machine's hc core, so two runs never get
    the same one. Trees are reused: the next job resets to its own snapshot but
-   keeps ignored files (`node_modules`, `target/`). Dependencies are installed
-   again only when the lockfile changes.
+   keeps ignored files (`node_modules`, `target/`). Setup runs in the selected
+   tree when its command or watched files change, or after a fresh checkout.
 5. **Start.** An hc terminal in that tree, labelled with the job's name, tree
    and base, so hc itself is the registry. The PATH is the machine's login-shell
    PATH. A core started over ssh gets a bare PATH where Homebrew, node and the
@@ -190,6 +268,14 @@ lowest score wins:
 `pull` packs the tree's commits and uncommitted changes into one bundle, brings
 it back as branch `pool/<job>`, and with `--apply` applies the changes to your
 work tree.
+
+**If a start was never confirmed**, use Ctrl-C at the original launcher if
+it is still preparing. Check `herdr-pool ls --all` before retrying. A matching
+finished terminal shows the exit status and you can inspect and pull its
+changes. A starting checkout without a confirmed terminal may still need
+inspection. Slot expiry can let another job start while the original checkout
+and Git pin stay protected, even through `gc --force --purge`. Keep the lease
+intact and check the original host when it reconnects.
 
 ### What your machines keep
 
@@ -218,6 +304,8 @@ there: their session logs (`~/.claude/projects/<tree>`) stay unless you add
 | | |
 |---|---|
 | `status` | Machines: state, CPU, free memory, agents and jobs against their caps |
+| `config [--plain \| --json]` | Preview placement and worker routes, edit limits and billing preferences |
+| `exec -- <cmd>` | Run a foreground command and return output, edits and exit code. Use `exec --check` to preview a worker |
 | `run <prog> [task]` | Start an agent, template or command where there is room (`--on`, `--needs`, `--count N`, `--here`, `--wait-slot`) |
 | `ls` | Jobs on every machine, with state and tree |
 | `wait [job...]` | Until they stop working (`--any`, `--tail N`). Inside hc, `hc wait --children` does this |
@@ -303,7 +391,7 @@ that agent to end with a short summary.
 
 ## For agents
 
-`skills/herdr-pool/SKILL.md` is about 2.8 KB (roughly 700 tokens). It loads only
+`skills/herdr-pool/SKILL.md` is about 2.4 KB. It loads only
 when a task calls for it, and it covers the whole workflow, so an agent doesn't
 need hc's manual.
 The CLI is written for agents as much as for people:
@@ -341,8 +429,13 @@ The CLI is written for agents as much as for people:
 
 ## Config
 
-`~/.config/herdr-pool/config.toml` is optional; `herdr-pool help config` prints
-every field.
+Use `herdr-pool config` to preview changes. Select a computer and press Enter
+to edit it. Use **d** for defaults, **p** to spare the laptop, **x** to reset
+a field, **s** to save, **r** to refresh and **q** to quit. The **Codex API**
+and **Claude API** toggles allow possible charges on that computer's existing
+login independently. They give no computer access to another's credentials.
+The optional file is `~/.config/herdr-pool/config.toml`. Run
+`herdr-pool help config` for every field.
 
 ```toml
 [defaults]
@@ -353,22 +446,27 @@ max_jobs = 2        # commands and test shards at once
 max_jobs = 4
 tags = ["big"]
 weight = 1.5        # favour it
+# allow_provider_agents = ["codex"]   # opt in to possible Codex API charges
 
 [repo."acme/web"]
 setup = "npm ci --prefer-offline"
 test = "npx vitest run --shard={shard}/{total}"
 ```
 
-A repository can carry its own `.herdr-pool.toml` with `setup`, `setup_when`
-and `test`. Without one, setup comes from the lockfile (npm, pnpm, yarn or bun).
+For `exec` from an agent tree, the **agent computer** looks up the original
+repository name (such as `acme/web` or the original folder) in its own user
+config. Missing fields come from the checkout's `.herdr-pool.toml`. A
+laptop-only override stays on the laptop. Put shared setup in the repository,
+or configure it on studio if the agent runs there. Use `setup_when` to list
+files that trigger setup. The default uses the lockfile (npm, pnpm, yarn or bun).
 
 ## Limits
 
 - One job runs on one machine. herdr-pool splits work that can be split
   (agents, test shards); it doesn't spread one process over several machines.
 - Submodule contents don't travel in snapshots; their pinned commits do.
-- Each machine needs its own agent logins, toolchains and git identity.
-  `doctor` checks for those.
+- The computer running an agent needs that CLI and its login. Machines
+  making commits need a Git identity. Workers need the project's tools.
 - `init` looks at your machines with `ssh -o BatchMode=yes`, which stops ssh's own
   questions but not an ssh agent's: with 1Password, Secretive or a security key you
   may be asked to approve (or touch) once for each machine it looks at.
@@ -404,6 +502,10 @@ machine's system.
 
 ```sh
 cargo test                                       # unit tests, real git included
+cargo build --locked
+python3 -B tests/panel.py                       # mock hc, terminal and JSON
+python3 -B tests/panel.py --cores               # disposable hc sessions
+python3 -B tests/workflow.py                    # both sign-in routes, fallback and native billing
 cargo build --release && sh tests/integration.sh  # end to end with real hc
 HPIT_REMOTE=you@other-mac sh tests/integration.sh # ... with a real second machine
 cargo build --release && sh docs/demo/record.sh   # the video and stills above, again

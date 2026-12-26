@@ -4,9 +4,10 @@
 use crate::args;
 use crate::config::{self, Config};
 use crate::error::{Error, Result};
+use crate::exec::route::{self, Route};
 use crate::hc::{self, Env, Hc};
 use crate::out::{self, plural};
-use crate::pool::agent::{Agent, Readiness};
+use crate::pool::agent::{Agent, Method, Readiness};
 use crate::pool::{self, Kind, Machine, World, JOB};
 use crate::ui::{self, Tone};
 use serde_json::{json, Value};
@@ -365,6 +366,7 @@ pub struct Health {
     /// Only installed agents with a supported login check. An absent
     /// executable is already accounted for by `tools`.
     pub logins: Vec<(String, Readiness)>,
+    pub route: Option<Route>,
     pub email: String,
     pub user: String,
     pub disk_gb: Option<u64>,
@@ -383,7 +385,15 @@ impl Health {
 }
 
 fn parse_health(text: &str) -> Health {
-    let mut h = Health { tools: Vec::new(), logins: Vec::new(), email: String::new(), user: String::new(), disk_gb: None, os: String::new() };
+    let mut h = Health {
+        tools: Vec::new(),
+        logins: Vec::new(),
+        route: None,
+        email: String::new(),
+        user: String::new(),
+        disk_gb: None,
+        os: String::new(),
+    };
     for line in text.lines() {
         let Some((k, v)) = line.split_once('\t') else { continue };
         match k {
@@ -428,6 +438,11 @@ pub fn health_of<'m>(ms: &[&'m Machine], cfg: &Config, refresh: bool) -> Vec<(&'
                             health.logins.push((tool.clone(), status));
                         }
                     }
+                    if health.has_git() && (health.logins.iter().any(|(_, s)| s.usable())
+                        || health.agents().iter().any(|(t, _)| !Agent::direct(t).has_login()))
+                    {
+                        health.route = Some(route::check(m, None, &env, &crate::signal::stopped));
+                    }
                     Ok(health)
                 }))
             })
@@ -465,7 +480,7 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["refresh", "fix", "yes"], &["on", "needs"], false)?;
     if a.flag("help") {
         println!(
-            "herdr-pool doctor [--on M,N] [--needs T] [--refresh] [--fix [--yes]]\n\nChecks hc, git, agents, Codex and Claude logins, and disk space. --refresh\nasks each machine for its login PATH again. --fix can help with Git identity,\nhc versions, SSH and the agent skill. Agent sign-in stays in your terminal.\nWithout a terminal, --fix changes only what --yes allows."
+            "herdr-pool doctor [--on M,N] [--needs T] [--refresh] [--fix [--yes]]\n\nChecks hc, git, disk, agent logins and worker routes from the agent hosts.\nWorkers need hc, Git and build tools. Use herdr-pool config for placement.\n--refresh asks each machine for its login PATH again. --fix can help with Git\nidentity, hc versions, SSH and the agent skill. Sign in with the vendor CLI\non the agent host. Without a terminal, --fix changes only what --yes allows."
         );
         return Ok(0);
     }
@@ -521,8 +536,14 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
             parts.push(format!("{gb} GB free"));
         }
         let agents = h.agents().iter().map(|(t, v)| {
-            let ready = h.logins.iter().any(|(tool, status)| tool == t && status.verified());
-            format!("{t} {v}{}", if ready { " ready" } else { "" })
+            let login = h.logins.iter().find(|(tool, _)| tool == t).map(|(_, s)| s);
+            let status = match login {
+                Some(Readiness::Ready(Method::Provider)) => " ready (API charges possible)",
+                Some(Readiness::Ready(Method::Subscription)) => " ready (subscription)",
+                Some(Readiness::Ready(Method::Unknown)) => " ready (method unknown)",
+                _ => "",
+            };
+            format!("{t} {v}{status}")
         }).collect::<Vec<_>>();
         let sep = format!(" {} ", ui::sep());
         let mut summary = parts.join(&sep);
@@ -535,17 +556,39 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
         if !h.has_git() {
             f.push(Finding { tone: Tone::Bad, what: "git is missing (or not on its login PATH)".into(), fix: Some("install git there".into()) });
         }
-        if h.agents().is_empty() {
-            let names = cfg.defaults.agents.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
-            f.push(Finding {
-                tone: Tone::Bad,
-                what: format!("none of the agents ({names}, ...) is on its login PATH"),
-                fix: Some("install one there and log in once; doctor --refresh if it is installed".into()),
-            });
+        if h.has_git() && agents.is_empty() {
+            summary += &format!("{sep}build worker · no agent login needed");
+        }
+        if let Some(route) = &h.route {
+            let plan = match route {
+                Route::Ready(worker) => format!("herdr-pool exec · setup and builds on {worker}"),
+                Route::NoWorker => format!("setup on {} · check hc links and free jobs there for offload", m.name),
+                _ => {
+                    f.push(Finding {
+                        tone: Tone::Warn,
+                        what: format!("Could not verify a build worker from {}", m.name),
+                        fix: Some(route.advice(&m.name)),
+                    });
+                    format!("setup on {}", m.name)
+                }
+            };
+            summary += if ui::pretty() { "\n" } else { &sep };
+            summary += &plan;
         }
         for (tool, status) in &h.logins {
             if !status.verified() {
                 let agent = Agent::direct(tool);
+                if *status == Readiness::SignedOut
+                    && reports.iter().any(|(_, r)| {
+                        r.as_ref().is_ok_and(|other| other.logins.iter().any(|(t, s)| t == tool && s.verified()))
+                    })
+                {
+                    // This is a valid one-login pool. Explain the optional
+                    // sign-in without making it a required repair.
+                    summary += if ui::pretty() { "\n" } else { &sep };
+                    summary += &format!("{tool} signed out · to run it here, {}", agent.remedy(*status));
+                    continue;
+                }
                 f.push(Finding {
                     tone: if status.usable() { Tone::Warn } else { Tone::Bad },
                     what: format!("{} {}", agent.name(), status.label()),
@@ -553,7 +596,7 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
                 });
             }
         }
-        if h.email.is_empty() {
+        if h.email.is_empty() && !agents.is_empty() {
             f.push(Finding {
                 tone: Tone::Bad,
                 what: "git user.email is unset there, so agents can't commit".into(),
@@ -573,6 +616,18 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
         found.push((m.name.clone(), f, summary));
     }
     let mut local = Vec::new();
+    if wanted.len() == world.machines.len()
+        && reports.iter().all(|(_, r)| r.as_ref().is_ok_and(|h| h.agents().is_empty()))
+    {
+        local.push(Finding {
+            tone: Tone::Warn,
+            what: "No agent found on the pool".into(),
+            fix: Some(
+                "For agent jobs, install one CLI and sign in once on its host with codex login or claude auth login"
+                    .into(),
+            ),
+        });
+    }
     if let Some(e) = &config_problem {
         local.push(Finding { tone: Tone::Bad, what: format!("config: {e}"), fix: Some(format!("fix {}", config::path().display())) });
     }
@@ -650,7 +705,7 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
     local.iter().for_each(show);
     println!();
     match problems {
-        0 => println!("  {} {}", ui::good(g.ok), ui::good("All good: every machine is ready for agents and tests")),
+        0 => println!("  {} {}", ui::good(g.ok), ui::good("Checks passed. See herdr-pool config for placement.")),
         n if n == signed_out => println!(
             "  {} {}  {}",
             ui::warn(g.warn),
