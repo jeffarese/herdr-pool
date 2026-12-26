@@ -69,8 +69,8 @@ doesn't shadow the new one.
    lets you check its host key once.
 4. **hc there.** It asks before copying hc to machines that lack it (or have
    one too old to work with this one).
-5. **Ready to work.** For each machine it reads the login PATH, copies your hc
-   templates, and checks git, the agents and disk. It offers to set your git
+5. **Ready to work.** For each machine it reads the login PATH, copies eligible
+   hc templates to agent hosts, and checks git, the agents and disk. It offers to set your git
    identity where it is missing and to update hc where it is behind.
 6. **The skill.** It installs or updates the agent skill for Claude Code.
 
@@ -89,9 +89,9 @@ on each machine. So when you `run` Claude Code, herdr-pool records the trust
 Claude Code's own message suggests (`projects[<mirror>].hasTrustDialogAccepted`
 in `~/.claude.json` there). It does this once per repository and machine, and again
 after a run where Claude Code didn't take its task, and only where Claude Code is set
-up already. The file is replaced whole, and only if nothing changed it meanwhile.
-`trust = false` in the config turns it off; agents then wait at the question until
-you answer it with `hc attach`.
+up already. Python 3 on the agent host checks for concurrent edits and replaces
+the file there. Only a status word comes back. With `trust = false`, missing
+Python 3 or a symlinked config, answer the question with `hc attach <address>`.
 
 ## A session
 
@@ -170,8 +170,9 @@ lowest score wins:
 2. **Snapshot.** Your work tree as it is now (uncommitted and untracked files
    included, ignored ones left out) becomes a commit, built in a scratch index.
    Your index and files are never touched.
-3. **Ship.** Each machine keeps a bare mirror of the repository, seeded from
-   `origin` the first time. Only the objects it lacks travel, as a git bundle over
+3. **Ship.** Each machine keeps a bare mirror of the repository. A plain HTTPS
+   or SSH origin can seed it. Local paths and URLs with embedded credentials
+   use a bundle instead. Only the objects it lacks travel, as a git bundle over
    hc's connection: usually a few kilobytes. On this machine the mirror is a
    hardlinked clone and nothing is copied.
 4. **Lease a tree.** Each job gets its own git worktree, leased through a
@@ -192,6 +193,19 @@ it back as branch `pool/<job>`, and with `--apply` applies the changes to your
 work tree.
 
 ### What your machines keep
+
+Only send work to computers you trust with the repository, its history and
+your uncommitted files. A snapshot can include untracked files. Setup scripts
+and templates are also code and text you choose to share. Keep credentials
+out of all three. The pool filters common credential formats, but it cannot
+recognize every secret in arbitrary code, prose or command output.
+
+Compute-only machines receive no agent templates. On agent hosts, `refresh`
+copies simple Markdown templates for selected programs. Keep templates with
+embedded environment assignments, profile selectors or private settings on
+the host. Dependency installation runs with the destination's home and
+executable path. The pool records a success checksum and discards installer
+output, which can include registry credentials.
 
 A machine that ran a job keeps a copy of the repository under its pool root
 (`~/.herdr-pool` unless `root` says otherwise). The mirror holds its history:

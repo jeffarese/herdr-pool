@@ -92,7 +92,7 @@ fn parse_copies(text: &str) -> Vec<Copy> {
                 tree_count: n(f[3]) as usize,
                 jobs: Vec::new(),
                 used: n(f[4]) * 1000,
-                origin: f.get(5).map(|o| o.trim().to_string()).unwrap_or_default(),
+                origin: f.get(5).filter(|o| crate::git::display_origin(o)).map(|o| o.to_string()).unwrap_or_default(),
             })
         })
         .collect()

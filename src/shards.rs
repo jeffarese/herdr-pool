@@ -307,7 +307,7 @@ struct Lane<'a> {
 /// What the live board shows: each shard, and lanes still installing.
 struct View {
     shards: Vec<Line>,
-    setups: Vec<(String, String)>,
+    setups: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -334,7 +334,7 @@ impl View {
         let mut lines: Vec<String> = self
             .setups
             .iter()
-            .map(|(m, cmd)| format!("  {} installing dependencies on {m}  {}", ui::accent(frame), ui::dim(cmd)))
+            .map(|m| format!("  {} installing dependencies on {m}", ui::accent(frame)))
             .collect();
         for (i, l) in self.shards.iter().enumerate() {
             let n = format!("{:>w$}/{total}", i + 1);
@@ -460,11 +460,11 @@ impl Lane<'_> {
         let dir = sync::checkout(hc, m, key, slot, self.sha, None, self.fresh, job, env)?;
         if let Some((cmd, files)) = &self.setup {
             if let Ok(mut v) = self.view.lock() {
-                v.setups.push((m.name.clone(), cmd.clone()));
+                v.setups.push(m.name.clone());
             }
             let set = sync::setup(hc, m, key, slot, cmd, files, env);
             if let Ok(mut v) = self.view.lock() {
-                if let Some(at) = v.setups.iter().position(|(name, _)| *name == m.name) {
+                if let Some(at) = v.setups.iter().position(|name| *name == m.name) {
                     v.setups.remove(at);
                 }
             }

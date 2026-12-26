@@ -30,7 +30,7 @@ pub struct RepoRules {
     pub outputs: BTreeSet<String>,
 }
 
-fn relative_file(s: &str) -> bool {
+pub(crate) fn relative_file(s: &str) -> bool {
     !s.contains('\\')
         && !s.chars().any(char::is_control)
         && s.split('/').all(|c| !matches!(c, "" | "." | "..") && !c.eq_ignore_ascii_case(".git"))
@@ -108,9 +108,10 @@ impl Repository {
     }
 
     fn validate(&self) -> Result<()> {
-        if !crate::repos::is_key(&self.key) || self.setup_when.iter().flatten().any(|s| !relative_file(s)) {
-            fail!("invalid repository key or setup input");
+        if !crate::repos::is_key(&self.key) {
+            fail!("invalid repository key");
         }
+        crate::transfer::check_setup(self.setup.as_deref().unwrap_or(""), self.setup_when.as_deref().unwrap_or_default())?;
         self.rules.validate()
     }
 }
