@@ -5,6 +5,7 @@ helper by a different alias, and cannot see the caller at all. The fixture
 owns and reaps every child, including a blocked installer on cancellation.
 """
 import base64
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -532,31 +533,15 @@ def prerequisites(host):
     print("ok  local projects and programs, declared prerequisites and ignored .env keep work on host")
 
 
-def fixture(binary, scenario, capture=None):
-    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Controller)
+@contextmanager
+def cluster(binary, controller=Controller):
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), controller)
     with tempfile.TemporaryDirectory(prefix="pool-prepare-") as work, server as host:
         setup(host, Path(work).resolve(), binary)
         thread = threading.Thread(target=host.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
         try:
-            if scenario == "lifecycle":
-                lifecycle(host, capture)
-            elif scenario in ("cancel", "parent"):
-                cancel(host, scenario)
-            else:
-                scenarios = {
-                    "cache": cache,
-                    "local": local_host,
-                    "writes": write_faults,
-                    "waiting": waiting,
-                    "transfer": transfer_stop,
-                    "uncertain": uncertain,
-                    "finish": lost_finish,
-                    "failures": failures,
-                    "incompatible": incompatible,
-                    "prerequisites": prerequisites,
-                }
-                scenarios[scenario](host)
+            yield host
         finally:
             host.release.set()
             host.exited.set()
@@ -573,6 +558,28 @@ def fixture(binary, scenario, capture=None):
                     proc.communicate()
             host.shutdown()
             thread.join()
+
+
+def fixture(binary, scenario, capture=None):
+    with cluster(binary) as host:
+        if scenario == "lifecycle":
+            lifecycle(host, capture)
+        elif scenario in ("cancel", "parent"):
+            cancel(host, scenario)
+        else:
+            scenarios = {
+                "cache": cache,
+                "local": local_host,
+                "writes": write_faults,
+                "waiting": waiting,
+                "transfer": transfer_stop,
+                "uncertain": uncertain,
+                "finish": lost_finish,
+                "failures": failures,
+                "incompatible": incompatible,
+                "prerequisites": prerequisites,
+            }
+            scenarios[scenario](host)
 
 
 if __name__ == "__main__":

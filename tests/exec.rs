@@ -1,0 +1,87 @@
+//! Each fixture starts a complete three-core cluster and real check
+//! processes. Cap concurrent clusters so a busy CI runner doesn't turn
+//! the short agent deadlines into a test of process startup throughput.
+use std::sync::Mutex;
+
+static CLUSTERS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
+
+fn exercise(index: usize, scenario: &str) {
+    let _cluster = CLUSTERS[index].lock().unwrap_or_else(|e| e.into_inner());
+    let result = std::process::Command::new("python3")
+        .args(["-I", "-S", "tests/exec.py", env!("CARGO_BIN_EXE_herdr-pool"), scenario])
+        .status();
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => eprintln!("exec fixture needs Python 3"),
+        other => assert!(other.unwrap().success(), "{scenario}"),
+    }
+}
+
+#[test]
+fn dirty_tree_nested_directory_and_exact_argv() {
+    exercise(0, "fidelity");
+}
+
+#[test]
+fn binary_streams_exit_status_and_signals() {
+    exercise(1, "streams");
+}
+
+#[test]
+fn concurrent_checks_do_not_share_trees() {
+    exercise(0, "concurrent");
+}
+
+#[test]
+fn saturation_deadline_and_release() {
+    exercise(1, "deadline");
+}
+
+#[test]
+fn interrupt_and_parent_exit() {
+    exercise(0, "cancel");
+}
+
+#[test]
+fn sandbox_command_denial_and_lost_replies() {
+    exercise(1, "faults");
+}
+
+#[test]
+fn host_can_work_during_helper_install() {
+    exercise(0, "installer");
+}
+
+#[test]
+fn reclaim_and_reassign_after_idle_hour() {
+    exercise(1, "aged");
+}
+
+#[test]
+fn native_stdin_and_cold_fallback() {
+    exercise(0, "native");
+}
+
+#[test]
+fn output_while_running_beyond_machine_exec_limit() {
+    exercise(1, "long_run");
+}
+
+#[test]
+fn killed_client_expires_without_touching_sibling() {
+    exercise(0, "watchdog");
+}
+
+#[test]
+fn disconnected_client_expires_without_touching_sibling() {
+    exercise(1, "disconnect");
+}
+
+#[test]
+fn exit_releases_compute_before_collection() {
+    exercise(0, "collection");
+}
+
+#[test]
+fn edit_during_transfer_and_ownership_loss() {
+    exercise(1, "revalidation");
+}

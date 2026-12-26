@@ -43,6 +43,7 @@ impl Destination {
                 since: now_ms(),
                 by: job.host_id.clone(),
                 pulled: None,
+                check: None,
             };
             requested = true;
             let slot = sync::take(&mut hc, m, &repo.key, &lease).map_err(|_| transfer)?;

@@ -13,9 +13,10 @@ use crate::{sharing, sync};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct Plan {
     pub setup: Option<(String, Vec<String>)>,
-    tools: BTreeSet<String>,
+    pub(crate) tools: BTreeSet<String>,
 }
 
 impl Plan {
@@ -210,7 +211,7 @@ pub(crate) fn reserve(job: &JobContext, plan: &Plan, cfg: &Config, limit: &Deadl
         if e.msg == "job limit reached" {
             return Reason::HelperBusy;
         }
-        if let Ok(mut hc) = Hc::connect_until(&readiness::deadline()) {
+        if let Ok(mut hc) = Hc::connect_until(limit) {
             let _ = capacity::abandon_unsent(&mut hc, &machine, job);
         }
         if hc.disconnected() {

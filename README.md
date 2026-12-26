@@ -74,7 +74,8 @@ doesn't shadow the new one.
    shows what can travel and asks you to confirm.
 6. **Check the pool.** Run `herdr-pool doctor` to see each agent's login,
    direct helper connections and any fixes. Compute-only helpers need hc,
-   Git and the tools for their work. Only agent hosts need agent logins.
+   Git and the tools for their work. [Agent checks](docs/sharing.md#running-a-check)
+   also use Python 3 on the helper. Only agent hosts need agent logins.
 
 One machine at a time: `herdr-pool add` (pick from what was found),
 `herdr-pool add user@host`, or `herdr-pool add --via '<command>' --name N` for
@@ -239,6 +240,7 @@ there: their session logs (`~/.claude/projects/<tree>`) stay unless you add
 | `panel [--once]` | [See live work](docs/sharing.md#live-pool-panel) and press `e` to [edit roles, pause new work or set limits](docs/sharing.md#edit-one-computer) |
 | `status` | Machine roles, CPU, free memory, live and reserved slots, and current work |
 | `run <prog> [task]` | Start an agent, template or command where there is room (`--on`, `--needs`, `--count N`, `--here`, `--wait-slot`) |
+| `exec -- <cmd> [args...]` | [Run a check](docs/sharing.md#running-a-check) from a shared agent tree with the current edits and working directory |
 | `ls` | Jobs, trees and addresses, with [activity under each shared agent](docs/sharing.md#following-a-job) |
 | `wait [job...]` | Until they stop working (`--any`, `--tail N`). Inside hc, `hc wait --children` does this |
 | `diff <job>` / `cat <job> <path>` | Its changes so far, or a file from its tree |

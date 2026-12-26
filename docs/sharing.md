@@ -295,13 +295,60 @@ Changing the lockfile or configured setup inputs invalidates the mark.
 on both hops. Idle agents hold no helper slots. A prepared tree can be
 reused or reclaimed at any time.
 
-When placing a check, call `prepare::Plan::new` again with the current
-snapshot and actual executable. This applies local program rules and
-requests the command's tools in addition to the setup tools. Use
-`prepare::reserve` with the check's deadline and a new operation ID.
-Acquire a separate tree lease and verify project-relative programs in
-that checkout after setup. A past preparation gives no right to reuse
-a slot or to assume that the agent's edits have already been sent.
+## Running a check
+
+From a shared agent's pool tree, use `exec` for an approved check that
+can run with empty input. For example, from a package directory run
+
+```sh
+herdr-pool exec -- cargo test -- "parser handles spaces" </dev/null
+```
+
+The check sees that directory and the latest Git snapshot, including
+uncommitted edits and new files. A terminal, pipe or redirected input
+file keeps the original command in the current environment. Interactive
+work needs the agent's own terminal.
+
+Each check reserves a compute slot on a compatible, ready helper or,
+if none is ready, on the agent host. A helper needs Git, Python 3 and
+the project's tools on its login PATH. It needs no agent login. The
+supervisor passes the command its exact arguments and only the helper's
+HOME and PATH. Choose commands you trust on that computer. Keep checks
+that need private inputs, a particular environment or local state on
+the host with the [repository rules](#repository-rules).
+
+Preparation can finish long before a check starts. Each operation takes
+its own worktree lease before checkout, checks setup inputs in that tree,
+and verifies the snapshot and ownership again before launch. A cold
+install, missing tool or incompatible platform can keep a check on the
+host. A second check can use a separate slot and tree while the first
+is still running or collecting results.
+
+When both destinations are busy, a caller with a known command limit can
+pass the time available for this invocation in
+`HERDR_POOL_COMMAND_TIMEOUT_MS`. Probes, retries and waits share up to
+four seconds, with time reserved to report a non-start. Without a known
+limit the pool tries once and skips the queue. A full pool returns a
+nonzero status and explains that the check never ran.
+
+Standard output and standard error stream back separately, including
+binary data. Failure messages identify the computer on standard error.
+The caller receives the command's exit code or signal. A short-lived hc
+terminal supervises the command, so the 600-second limit on individual
+`machine.exec` requests does not limit the check. Reads use bounded byte
+ranges in a private directory under the helper's pool `tmp` directory.
+The supervisor stops its own process group on cancellation, agent exit
+or 35 seconds without renewal. A lost launch reply never starts a second
+copy. If the outcome is unknown, check `herdr-pool ls --all` after
+reconnecting. A later admission or `gc` reconciles confirmed exits.
+When the caller has disappeared, `gc` also saves a matching terminal's
+exit in the host's check history before removing the terminal.
+
+Compute is free as soon as the terminal confirms exit. The tree remains
+leased through collection. If a check leaves source changes, declares
+outputs or cannot verify that the tree is empty, the pool reports
+`results pending` with the helper and operation ID. The checkout stays
+protected, including during `gc --force` and `repos rm`.
 
 ## Following a job
 

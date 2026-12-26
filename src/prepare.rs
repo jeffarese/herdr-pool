@@ -58,7 +58,7 @@ pub(crate) fn command(args: &[String]) -> Result<i32> {
     let host = &world.machines[0];
     let Some(job) = JobContext::read(&mut hc, host, operation)? else { return Ok(1) };
     let child = job.next_operation()?;
-    let parent = Parent { local, job: &job, stopped: Cell::new(None), control: RefCell::new(hc) };
+    let parent = Parent::new(local, &job, hc);
     let entry = |state| Entry::new(&child, Kind::Preparation, state);
     let _ = entry(State::Waiting).record();
     let result = parent.run(host, &child);
@@ -71,15 +71,28 @@ pub(crate) fn command(args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-struct Parent<'a> {
-    local: &'a str,
+pub(crate) struct Parent<'a> {
+    pub(crate) local: &'a str,
     job: &'a JobContext,
     stopped: Cell<Option<Reason>>,
     control: RefCell<Hc>,
 }
 
-impl Parent<'_> {
-    fn terminal(&self) -> std::result::Result<Value, Reason> {
+impl<'a> Parent<'a> {
+    pub(crate) fn new(local: &'a str, job: &'a JobContext, control: Hc) -> Self {
+        Self { local, job, stopped: Cell::new(None), control: RefCell::new(control) }
+    }
+
+    pub(crate) fn supervise(&self) {
+        self.control.borrow_mut().supervise();
+    }
+
+    pub(crate) fn wait(&self, seconds: f64) -> std::result::Result<(), Reason> {
+        self.control.borrow_mut().call("terminal.wait", json!({"terminal":self.local, "timeout":seconds}))
+            .map(|_| ()).map_err(|_| Reason::Disconnected)
+    }
+
+    pub(crate) fn terminal(&self) -> std::result::Result<Value, Reason> {
         if signal::stopped() {
             return Err(Reason::Cancelled);
         }
@@ -101,7 +114,7 @@ impl Parent<'_> {
         Ok(t)
     }
 
-    fn check(&self) -> std::result::Result<(), Reason> {
+    pub(crate) fn check(&self) -> std::result::Result<(), Reason> {
         if let Some(why) = self.stopped.get() {
             return Err(why);
         }
@@ -110,7 +123,7 @@ impl Parent<'_> {
 
     /// The immutable base stays valid even when the agent is already
     /// editing. Never derive the repo key or an origin from this checkout.
-    fn source(&self, host: &Machine, t: &Value) -> Result<(Repo, String, std::path::PathBuf)> {
+    pub(crate) fn source(&self, host: &Machine, t: &Value) -> Result<(Repo, String, std::path::PathBuf)> {
         let key = &self.job.repo.as_ref().ok_or("no repository")?.key;
         let (tree, number) = label(t, TREE).and_then(|s| s.split_once('/')).ok_or("missing tree")?;
         let slot: u32 = number.parse().ok().filter(|n| *n > 0).ok_or("invalid slot")?;
@@ -118,6 +131,7 @@ impl Parent<'_> {
         let held = leases.held(key, slot).ok_or("tree already released")?;
         if key != tree
             || held.kind != "agent"
+            || held.by != self.job.caller_id
             || held.terminal.as_deref() != Some(self.local)
             || held.operation.as_ref() != Some(&self.job.operation_id)
             || held.parent.as_ref() != Some(&self.job.parent_id)
@@ -132,7 +146,7 @@ impl Parent<'_> {
         let dir = root.join("trees").join(key).join(slot.to_string()).canonicalize()?;
         let mirror = root.join("repos").join(format!("{key}.git")).canonicalize()?;
         let actual = git(&dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-        if dir != std::env::current_dir()?.canonicalize()? || Path::new(&actual).canonicalize()? != mirror {
+        if !std::env::current_dir()?.canonicalize()?.starts_with(&dir) || Path::new(&actual).canonicalize()? != mirror {
             fail!("unexpected agent mirror");
         }
         let repo = Repo { root: dir, key: key.clone(), names: vec![], origin: None };
@@ -160,10 +174,7 @@ impl Parent<'_> {
             }
             // No compute slot or tree held while queueing. Wake immediately
             // on parent exit, with bounded backoff on a full helper.
-            self.control
-                .borrow_mut()
-                .call("terminal.wait", json!({"terminal":self.local, "timeout":interval}))
-                .map_err(|_| Reason::Disconnected)?;
+            self.wait(interval)?;
             interval = (interval * 2.0).min(1.0);
         }
     }

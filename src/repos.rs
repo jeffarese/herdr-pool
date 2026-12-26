@@ -31,8 +31,9 @@ the work trees jobs ran in, dependencies included. rm and gc keep both
 repos rm deletes this repository's copy (or those named: a path, or a name
 as repos lists it) on every machine, or on the --on ones; --all deletes
 every repository's. A copy stays where a job still runs in it or holds
-work you haven't pulled (--force drops that work). Claude Code's session
-logs of agents that worked in it stay unless --agent-logs.";
+work you haven't pulled (--force drops that work). Pending check results
+stay protected even with --force. Claude Code's session logs of agents
+that worked in it stay unless --agent-logs.";
 
 pub fn repos(argv: &[String]) -> Result<i32> {
     match argv.first().map(String::as_str) {
@@ -508,6 +509,7 @@ fn mark(by: &str) -> Lease {
         since: crate::state::now_ms(),
         by: by.into(),
         pulled: None,
+        check: None,
     }
 }
 
@@ -538,6 +540,8 @@ fn delete_on(hc: &mut Hc, world: &World, m: &Machine, key: &str, force: bool, lo
         let (Ok(slot), Some(l)) = (slot.parse::<u32>(), lease) else { continue };
         match jobs::give_back(hc, world, m, key, slot, l, force, false, &env, here) {
             GaveBack::Freed(job) => freed.push(job),
+            GaveBack::Busy(job) if l.check.is_some() => holds.push(format!("{job} may still be running or collecting results")),
+            GaveBack::Pending(job) => holds.push(format!("{job} has pending check results")),
             GaveBack::Busy(job) => holds.push(format!("{job} is still at work there (herdr-pool rm {job} ends it)")),
             GaveBack::Kept(job) => holds.push(format!("{job} has work you haven't pulled (herdr-pool pull {job}, or --force drops it)")),
             GaveBack::Unsure(job, why) => holds.push(format!("{job}: couldn't tell whether its work was pulled ({why}); --force drops it")),
