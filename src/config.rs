@@ -25,6 +25,10 @@ pub struct Defaults {
     pub max_agents: u32,
     /// Commands and test shards a machine takes at once: they use its CPUs.
     pub max_jobs: u32,
+    /// Shared work requires at least this percentage of free memory.
+    pub min_free_pct: u32,
+    /// Only compute is subject to this one-minute load per logical CPU.
+    pub max_load_per_core: f64,
     /// Whether this machine is part of the pool.
     pub local: bool,
     /// Programs that are agents: they get a task footer and count as agents.
@@ -41,6 +45,8 @@ impl Default for Defaults {
         Defaults {
             max_agents: 8,
             max_jobs: 2,
+            min_free_pct: 10,
+            max_load_per_core: 1.0,
             local: true,
             agents: [
                 "claude", "codex", "pi", "gemini", "opencode", "amp", "cursor-agent", "aider", "goose", "crush", "droid",
@@ -59,6 +65,8 @@ impl Default for Defaults {
 pub struct MachineConf {
     pub max_agents: Option<u32>,
     pub max_jobs: Option<u32>,
+    pub min_free_pct: Option<u32>,
+    pub max_load_per_core: Option<f64>,
     /// What it is good for: `--needs big` only picks machines tagged `big`.
     pub tags: Vec<String>,
     /// Above 1 favours it, below 1 spares it.
@@ -105,7 +113,13 @@ pub fn load() -> Result<Config> {
 }
 
 pub fn parse(text: &str) -> Result<Config> {
-    toml::from_str(text).map_err(|e| Error::new(e.message().to_string()))
+    let cfg: Config = toml::from_str(text).map_err(|e| Error::new(e.message().to_string()))?;
+    let limits = |machine: &MachineConf| crate::policy::Limits::for_caller(&cfg.defaults, machine).validate();
+    limits(&MachineConf::default())?;
+    for (name, machine) in &cfg.machine {
+        limits(machine).map_err(|e| e.context(&format!("machine.{name}")))?;
+    }
+    Ok(cfg)
 }
 
 impl Config {
@@ -120,6 +134,10 @@ impl Config {
             .ok()
             .and_then(|t| toml::from_str::<RepoConf>(&t).ok())
             .unwrap_or_default();
+        self.repo_overrides(names, own)
+    }
+
+    pub(crate) fn repo_overrides(&self, names: &[String], own: RepoConf) -> RepoConf {
         let mine = names
             .iter()
             .find_map(|n| self.repo.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.clone()))

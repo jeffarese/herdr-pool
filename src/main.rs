@@ -9,6 +9,7 @@
 mod error;
 mod args;
 mod config;
+pub mod context;
 mod discover;
 mod fleet;
 mod git;
@@ -16,9 +17,12 @@ mod hc;
 mod jobs;
 mod onboard;
 mod out;
+pub mod policy;
 mod pool;
 mod repos;
 mod shards;
+#[cfg(test)]
+mod sharing_tests;
 mod signal;
 mod state;
 mod sync;
