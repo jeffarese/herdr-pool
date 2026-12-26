@@ -19,7 +19,9 @@ use crate::pool::{self, Machine, BASE, JOB, KIND, RUN};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod cleanup;
 mod collector;
+use cleanup::{guarded, Target};
 pub use collector::Collector;
 
 pub const DOC: &str = "herdr-pool";
@@ -64,9 +66,38 @@ impl Lease {
     }
 
     /// Only the originating core can prove a foreground caller has gone.
-    pub fn collecting(&self, here: &str) -> bool {
-        let Some(lock) = &self.collector else { return self.kind == "exec" };
-        here.is_empty() || self.by != here || self.claim.as_deref().is_none_or(|id| !lock.abandoned(id))
+    pub fn collection_hold(&self, here: &str) -> Option<String> {
+        const CALLER: &str = "The caller may still be collecting the result.\nUse Ctrl-C where you started exec, or run cleanup there after it exits.";
+        const MISSING: &str = "Cannot verify ownership.\nCheck herdr-pool ls --all on the computer that started exec.\nIf the checkout is intact, use diff and cat to recover files there.";
+        if self.kind != "exec" && self.collector.is_none() {
+            return None;
+        }
+        let (Some(lock), Some(id)) = (&self.collector, &self.claim) else { return Some(MISSING.into()) };
+        if here.is_empty() || self.by != here {
+            return Some(CALLER.into());
+        }
+        match lock.abandoned(id) {
+            Some(true) => None,
+            Some(false) => Some(CALLER.into()),
+            None => Some(format!(
+                "Cannot verify ownership at {:?}.\nRetry here with the original state folder. Check HERDR_POOL_STATE and XDG_STATE_HOME.\nIf the checkout is intact, use diff and cat to recover files.",
+                Collector::path()
+            )),
+        }
+    }
+
+    /// Old clients drop fields they don't understand when writing an
+    /// unrelated lease. This comparison permits read-only advice only.
+    pub fn missing_proof_from(&self, owner: &Self) -> bool {
+        if self.kind != "exec" || self.collector.is_some() {
+            return false;
+        }
+        let mut expected = owner.clone();
+        expected.collector = None;
+        if self.claim.is_none() {
+            expected.claim = None;
+        }
+        *self == expected
     }
 
     pub fn owned_by(&self, owner: &Self) -> bool {
@@ -187,16 +218,23 @@ pub fn take(claim: &Slot, m: &Machine, key: &str, lease: &Lease) -> Result<u32> 
             if doc.trees.get(ALL_COPIES).and_then(closed).is_some() {
                 fail!("{}: repos rm is clearing temporary files. Try again in a moment", m.name);
             }
+            // Supersede expired marks in the same CAS. A late cleanup
+            // must not regain authority when this job has finished.
+            doc.trees.remove(ALL_COPIES);
             let slots = doc.trees.entry(key.into()).or_default();
             if closed(slots).is_some() {
                 fail!("{}: this repository's copy there is being deleted (repos rm); try again in a moment", m.name);
             }
+            slots.remove(CLOSED);
             let free = slots.iter().filter(|(_, l)| l.is_none()).filter_map(|(s, _)| s.parse::<u32>().ok()).min();
             let slot = free.unwrap_or_else(|| slots.keys().filter_map(|s| s.parse::<u32>().ok()).max().unwrap_or(0) + 1);
             slots.insert(slot.to_string(), Some(lease.clone()));
             attempted = Some((slot, version));
             match hc.doc_set(on, DOC, &serde_json::json!(doc), version) {
-                Ok(next) if next > version => return Ok(slot),
+                Ok(next) if next > version => {
+                    cleanup::protect(hc, m, key, slot, &lease.job)?;
+                    return Ok(slot);
+                }
                 Ok(_) => fail!("missing tree lease acknowledgement"),
                 Err(e) if e.kind == "conflict" => attempted = None,
                 Err(e) => return Err(e.into()),
@@ -328,6 +366,9 @@ pub fn forget_copy(hc: &mut Hc, m: &Machine, key: &str, mark: &Lease) -> Result<
     edit(hc, m, |doc| {
         let empty = match doc.trees.get_mut(key) {
             Some(slots) => {
+                if slots.get(CLOSED).and_then(Option::as_ref) != Some(mark) {
+                    return Ok(());
+                }
                 slots.retain(|slot, l| match l {
                     None => false,
                     Some(l) => slot != CLOSED || l != mark,
@@ -473,10 +514,25 @@ rm -f "$mark"
 if sh -c "$cmd" > "$log" 2>&1; then printf '%s' "$sum" > "$mark"; echo ran; else tail -n 25 "$log" >&2; exit 1; fi
 "#;
 
+/// The lease and terminal can outlive a removed checkout. Another linked
+/// tree of this mirror can see the same refs, so check Git's backlink too.
+/// Use the same checks before staging files and before promising recovery.
+const OPEN_RESULT: &str = r#"case "$root" in /*) ;; *) root="$PWD/$root" mirror="$PWD/$mirror" ;; esac
+tree="$root/trees/$key/$3" job=$4 base=$5
+original_checkout() {
+  [ ! -L "$tree" ] && [ -f "$tree/.git" ] && [ ! -L "$tree/.git" ] &&
+  cd "$tree" &&
+  [ "$(git rev-parse --git-common-dir)" -ef "$mirror" ] &&
+  gitdir=$(git rev-parse --git-dir) &&
+  (cd "$gitdir" && [ "$(cat gitdir)" -ef "$tree/.git" ]) &&
+  [ "$(git rev-parse --verify "refs/herdr-pool/$job^{commit}")" = "$base" ]
+}
+original_checkout 2>/dev/null || { echo "The original worker checkout is missing or changed." >&2; exit 1; }
+"#;
+
 /// The tree's work as one commit on top of what the job committed:
 /// `same`, `changed`, or ready to fetch (`path` here, `bundle` from afar).
-const RESULT: &str = r#"slot=$3 job=$4 base=$5 mode=$6
-cd "$root/trees/$key/$slot"
+const RESULT: &str = r#"mode=$6
 i=$(mktemp)
 cp "$(git rev-parse --git-path index)" "$i" 2>/dev/null || :
 GIT_INDEX_FILE="$i" git add -A
@@ -639,9 +695,10 @@ fn deleted(text: &str) -> Deleted {
 
 /// Deletes `key`'s copy on `m`: mirror and trees. Claude Code's session logs
 /// of agents that worked in those trees go too with `logs`, else are listed.
-pub fn delete_copy(hc: &mut Hc, m: &Machine, key: &str, logs: bool, env: &Env) -> Result<Deleted> {
+pub fn delete_copy(hc: &mut Hc, m: &Machine, key: &str, logs: bool, env: &Env, mark: &Lease) -> Result<Deleted> {
     let body = format!("{CLAUDE_LOGS}{DELETE}");
-    run(hc, m, &body, &[m.root(), key, if logs { "1" } else { "0" }], env, 600.0).map(|t| deleted(&t))
+    let args = [m.root(), key, if logs { "1" } else { "0" }];
+    guarded(hc, m, Target::Copy, mark, &body, &args, env, 600.0).map(|t| deleted(&t))
 }
 
 /// After every copy on `m` went: what is left of the pool's folder there.
@@ -650,9 +707,18 @@ pub fn sweep(hc: &mut Hc, m: &Machine, logs: bool, env: &Env, mark: &Lease) -> R
         fail!("the pool changed during cleanup. Kept temporary files and logs");
     }
     let body = format!("{CLAUDE_LOGS}{SWEEP}");
-    let result = run(hc, m, &body, &[m.root(), "", if logs { "1" } else { "0" }], env, 300.0);
-    reopen(hc, m, ALL_COPIES, mark)?;
-    result.map(|t| deleted(&t))
+    let args = [m.root(), "", if logs { "1" } else { "0" }];
+    let result = guarded(hc, m, Target::All, mark, &body, &args, env, 300.0);
+    match result {
+        Ok(text) => {
+            reopen(hc, m, ALL_COPIES, mark)?;
+            Ok(deleted(&text))
+        }
+        Err(e) => {
+            let _ = bounded(|line| reopen(line, m, ALL_COPIES, mark));
+            Err(e)
+        }
+    }
 }
 
 fn run(hc: &mut Hc, m: &Machine, body: &str, args: &[&str], env: &Env, timeout: f64) -> Result<String> {
@@ -741,6 +807,16 @@ pwd -P
     Ok(run(hc, m, make, &[m.root(), job], env, 15.0)?.trim_end().to_string())
 }
 
+/// Only suggest commands that can reach the original checkout and logs.
+pub fn recovery_files(hc: &mut Hc, m: &Machine, key: &str, slot: u32, owner: &Lease, env: &Env) -> Result<String> {
+    let check = r#"echo checkout
+for f in out err; do if [ -f "$root/tmp/$4.exec/$f" ]; then echo "$f"; fi; done
+"#;
+    let args = [m.root(), key, &slot.to_string(), &owner.job, &owner.base];
+    let result = run(hc, m, &format!("{OPEN_RESULT}{check}"), &args, env, 1.5)?;
+    result.strip_prefix("checkout\n").map(String::from).ok_or_else(|| Error::new("could not check worker files"))
+}
+
 /// Run the same setup *inside* the supervised terminal. An interrupted or
 /// long dependency install then has the same lifetime as the command.
 pub fn exec_setup(root: &str, repo: &Repo, slot: u32, sha: &str, cfg: &crate::config::Config) -> Option<String> {
@@ -801,7 +877,7 @@ pub fn bring_back(
         (Some(_), false) => "bundle",
     };
     let slot_s = slot.to_string();
-    let said = run(hc, m, RESULT, &[m.root(), key, &slot_s, job, base, mode], env, 300.0)?;
+    let said = run(hc, m, &format!("{OPEN_RESULT}{RESULT}"), &[m.root(), key, &slot_s, job, base, mode], env, 300.0)?;
     let line = said.lines().last().unwrap_or_default().to_string();
     // A path comes last and whole: it may hold spaces.
     let words: Vec<&str> = match line.split(' ').next() {
@@ -874,9 +950,28 @@ pub fn cat(hc: &mut Hc, m: &Machine, key: &str, slot: u32, file: &str, env: &Env
     }
 }
 
-pub fn drop_tree(hc: &mut Hc, m: &Machine, key: &str, slot: u32, job: &str, purge: bool, env: &Env) -> Result<()> {
-    let slot = slot.to_string();
-    run(hc, m, DROP, &[m.root(), key, &slot, job, if purge { "1" } else { "0" }], env, 120.0).map(|_| ())
+/// Release only this cleaner. A lost reply can close its line, so make
+/// the exact release on a fresh line in that case. Never repeat the drop.
+/// The worker guard still protects an operation that is running or late.
+pub fn drop_tree(hc: &mut Hc, m: &Machine, key: &str, slot: u32, cleaner: &Lease, purge: bool, env: &Env) -> Result<()> {
+    let job = cleaner.job.trim_start_matches('-');
+    let args = [m.root(), key, &slot.to_string(), job, if purge { "1" } else { "0" }];
+    let result = guarded(hc, m, Target::Tree(slot), cleaner, DROP, &args, env, 120.0);
+    if let Err(e) = result {
+        let _ = bounded(|line| release(line, m, key, slot, cleaner));
+        return Err(e);
+    }
+    let then = if purge { Then::Gone } else { Then::Free };
+    if !swap(hc, m, key, slot, Some(cleaner), then)? {
+        fail!("The checkout changed hands during cleanup. Check herdr-pool ls --all");
+    }
+    Ok(())
+}
+
+/// A shard run shares a snapshot ref, never a checkout at slot zero.
+pub fn drop_run(hc: &mut Hc, m: &Machine, key: &str, job: &str, base: &str, env: &Env) -> Result<()> {
+    let remove = r#"git -C "$mirror" update-ref -d "refs/herdr-pool/$3" "$4""#;
+    run(hc, m, remove, &[m.root(), key, job, base], env, 5.0).map(|_| ())
 }
 
 #[cfg(test)]
@@ -918,15 +1013,19 @@ mod tests {
         let owner: Lease = serde_json::from_value(record.clone()).unwrap();
         let t = serde_json::json!({"labels": {JOB: "check", KIND: "cmd", BASE: "abc", reservation::LABEL: "one"}});
         assert!(owner.matches(&t));
-        assert!(owner.collecting("laptop"));
+        assert!(owner.collection_hold("laptop").is_some());
         assert!(owner.owned_by(&owner));
         record.as_object_mut().unwrap().remove("collector");
         let stripped: Lease = serde_json::from_value(record).unwrap();
-        assert!(stripped.collecting("studio"));
+        assert!(stripped.collection_hold("studio").unwrap().contains("ownership"));
+        assert!(stripped.missing_proof_from(&owner));
+        assert!(Lease { claim: None, ..stripped.clone() }.missing_proof_from(&owner));
+        assert!(!Lease { claim: Some("two".into()), ..stripped.clone() }.missing_proof_from(&owner));
+        assert!(!Lease { job: "other".into(), ..stripped.clone() }.missing_proof_from(&owner));
         assert!(!stripped.matches(&t));
         assert!(!stripped.owned_by(&owner));
         let normal = Lease { kind: "cmd".into(), ..stripped };
-        assert!(!normal.collecting("studio"));
+        assert!(normal.collection_hold("studio").is_none());
         assert!(normal.matches(&t));
     }
 
@@ -1030,8 +1129,9 @@ new_mirror slow_clone
         assert_eq!(run(SETUP, &["~/.herdr-pool", "k", "1", "mkdir -p deps && echo x > deps/x", "lock"]).trim(), "warm");
 
         std::fs::write(Path::new(tree).join("new"), "work").unwrap();
-        assert!(run(RESULT, &["~/.herdr-pool", "k", "1", "j1", &snap, "check"]).starts_with("changed "));
-        let said = run(RESULT, &["~/.herdr-pool", "k", "1", "j1", &snap, "bundle"]);
+        let result = format!("{OPEN_RESULT}{RESULT}");
+        assert!(run(&result, &["~/.herdr-pool", "k", "1", "j1", &snap, "check"]).starts_with("changed "));
+        let said = run(&result, &["~/.herdr-pool", "k", "1", "j1", &snap, "bundle"]);
         let words: Vec<&str> = said.trim().split(' ').collect();
         assert_eq!(words[0], "bundle");
         assert!(Path::new(words[3]).exists());

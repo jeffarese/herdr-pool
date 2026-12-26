@@ -257,7 +257,7 @@ pub fn test(argv: &[String]) -> Result<i32> {
     for &i in machines.iter().filter(|_| !lane.retained.load(Ordering::SeqCst)) {
         if let Some(env) = envs.get(&i) {
             // The run's ref in that mirror (its trees went back already).
-            let _ = sync::bounded(|line| sync::drop_tree(line, &world.machines[i], &repo.key, 0, &run, false, env));
+            let _ = sync::bounded(|line| sync::drop_run(line, &world.machines[i], &repo.key, &run, &snap.sha, env));
         }
     }
     if signal::stopped() {
@@ -482,8 +482,7 @@ impl Lane<'_> {
         let _ = sync::bounded(|line| {
             let cleaner = sync::cleaner(&lease, &lease.by);
             if sync::finish_owned(line, m, key, slot, &lease, &cleaner)? {
-                let _ = sync::drop_tree(line, m, key, slot, &job, false, env);
-                sync::release(line, m, key, slot, &cleaner)?;
+                sync::drop_tree(line, m, key, slot, &cleaner, false, env)?;
             }
             Ok(())
         });

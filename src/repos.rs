@@ -538,7 +538,7 @@ fn delete_on(hc: &mut Hc, world: &World, m: &Machine, key: &str, force: bool, lo
         let (Ok(slot), Some(l)) = (slot.parse::<u32>(), lease) else { continue };
         match jobs::give_back(hc, world, m, key, slot, l, force, false, &env, here) {
             GaveBack::Freed(job) => freed.push(job),
-            GaveBack::Collecting(job) => holds.push(format!("{job}. {}", jobs::COLLECTION_HOLD)),
+            GaveBack::Protected(job, reason) => holds.push(format!("{job}. {reason}")),
             GaveBack::Busy(job) => holds.push(format!("{job} is still at work there (herdr-pool rm {job} ends it)")),
             GaveBack::Kept(job) => holds.push(format!("{job} has work you haven't pulled (herdr-pool pull {job}, or --force drops it)")),
             GaveBack::Unsure(job, why) => holds.push(format!("{job}: couldn't tell whether its work was pulled ({why}); --force drops it")),
@@ -548,7 +548,7 @@ fn delete_on(hc: &mut Hc, world: &World, m: &Machine, key: &str, force: bool, lo
         let _ = sync::reopen(hc, m, key, &mark);
         return Done::Kept(holds);
     }
-    match sync::delete_copy(hc, m, key, logs, &env) {
+    match sync::delete_copy(hc, m, key, logs, &env, &mark) {
         Ok(d) => {
             let _ = sync::forget_copy(hc, m, key, &mark);
             crate::trust::forget(m, key);
@@ -564,7 +564,7 @@ fn delete_on(hc: &mut Hc, world: &World, m: &Machine, key: &str, force: bool, lo
             Done::Deleted(d)
         }
         Err(e) => {
-            let _ = sync::reopen(hc, m, key, &mark);
+            let _ = sync::bounded(|line| sync::reopen(line, m, key, &mark));
             Done::Failed(e.msg)
         }
     }
