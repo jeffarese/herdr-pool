@@ -173,6 +173,30 @@ commands as code entrusted to the selected computers. Keep credentials out
 of both. An empty setup command disables installation, including with
 `--no-setup`. An absent command selects lockfile detection.
 
+## Job placement
+
+A caller enrolled in sharing considers only participating destinations.
+`run --on` and `run --here` keep the requested target. They can select a
+machine disabled for automatic placement, but a shared target still needs
+the requested tags, current readings, available capacity and the right role.
+Codex and Claude need a confirmed login on the selected host. The pool
+rechecks that login before launch. A computer lending only compute can
+run commands and test lanes without any agent installed.
+
+Each copy from `run --count` gets its own reservation. With `--wait-slot=S`,
+selection refreshes occupancy, load and login state within one time budget.
+If a later copy fails, `--json` still reports the jobs that started.
+`test --each --on studio,mini` needs a lane on both computers. A split test
+can run more shards than lanes, keeping each slot until its lane finishes.
+The separate `each` command still runs explicit maintenance directly.
+
+A shared terminal carries the host core ID in `herdr-pool.host`, alongside
+the parent ID, operation ID and step. Use `JobContext::read` on that host
+with the operation ID to load its private `herdr-pool-job-<operation>`
+document. The tree lease keeps the operation and parent IDs so cleanup
+can distinguish a pending start or install from an abandoned checkout.
+An unconfirmed shard fails the suite and keeps its tree for recovery.
+
 ## Shared admission
 
 The shared placement API uses one capacity document per destination, across

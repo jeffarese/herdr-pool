@@ -1,0 +1,373 @@
+//! Candidate selection for both run and test. Read both sides of a route.
+//! The caller can opt in to sharing, but cannot enroll a destination.
+use crate::capacity::{self, Capacity};
+use crate::config::Config;
+use crate::context::{JobContext, Repository};
+use crate::error::{Error, Result};
+use crate::git::Repo;
+use crate::hc::{Deadline, Hc};
+use crate::policy::{Limits, Work};
+use crate::pool::{self, Kind, Machine, World};
+use crate::readiness::{self, Cache, Program, Report};
+use crate::sharing::snapshot as read_policy;
+use crate::sync;
+use std::collections::{BTreeMap, HashSet};
+use std::time::{Duration, Instant};
+
+mod slot;
+pub use slot::Slot;
+
+/// A zero budget still permits one immediate placement attempt.
+pub fn wait_until(seconds: Option<f64>) -> Result<Option<Instant>> {
+    let Some(seconds) = seconds.filter(|s| *s != 0.0) else { return Ok(None) };
+    let invalid = || Error::usage("--wait-slot needs a finite, nonnegative number of seconds");
+    let duration = Duration::try_from_secs_f64(seconds).map_err(|_| invalid())?;
+    Instant::now().checked_add(duration).map(Some).ok_or_else(invalid)
+}
+
+pub fn budget(until: Option<Instant>) -> Deadline {
+    let limit = readiness::deadline();
+    match until {
+        Some(end) => limit.capped(end.saturating_duration_since(Instant::now())),
+        None => limit,
+    }
+}
+
+pub struct Source<'a> {
+    pub repo: Option<&'a Repo>,
+    pub fresh: bool,
+    pub setup: bool,
+}
+
+pub struct Planner<'a> {
+    pub cfg: &'a Config,
+    /// None means a test lane, whose shell line runs after checkout.
+    program: Option<&'a Program>,
+    on: &'a [String],
+    needs: &'a [String],
+    source: Source<'a>,
+    pub until: Option<Instant>,
+    pub taken: HashSet<String>,
+    cache: Cache,
+    repo: Option<Repository>,
+}
+
+struct Candidate {
+    shared: Option<Capacity>,
+    report: Option<Report>,
+    extra: u32,
+}
+
+impl Candidate {
+    fn inspect(hc: &mut Hc, world: &World, m: &Machine, work: Work<'_>, configured: bool) -> Result<Self> {
+        let snap = read_policy(hc, m)?;
+        let shared = match snap.policy() {
+            None if configured => fail!("sharing is not configured"),
+            None => None,
+            Some(p) => {
+                if p.paused {
+                    fail!("paused");
+                }
+                match work {
+                    Work::Agent(exe) if !p.agents.contains(readiness::basename(exe)) => fail!("does not host this agent"),
+                    Work::Compute if !p.lend_compute => fail!("does not lend compute"),
+                    _ => {}
+                }
+                Some(if snap.reservations().is_empty() {
+                    capacity::inspect(world, m, &snap)?
+                } else {
+                    capacity::refresh(hc, m)?
+                })
+            }
+        };
+        Ok(Self { shared, report: None, extra: 0 })
+    }
+}
+
+impl<'a> Planner<'a> {
+    pub fn new(
+        cfg: &'a Config,
+        program: Option<&'a Program>,
+        on: &'a [String],
+        needs: &'a [String],
+        source: Source<'a>,
+        until: Option<Instant>,
+    ) -> Self {
+        Self { cfg, program, on, needs, source, until, taken: HashSet::new(), cache: Cache::default(), repo: None }
+    }
+
+    fn work(&self) -> Work<'a> {
+        match self.program {
+            Some(p) if p.kind == Kind::Agent => Work::Agent(&p.executable),
+            _ => Work::Compute,
+        }
+    }
+
+    fn request<'b>(&'b self, m: &Machine, report: &'b Report) -> capacity::Request<'b> {
+        capacity::Request {
+            work: self.work(),
+            caller: Limits::for_caller(&self.cfg.defaults, &m.conf),
+            needs: self.needs,
+            pinned: !self.on.is_empty(),
+            report,
+        }
+    }
+
+    /// Keep a hung peer's metadata and probes on a common deadline. Do
+    /// not run login checks on helpers or unconfigured machines.
+    fn scan(&mut self, world: &World, retry: bool) -> Result<Vec<Result<Candidate>>> {
+        let limit = budget(self.until);
+        let metadata = limit.capped(Duration::from_millis(1000));
+        let local = &world.machines[0];
+        let configured = read_policy(&mut Hc::connect_until(&metadata)?, local)?.policy().is_some();
+        let pins = self.on.iter().map(|name| world.find(name)).collect::<Result<HashSet<_>>>()?;
+        let pinned = !pins.is_empty();
+        let names = self.program.is_some() && self.taken.is_empty();
+        if self.program.is_some() {
+            for t in &world.terminals {
+                if let Some(name) = t["name"].as_str().filter(|_| pool::is_live(t)) {
+                    self.taken.insert(name.into());
+                }
+                if let Some(job) = pool::label(t, pool::JOB) {
+                    self.taken.insert(job.into());
+                }
+            }
+        }
+        // A tree can outlive its terminal, including on a machine that
+        // isn't eligible for this job. Preserve names across the whole pool.
+        let work = self.work();
+        let mut candidates = Vec::with_capacity(world.machines.len());
+        for group in world.machines.chunks(8) {
+            let peers = std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for m in group {
+                    let i = candidates.len() + handles.len();
+                    let excluded = if pinned && !pins.contains(&i) {
+                        Some(Error::new("outside selected machines"))
+                    } else if !m.reachable() {
+                        Some(Error::new(format!("hc {}", m.state)))
+                    } else if !pinned && m.conf.disabled {
+                        Some(Error::new("disabled for automatic placement"))
+                    } else if !(pinned && self.program.is_some()) && !self.needs.iter().all(|t| m.conf.tags.contains(t)) {
+                        Some(Error::new("missing a required tag"))
+                    } else {
+                        None
+                    };
+                    let deadline = &metadata;
+                    handles.push(s.spawn(move || {
+                        if let Some(e) = excluded.as_ref().filter(|_| !m.reachable() || !names) {
+                            return (Err(Error::new(&e.msg)), Vec::new());
+                        }
+                        let mut hc = match Hc::connect_until(deadline) {
+                            Ok(hc) => hc,
+                            Err(e) => return (Err(e), Vec::new()),
+                        };
+                        let candidate = match excluded {
+                            Some(e) => Err(e),
+                            None => Candidate::inspect(&mut hc, world, m, work, configured),
+                        };
+                        let mut used = Vec::new();
+                        if names {
+                            if let Ok((leases, _)) = sync::leases(&mut hc, m) {
+                                used.extend(leases.trees.values().flat_map(|t| t.values()).flatten().map(|l| l.job.clone()));
+                            }
+                        }
+                        (candidate, used)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| (Err("couldn't inspect this machine".into()), Vec::new())))
+                    .collect::<Vec<_>>()
+            });
+            for (candidate, used) in peers {
+                self.taken.extend(used);
+                candidates.push(candidate);
+            }
+        }
+        for shared in [true, false] {
+            let mut ids = BTreeMap::new();
+            let machines: Vec<_> = candidates
+                .iter()
+                .enumerate()
+                .filter_map(|(i, result)| {
+                    let candidate = result.as_ref().ok()?;
+                    if candidate.shared.is_some() != shared || (!shared && pinned && self.program.is_some()) {
+                        return None;
+                    }
+                    let m = &world.machines[i];
+                    ids.insert(m.name.as_str(), i);
+                    Some(m)
+                })
+                .collect();
+            if machines.is_empty() {
+                continue;
+            }
+            let mut request = readiness::Request::default();
+            if let Some(p) = self.program.filter(|_| shared) {
+                if p.kind == Kind::Agent || !relative_command(&p.executable) {
+                    request = readiness::Request::for_program(p);
+                }
+            }
+            request.refresh = retry;
+            self.cache.probe(&machines, &request, &limit, |m, report| {
+                if let Ok(c) = &mut candidates[ids[m.name.as_str()]] {
+                    c.report = Some(report);
+                }
+            });
+        }
+        Ok(candidates)
+    }
+
+    fn score(&self, m: &Machine, c: &Candidate) -> Result<f64> {
+        let kind = self.work().kind();
+        if let Some(cap) = &c.shared {
+            let report = c.report.as_ref().ok_or("missing readiness check")?;
+            let score = cap.score(m, self.request(m, report))?;
+            if let Some(p) = self.program.filter(|p| p.kind == Kind::Job && !relative_command(&p.executable)) {
+                if report.tools.get(&p.executable) != Some(&true) {
+                    fail!("requested command is missing");
+                }
+            }
+            return Ok(score);
+        }
+        if self.program.is_some() && !self.on.is_empty() {
+            return Ok(0.0); // Explicit, legacy manual-only target.
+        }
+        let used = m.used(kind).saturating_add(c.extra);
+        let cap = m.cap(kind, &self.cfg.defaults);
+        if used >= cap {
+            fail!("{} limit reached", if kind == Kind::Agent { "agent" } else { "job" });
+        }
+        Ok(m.pressure(kind, c.report.as_ref().and_then(|r| r.load.as_ref()), used, cap))
+    }
+
+    fn claim(&mut self, world: &World, i: usize, c: &mut Candidate, parent: Option<&str>) -> Result<Slot> {
+        let m = &world.machines[i];
+        let Some(cap) = &mut c.shared else {
+            c.extra += 1;
+            return Ok(Slot::native(i));
+        };
+        let report = c.report.as_ref().ok_or("no current readiness check")?;
+        if self.repo.is_none() {
+            if let Some(repo) = self.source.repo {
+                self.repo = Some(Repository::capture(repo, self.cfg, self.source.fresh, self.source.setup)?);
+            }
+        }
+        let mut job = JobContext::new(&world.me.id, m, &self.cfg.defaults, self.repo.clone())?;
+        if let Some(parent) = parent {
+            job.parent_id = parent.into();
+        }
+        let req = self.request(m, report);
+        if req.work.kind() == Kind::Agent {
+            let policy = cap.policy.as_ref().ok_or("host participation changed")?;
+            for peer in &world.machines {
+                if !peer.conf.disabled && peer.id != m.id && policy.helpers.contains(&peer.id) {
+                    job.add_helper(policy, peer, &self.cfg.defaults)?;
+                }
+            }
+        }
+        let mut hc = Hc::connect_until(&budget(self.until))?;
+        let permit = capacity::reserve(&mut hc, m, &job, req)?;
+        let slot = Slot::shared(i, m, job, permit, req);
+        slot.publish(&mut hc)?;
+        match req.work.kind() {
+            Kind::Agent => cap.agents.pending += 1,
+            Kind::Job => cap.jobs.pending += 1,
+        }
+        Ok(slot)
+    }
+
+    fn unavailable(&self, world: &World, ranking: &capacity::Ranking) -> Error {
+        let reasons = &ranking.excluded;
+        let mut message = match self.program.filter(|p| p.kind == Kind::Agent) {
+            Some(p) if readiness::has_login_check(&p.executable) => format!("no eligible host for {}", p.name()),
+            _ => String::from("no machine has room for this work"),
+        };
+        for (i, why) in reasons.iter().filter(|(_, s)| s != "outside selected machines") {
+            message.push_str(&format!("\n  {}  {why}", world.machines[*i].name));
+        }
+        let login = reasons.iter().any(|(_, s)| {
+            matches!(
+                s.as_str(),
+                "agent signed out" | "agent expired" | "agent unverified" | "agent unavailable" | "agent missing"
+            )
+        });
+        let hint = match self.program {
+            Some(p) if login && p.name() == "codex" => "On the host, run codex login. Then run herdr-pool doctor --refresh.",
+            Some(p) if login && p.name() == "claude" => {
+                "On the host, run claude auth login. Then run herdr-pool doctor --refresh."
+            }
+            Some(_) if reasons.iter().any(|(_, s)| s.ends_with("limit reached")) => {
+                "Use --wait-slot to wait for room or herdr-pool ls to see active work."
+            }
+            Some(p) if p.kind == Kind::Agent => "Check the selected agent and its hosts with herdr-pool doctor --refresh.",
+            _ => "Check herdr-pool status and the sharing limits.",
+        };
+        Error::new(format!("{message}\n{hint}"))
+    }
+
+    /// One slot for run, one per eligible core for --each, or as many
+    /// lanes as fit for a split test. A lane can process multiple shards.
+    pub fn select(&mut self, world: &World, count: Option<usize>, each: bool, retry: bool) -> Result<Vec<Slot>> {
+        let mut candidates = self.scan(world, retry)?;
+        let mut slots = Vec::new();
+        let mut target = count.map(|n| n.max(1));
+        let once = each || count.is_none();
+        let mut parent = None;
+        loop {
+            let ranking = capacity::rank(&world.machines, |i, m| match &candidates[i] {
+                Ok(c) => self.score(m, c),
+                Err(e) => Err(Error::new(&e.msg)),
+            });
+            if each && !self.on.is_empty() {
+                for name in self.on {
+                    let i = world.find(name)?;
+                    let already = slots.iter().any(|slot: &Slot| slot.index == i);
+                    if !already && !ranking.eligible.contains(&i) {
+                        let why = ranking
+                            .excluded
+                            .iter()
+                            .find(|(j, _)| *j == i)
+                            .map(|(_, why)| why.as_str())
+                            .unwrap_or("unavailable");
+                        fail!("test --each needs {name} ({why}). No tests started");
+                    }
+                }
+            }
+            let n = *target.get_or_insert(ranking.eligible.len().max(1));
+            let Some(&i) = ranking.eligible.first() else {
+                if slots.is_empty() {
+                    return Err(self.unavailable(world, &ranking));
+                }
+                break;
+            };
+            let candidate = candidates[i].as_mut().expect("ranked candidate");
+            match self.claim(world, i, candidate, parent.as_deref()) {
+                Ok(slot) => {
+                    if parent.is_none() {
+                        parent = slot.parent().map(str::to_owned);
+                    }
+                    slots.push(slot);
+                    if slots.len() == n {
+                        break;
+                    }
+                    if once {
+                        for (j, m) in world.machines.iter().enumerate() {
+                            if m.id == world.machines[i].id {
+                                candidates[j] = Err("already selected".into());
+                            }
+                        }
+                    }
+                }
+                Err(e) if each => fail!("test --each couldn't reserve {} ({e}). No tests started", world.machines[i].name),
+                Err(e) => candidates[i] = Err(e),
+            }
+        }
+        Ok(slots)
+    }
+}
+
+fn relative_command(executable: &str) -> bool {
+    executable.contains('/') && !executable.starts_with('/')
+}

@@ -129,6 +129,14 @@ pub struct HcError {
     pub hint: String,
 }
 
+impl HcError {
+    /// These are request validation failures, before terminal creation.
+    /// A transport error, conflict or missing peer proves no such thing.
+    pub(crate) fn rejected(&self) -> bool {
+        matches!(self.kind.as_str(), "invalid_params" | "invalid_request" | "usage")
+    }
+}
+
 impl From<HcError> for Error {
     fn from(e: HcError) -> Error {
         let message = if e.hint.is_empty() { e.message } else { format!("{} ({})", e.message, e.hint) };
@@ -267,6 +275,15 @@ impl Hc {
         }
     }
 
+    /// A remote error can leave our local connect process healthy. Keep
+    /// that session for reconciliation unless the transport itself closed.
+    pub(crate) fn reconnect_if_closed(&mut self) -> Result<()> {
+        if self.stdin.is_none() {
+            *self = Self::connect()?;
+        }
+        Ok(())
+    }
+
     /// The line closed: say what hc said on its way out.
     fn gone(&mut self) -> HcError {
         self.stdin = None;
@@ -345,7 +362,13 @@ impl Hc {
             p["on"] = on.into();
         }
         let r = self.call("doc.get", p)?;
-        Ok((r["value"].clone(), r["version"].as_u64().unwrap_or(0)))
+        // Only a confirmed version zero can describe an absent policy.
+        let version = r["version"].as_u64().ok_or_else(|| HcError {
+            kind: "invalid_response".into(),
+            message: "hc did not return a document version".into(),
+            hint: "retry or update herdr-core".into(),
+        })?;
+        Ok((r["value"].clone(), version))
     }
 
     pub fn doc_set(&mut self, on: Option<&str>, name: &str, value: &Value, version: u64) -> std::result::Result<u64, HcError> {

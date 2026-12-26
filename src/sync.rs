@@ -37,6 +37,11 @@ pub struct Lease {
     pub kind: String,
     /// Its terminal on that machine (`t7`), once started.
     pub terminal: Option<String>,
+    /// A shared launch can be in flight even when there is no address yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     pub base: String,
     pub since: u64,
     /// The core that started it.
@@ -315,8 +320,16 @@ if [ -e "$tree/.git" ] && git -C "$tree" rev-parse --git-dir >/dev/null 2>&1; th
   rm -rf "$g/index.lock" "$g/rebase-merge" "$g/rebase-apply" "$g/sequencer" \
     "$g/MERGE_HEAD" "$g/MERGE_MSG" "$g/CHERRY_PICK_HEAD" "$g/REVERT_HEAD"
   git checkout -q --detach -f "$snap"
-  if [ "$fresh" = 1 ]; then git clean -q -ffdx; else git clean -q -ffd; fi
+  if [ "$fresh" = 1 ]; then
+    # The setup mark lives outside the tree. Never reuse it after
+    # removing the dependencies whose installation it confirmed.
+    rm -f "$root/trees/$key/.$slot.setup"
+    git clean -q -ffdx
+  else
+    git clean -q -ffd
+  fi
 else
+  rm -f "$root/trees/$key/.$slot.setup"
   rm -rf "$tree"
   mkdir -p "$root/trees/$key"
   git -C "$mirror" worktree prune

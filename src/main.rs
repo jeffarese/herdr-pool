@@ -18,6 +18,7 @@ mod hc;
 mod jobs;
 mod onboard;
 mod out;
+mod placement;
 pub mod policy;
 mod pool;
 pub mod readiness;
