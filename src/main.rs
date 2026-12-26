@@ -19,6 +19,7 @@ mod hc;
 mod jobs;
 mod onboard;
 mod out;
+mod panel;
 mod placement;
 pub mod policy;
 mod pool;
@@ -68,6 +69,7 @@ const GROUPS: &[(&str, &[Command])] = &[
     (
         "Machines",
         &[
+            ("panel", "[--once]", "live computers, agent readiness and work"),
             ("init", "[--share]", "connect machines and choose agent hosts and helpers"),
             ("status", "", "every machine: room, CPU, memory"),
             ("add", "[ssh-target]", "add a machine (no target: pick from those found)"),
@@ -146,6 +148,7 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
         "__activity" => activity::command(rest),
         "__sharing-check" => sharing::check_here(rest),
         "init" => onboard::init(rest),
+        "panel" => panel::run(rest),
         "status" | "st" => fleet::status(rest),
         "run" => jobs::run(rest),
         "ls" | "list" => jobs::ls(rest),

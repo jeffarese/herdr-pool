@@ -236,6 +236,7 @@ there: their session logs (`~/.claude/projects/<tree>`) stay unless you add
 
 | | |
 |---|---|
+| `panel [--once]` | [Live pool](docs/sharing.md#live-pool-panel) with agent logins, limits, reservations and the host and helpers behind each job |
 | `status` | Machine roles, CPU, free memory, live and reserved slots, and current work |
 | `run <prog> [task]` | Start an agent, template or command where there is room (`--on`, `--needs`, `--count N`, `--here`, `--wait-slot`) |
 | `ls` | Jobs, trees and addresses, with [activity under each shared agent](docs/sharing.md#following-a-job) |

@@ -733,6 +733,8 @@ pub enum Key {
     Right,
     Home,
     End,
+    PageUp,
+    PageDown,
     Enter,
     Space,
     Tab,
@@ -751,47 +753,58 @@ pub enum Key {
 }
 
 fn read_key() -> Result<Key> {
-    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
     loop {
-        match event::read()? {
-            Event::Key(k) if k.kind != KeyEventKind::Release => {
-                let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-                return Ok(match k.code {
-                    KeyCode::Char('c' | 'd') if ctrl => Key::Quit,
-                    KeyCode::Char('u') if ctrl => Key::Clear,
-                    KeyCode::Char('w') if ctrl => Key::WordBack,
-                    KeyCode::Char('p') if ctrl => Key::Up,
-                    KeyCode::Char('n') if ctrl => Key::Down,
-                    KeyCode::Char('a') if ctrl => Key::Home,
-                    KeyCode::Char('e') if ctrl => Key::End,
-                    KeyCode::Char(' ') => Key::Space,
-                    KeyCode::Char(c) if !ctrl => Key::Char(c),
-                    KeyCode::Up => Key::Up,
-                    KeyCode::Down => Key::Down,
-                    KeyCode::Left => Key::Left,
-                    KeyCode::Right => Key::Right,
-                    KeyCode::Home => Key::Home,
-                    KeyCode::End => Key::End,
-                    KeyCode::Enter => Key::Enter,
-                    KeyCode::Tab => Key::Tab,
-                    KeyCode::Backspace => Key::Back,
-                    KeyCode::Delete => Key::Delete,
-                    KeyCode::Esc => Key::Esc,
-                    _ => Key::Other,
-                });
-            }
-            Event::Resize(..) => return Ok(Key::Redraw),
-            _ => {}
+        let key = event_key(crossterm::event::read()?);
+        if key != Key::Other {
+            return Ok(key);
         }
+    }
+}
+
+/// Convert one event without blocking on the next one. A live panel also
+/// needs to handle background updates while the user isn't typing.
+pub(crate) fn event_key(event: crossterm::event::Event) -> Key {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+    match event {
+        Event::Key(k) if k.kind != KeyEventKind::Release => {
+            let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+            match k.code {
+                KeyCode::Char('c' | 'd') if ctrl => Key::Quit,
+                KeyCode::Char('u') if ctrl => Key::Clear,
+                KeyCode::Char('w') if ctrl => Key::WordBack,
+                KeyCode::Char('p') if ctrl => Key::Up,
+                KeyCode::Char('n') if ctrl => Key::Down,
+                KeyCode::Char('a') if ctrl => Key::Home,
+                KeyCode::Char('e') if ctrl => Key::End,
+                KeyCode::Char(' ') => Key::Space,
+                KeyCode::Char(c) if !ctrl => Key::Char(c),
+                KeyCode::Up => Key::Up,
+                KeyCode::Down => Key::Down,
+                KeyCode::Left => Key::Left,
+                KeyCode::Right => Key::Right,
+                KeyCode::Home => Key::Home,
+                KeyCode::End => Key::End,
+                KeyCode::PageUp => Key::PageUp,
+                KeyCode::PageDown => Key::PageDown,
+                KeyCode::Enter => Key::Enter,
+                KeyCode::Tab => Key::Tab,
+                KeyCode::Backspace => Key::Back,
+                KeyCode::Delete => Key::Delete,
+                KeyCode::Esc => Key::Esc,
+                _ => Key::Other,
+            }
+        }
+        Event::Resize(..) => Key::Redraw,
+        _ => Key::Other,
     }
 }
 
 /// Raw mode while a question is open; the terminal as it was after, however
 /// the question ends.
-struct Raw;
+pub(crate) struct Raw;
 
 impl Raw {
-    fn on() -> Result<Raw> {
+    pub(crate) fn on() -> Result<Raw> {
         crate::signal::raw(true);
         if let Err(e) = crossterm::terminal::enable_raw_mode() {
             crate::signal::raw(false);

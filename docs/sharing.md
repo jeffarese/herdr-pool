@@ -197,6 +197,32 @@ document. The tree lease keeps the operation and parent IDs so cleanup
 can distinguish a pending start or install from an abandoned checkout.
 An unconfirmed shard fails the suite and keeps its tree for recovery.
 
+## Live pool panel
+
+Run `herdr-pool panel` in a terminal. The panel opens on a computer
+hosting a live agent if there is one. Use the arrow keys or `j` and `k`
+to select another computer. The selection follows that computer across
+refreshes, even if hc changes its name or order.
+
+The table shows live slots, pending starts and effective limits. For
+example, `2+1/4` under Jobs means two running, one reserved and one slot
+left. CPU is the one-minute load as a percentage of logical cores. Free
+RAM is the percentage still available. A high CPU reading can stop a
+new check while leaving room for another agent.
+
+Select an agent host to see login status, helpers and work under each
+job. Select a helper to see the jobs it serves and where their agents
+run. A stale reading or `?` means availability could not be verified.
+Use `r` to recheck logins immediately, especially after signing in.
+
+* **Enter** opens details. Scroll with the arrows or Page Up and Page Down.
+  Left and Right change the selected computer. **Esc** returns to the list.
+* **?** shows shortcuts and recovery commands. **q** exits.
+* `herdr-pool panel --once` prints one plain snapshot. A pipe, `TERM=dumb`
+  or `HERDR_POOL_PLAIN=1` does the same. `--json` returns the machines and
+  their readiness alongside the tasks and their activity. `NO_COLOR=1`
+  keeps keyboard controls in a terminal and turns off color.
+
 ## Following a job
 
 Give shared jobs a short name you can show on screen. Without `--name`,
