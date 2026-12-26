@@ -14,6 +14,64 @@ either role.
 * Pause stops new admissions of both kinds. Resume retains the choices.
   Existing work can finish after a pause, a lower limit or an opt-out.
 
+## Setup from the laptop
+
+Connect each machine with hc first. For a new computer,
+`herdr-pool add --defer user@host` connects it without copying templates
+or checking agents. A script must pass `--yes` to allow installing hc.
+
+Run `herdr-pool init --share` at a terminal. Choose the computer already
+signed in for each agent, including the laptop if appropriate. Choose
+helpers you trust with your repository. Review the roles and direct links
+before saving. Each install or connection change needs separate approval
+and takes effect immediately, even if you decline to save the roles.
+
+Hosts and helpers may keep Git history, edits, untracked files and builds.
+They can execute setup and pool commands. Checks can return output and
+declared files. Keep secrets out of the repository, templates, commands
+and output. Agent logins and profiles stay on the host. A helper needs
+hc, Git and the tools for its checks. It needs no agent, template or Git
+author identity.
+
+For example, to coordinate from the laptop, host Codex and Claude on
+`studio` and let them use `mini` for checks that require Cargo, run
+
+```sh
+herdr-pool init --share --host studio=codex,claude --helper mini --require cargo --yes
+herdr-pool doctor
+```
+
+In a script, omit `--yes` to validate and preview. A pending change exits
+with status 2. A script never prompts or repairs a missing prerequisite.
+Repeating a saved plan checks it again without rewriting it or recopying
+templates. Use `herdr-pool refresh --on studio` to refresh the login PATH
+and eligible templates.
+
+* Repeat `--host` for more hosts. Use `--host local=codex` for the laptop.
+  The laptop coordinates unless you explicitly give it work. List every
+  desired agent on each selected host and every helper those hosts may use.
+  A machine named only by `--helper` becomes compute only. Other unnamed
+  peers keep their settings.
+* A new host also takes dependency installs, local checks and direct pool
+  commands. Repeating `--host` preserves an existing compute opt-out,
+  pause and limits. To grant compute explicitly, also name that host with
+  `--helper`. A cold install needs compute and a free job slot on the host.
+  With compute off or `max_jobs = 0`, an agent can still use a ready tree
+  if the host is accepting agents.
+* The host needs a compatible herdr-pool on its login PATH. Use the same
+  build as on the laptop. It checks its own outgoing hc connection to each
+  helper by core ID. The names can differ. The laptop does not relay work.
+  If the link is missing, on `studio` run `hc machine add --name mini user@mini`
+  with an SSH target that works from there. For an hc login issue, use
+  `hc machine ls` and `hc machine login NAME` on the computer making the
+  connection. Agent sign-in uses `codex login` or `claude auth login` on
+  the agent host.
+* To restore native launches, run `herdr-pool init --unshare --yes`.
+  This clears participation on the laptop and all its known peers.
+  Use `--on studio,mini` to clear just those computers. An unreachable
+  selection must be reconnected or excluded. Existing files, hc links
+  and active reservations stay in place.
+
 ## Agent readiness
 
 `herdr-pool doctor` shows each installed agent's version and login state
@@ -73,6 +131,12 @@ Rules cannot enable machines or authorize commands. Unknown rules and
 unsafe paths are errors. Never delegate on the strength of a parse failure.
 
 ## Storage and handoff
+
+Use `sharing::DISCLOSURE` before confirming a sharing change in the panel.
+`sharing::routes(host, ids, deadline)` returns one result per helper core ID
+in request order. `Route::Direct` confirms the link and compute permission.
+Recheck capacity at admission. Use `sharing::role` and
+`sharing::cold_install_note` to describe the saved role and any setup limit.
 
 Resolve the requested command with `readiness::Program::resolve` and the
 result of `templates.list`. Use `Request::for_program` for placement and

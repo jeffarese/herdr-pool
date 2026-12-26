@@ -8,6 +8,7 @@ use crate::hc::{self, Env, Hc};
 use crate::out::{self, plural};
 use crate::pool::{self, Kind, Machine, World, JOB};
 use crate::readiness::{self, AgentState};
+use crate::sharing::{self, Route};
 use crate::ui::{self, Tone};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -353,7 +354,8 @@ const CHECK: &str = r#"for c in "$@"; do
     printf '%s\t%s\n' "$c" "${v:-?}"
   fi
 done
-if git config --global user.email 2>/dev/null | grep -q .; then printf '@identity\t1\n'; fi
+# A compute-only check requests just git. Skip the author probe there.
+if [ "$#" -gt 1 ] && git config --global user.email 2>/dev/null | grep -q .; then printf '@identity\t1\n'; fi
 printf '@disk\t%s\n' "$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2{printf "%d", $4/1048576}')"
 printf '@os\t%s\n' "$(uname -s 2>/dev/null)"
 "#;
@@ -364,6 +366,8 @@ pub struct Health {
     pub has_identity: bool,
     pub hosts_agents: bool,
     readiness: Option<readiness::Report>,
+    participation: Option<crate::policy::Policy>,
+    routes: Option<Result<Vec<Route>>>,
     pub disk_gb: Option<u64>,
     /// `uname -s` there: `Darwin`, `Linux`.
     pub os: String,
@@ -380,7 +384,10 @@ impl Health {
 }
 
 fn parse_health(text: &str) -> Health {
-    let mut h = Health { tools: Vec::new(), has_identity: false, hosts_agents: true, readiness: None, disk_gb: None, os: String::new() };
+    let mut h = Health {
+        tools: Vec::new(), has_identity: false, hosts_agents: true, readiness: None, participation: None,
+        routes: None, disk_gb: None, os: String::new(),
+    };
     for line in text.lines() {
         let Some((k, v)) = line.split_once('\t') else { continue };
         match k {
@@ -397,7 +404,7 @@ fn parse_health(text: &str) -> Health {
 /// Every machine in `ms` checked at once (`refresh`: its login PATH asked
 /// again first).
 pub fn health_of<'m>(ms: &[&'m Machine], cfg: &Config, refresh: bool) -> Vec<(&'m Machine, Result<Health>)> {
-    check_health(ms, cfg, refresh, None)
+    check_health(ms, cfg, refresh, None, false)
 }
 
 /// Doctor checks each host's installed agents while its connection is open.
@@ -407,6 +414,7 @@ fn check_health<'m>(
     cfg: &Config,
     refresh: bool,
     doctor: Option<&readiness::Deadline>,
+    shared: bool,
 ) -> Vec<(&'m Machine, Result<Health>)> {
     let mut programs = vec!["git".to_string()];
     programs.extend(cfg.defaults.agents.iter().cloned());
@@ -424,14 +432,18 @@ fn check_health<'m>(
                         pool::capture_path(&mut hc, m);
                     }
                     let env = pool::env_for(&mut hc, m);
-                    let roles = crate::policy::Snapshot::read(&mut hc, m)?;
-                    let hosts_agents = roles.policy().is_none_or(|p| !p.agents.is_empty());
-                    let args: Vec<&str> = programs.iter().map(String::as_str).filter(|&p| {
-                        p == "git" || match (doctor, roles.policy()) {
-                            (Some(_), Some(policy)) => policy.agents.contains(readiness::basename(p)),
-                            _ => hosts_agents,
-                        }
+                    let roles = sharing::snapshot(&mut hc, m)?;
+                    let hosts_agents = roles.policy().map_or(!shared, |p| !p.agents.is_empty());
+                    let mut args: Vec<&str> = programs.iter().map(String::as_str).filter(|&p| {
+                        p == "git" || roles.policy().map_or(hosts_agents, |policy| policy.agents.contains(readiness::basename(p)))
                     }).collect();
+                    if let Some(policy) = roles.policy() {
+                        for name in &policy.agents {
+                            if !args.iter().any(|arg| readiness::basename(arg) == name) {
+                                args.push(name);
+                            }
+                        }
+                    }
                     let timeout = doctor.map_or(60.0, |d| d.remaining().as_secs_f64());
                     let o = hc.sh(m.on.as_deref(), CHECK, &args, &env, timeout)
                         .map_err(|_| Error::new("couldn't run the machine check"))?;
@@ -440,11 +452,16 @@ fn check_health<'m>(
                     }
                     let mut health = parse_health(&o.text());
                     health.hosts_agents = hosts_agents;
+                    health.participation = roles.policy().cloned();
                     if let Some(limit) = doctor.filter(|_| hosts_agents) {
                         let agents = health.agents().into_iter().map(|(name, _)| name).collect();
                         let request = readiness::Request { agents, ..Default::default() };
                         if !request.agents.is_empty() {
                             health.readiness = readiness::fresh(&mut hc, m, &request, &env, limit).ok();
+                        }
+                        if let Some(policy) = roles.policy() {
+                            let ids: Vec<_> = policy.helpers.iter().cloned().collect();
+                            health.routes = Some(sharing::routes(m, &ids, limit));
                         }
                     }
                     Ok(health)
@@ -500,7 +517,7 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["refresh", "fix", "yes"], &["on", "needs"], false)?;
     if a.flag("help") {
         println!(
-            "herdr-pool doctor [--on M,N] [--needs T] [--refresh] [--fix [--yes]]\n\nChecks hc, git, the agents and disk on every machine. --refresh asks each\nmachine's login PATH again; --fix puts right what it can on those machines\n(git identity, hc versions, logins, the agent skill): it asks first, and\nwith no terminal to ask in it changes only what --yes allows."
+            "herdr-pool doctor [--on M,N] [--needs T] [--refresh] [--fix [--yes]]\n\nCheck roles, hc, Git, disk, agent logins and direct links from hosts to\nhelpers. --refresh reads the login PATH again. --fix offers to update hc,\nrepair hc logins, set Git identities and install the Claude Code skill.\nScripts need --yes for changes. Sign in to agents on their hosts."
         );
         return Ok(0);
     }
@@ -521,9 +538,13 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
     let wanted = wanted(&world, &a)?;
     let reachable: Vec<&Machine> = wanted.iter().copied().filter(|m| m.reachable()).collect();
     let s = ui::spin(format!("Checking {}", plural(wanted.len(), "machine")));
-    let reports = check_health(&reachable, &cfg, a.flag("refresh"), Some(&readiness::deadline()));
+    let local_policy = sharing::snapshot(&mut hc, &world.machines[0])?;
+    let shared = local_policy.policy().is_some();
+    let reports = check_health(&reachable, &cfg, a.flag("refresh"), Some(&readiness::deadline()), shared);
     s.clear();
-    let skills = installed_skills();
+    let need_skill = wanted.iter().any(|m| m.on.is_none())
+        && local_policy.policy().is_none_or(|p| p.agents.contains("claude"));
+    let skills = if need_skill { installed_skills() } else { Vec::new() };
     let stale_skill = skills.iter().any(|p| std::fs::read_to_string(p).is_ok_and(|s| s != SKILL));
     // Findings per machine, in the pool's order, then this machine's own.
     let mut found: Vec<(String, Vec<Finding>, String)> = Vec::new();
@@ -552,6 +573,39 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
         };
         // hc, git and disk first: the agents' list can be long.
         let mut parts = vec![format!("hc {}", if m.on.is_some() { &m.version } else { &world.me.version })];
+        if let Some(policy) = &h.participation {
+            parts.push(sharing::role(policy).into());
+            if policy.paused {
+                parts.push("paused".into());
+            }
+            if let Some(note) = sharing::cold_install_note(policy, m.cap(Kind::Job, &cfg.defaults)) {
+                parts.push(note.into());
+            }
+            for name in &policy.agents {
+                if !h.tools.iter().any(|(t, _)| readiness::basename(t) == name) {
+                    parts.push(format!("{name} (missing)"));
+                    f.push(Finding { tone: Tone::Bad, what: format!("{name} is missing from the login PATH"),
+                        fix: Some(format!("install {name} on {} and run herdr-pool doctor --refresh", m.name)) });
+                }
+            }
+            match &h.routes {
+                Some(Ok(routes)) => {
+                    parts.push(format!("herdr-pool {}", env!("CARGO_PKG_VERSION")));
+                    for (id, route) in policy.helpers.iter().zip(routes) {
+                        let name = sharing::name_for(&world, id);
+                        parts.push(format!("helper {name} ({})", route.label()));
+                        if *route != Route::Direct && *route != Route::Paused {
+                            f.push(Finding { tone: Tone::Bad, what: format!("{name} has {}", route.label()),
+                                fix: Some(route.remedy(&m.name, name)) });
+                        }
+                    }
+                }
+                Some(Err(e)) => f.push(Finding { tone: Tone::Bad, what: e.msg.clone(), fix: None }),
+                None => {}
+            }
+        } else if shared {
+            parts.push("not enrolled".into());
+        }
         parts.extend(h.tools.iter().filter(|(t, _)| t == "git").map(|(t, v)| format!("{t} {v}")));
         if let Some(gb) = h.disk_gb {
             parts.push(format!("{gb} GB free"));
@@ -559,10 +613,10 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
         for (t, v) in h.agents() {
             let state = h.readiness.as_ref().map_or(AgentState::Unavailable, |r| r.agent(&t));
             parts.push(format!("{t} {v} ({})", state.label()));
-            let sign_in = "sign in on that computer, then run herdr-pool doctor --refresh";
+            let sign_in = sharing::login_fix(&t);
             let (what, fix) = match state {
-                AgentState::SignedOut => (format!("{t} is signed out"), sign_in),
-                AgentState::Expired => (format!("the {t} session expired"), sign_in),
+                AgentState::SignedOut => (format!("{t} is signed out"), sign_in.as_str()),
+                AgentState::Expired => (format!("the {t} session expired"), sign_in.as_str()),
                 AgentState::Unverified if readiness::has_login_check(&t) => {
                     (format!("couldn't verify the {t} login"), "check that agent's login on that computer")
                 }
@@ -578,7 +632,7 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
         if !h.has_git() {
             f.push(Finding { tone: Tone::Bad, what: "git is missing (or not on its login PATH)".into(), fix: Some("install git there".into()) });
         }
-        if h.hosts_agents && h.agents().is_empty() {
+        if h.hosts_agents && h.participation.is_none() && h.agents().is_empty() {
             let names = cfg.defaults.agents.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
             f.push(Finding {
                 tone: Tone::Bad,
@@ -609,7 +663,7 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
     if let Some(e) = &config_problem {
         local.push(Finding { tone: Tone::Bad, what: format!("config: {e}"), fix: Some(format!("fix {}", config::path().display())) });
     }
-    if skills.is_empty() {
+    if need_skill && skills.is_empty() {
         local.push(Finding { tone: Tone::Warn, what: "the agent skill isn't installed".into(), fix: Some("herdr-pool skill install".into()) });
     } else if stale_skill {
         local.push(Finding { tone: Tone::Warn, what: "the agent skill is out of date".into(), fix: Some("herdr-pool skill install".into()) });
@@ -623,9 +677,10 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
         }
         let mut lines = Vec::new();
         for (name, f, summary) in &found {
-            match reports.iter().any(|(m, r)| m.name == *name && r.is_ok()) {
-                true => println!("{name}  ok{}", if summary.is_empty() { String::new() } else { format!(" · {summary}") }),
-                false => println!("{name}  {summary}"),
+            match reports.iter().find(|(m, _)| m.name == *name).and_then(|(_, r)| r.as_ref().ok()) {
+                Some(health) if health.participation.is_some() && !f.is_empty() => println!("{name}  needs attention · {summary}"),
+                Some(_) => println!("{name}  ok{}", if summary.is_empty() { String::new() } else { format!(" · {summary}") }),
+                None => println!("{name}  {summary}"),
             }
             lines.extend(f.iter().map(|x| format!("{name}: {}{}", x.what, x.fix.as_ref().map(|f| format!(": {f}")).unwrap_or_default())));
         }
@@ -707,7 +762,10 @@ fn fix(hc: &mut Hc, world: &World, cfg: &Config, yes: bool, only: &[String]) -> 
     }
     let world = World::discover(hc, cfg)?;
     crate::onboard::tune(hc, &world, cfg, yes, Some(only))?;
-    crate::onboard::skill(yes)
+    if only.iter().any(|name| name == pool::LOCAL) && sharing::uses_skill(hc, &world)? {
+        crate::onboard::skill(yes)?;
+    }
+    Ok(())
 }
 
 /// `git version 2.39.5 (Apple Git-154)` -> `2.39.5`.
@@ -755,17 +813,25 @@ pub struct Template {
 }
 
 pub fn prepare(hc: &mut Hc, local: &Machine, m: &Machine, templates: &[Template]) -> Result<String> {
+    prepare_for(hc, local, m, templates, None)
+}
+
+pub(crate) fn prepare_for(
+    hc: &mut Hc, local: &Machine, m: &Machine, templates: &[Template], expected: Option<&crate::policy::Policy>,
+) -> Result<String> {
+    let target = sharing::snapshot(hc, m)?;
+    if expected.is_some() && target.policy() != expected {
+        fail!("participation changed on {}. Check its roles before retrying", m.name);
+    }
+    let caller = sharing::snapshot(hc, local)?;
+    let legacy = target.policy().is_none() && caller.policy().is_none();
+    let role = target.policy().map(sharing::role).unwrap_or(if legacy { "native" } else { "not enrolled" });
     let path = pool::capture_path(hc, m).ok_or("couldn't read its login shell's PATH")?;
     let mut count = 0;
-    let mut skipped = "no hc templates to copy";
+    let skipped = if target.policy().is_some_and(|p| p.agents.is_empty()) { "no templates copied" } else { "no hc templates to copy" };
     if !templates.is_empty() {
-        let target = crate::policy::Snapshot::read(hc, m)?;
         // Keep legacy copies only between two unconfigured computers.
         // An unknown role or document error must never grant access.
-        let legacy = target.policy().is_none() && crate::policy::Snapshot::read(hc, local)?.policy().is_none();
-        if target.policy().is_some_and(|p| p.agents.is_empty() && p.lend_compute) {
-            skipped = "compute only, no templates copied";
-        }
         let selected: Vec<_> = templates.iter().filter(|t| {
             legacy || target.policy().is_some_and(|p| p.agents.contains(&t.agent))
         }).collect();
@@ -793,7 +859,7 @@ printf '%s' "$dir""#;
         0 => skipped.to_string(),
         n => format!("{} copied", plural(n, "hc template")),
     };
-    Ok(format!("login PATH has {} entries {} {copied}", path.split(':').count(), ui::sep()))
+    Ok(format!("login PATH has {} entries {} {role}, {copied}", path.split(':').count(), ui::sep()))
 }
 
 fn template(name: String, body: Vec<u8>) -> Option<Template> {

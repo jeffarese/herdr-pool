@@ -11,6 +11,7 @@ use crate::fleet;
 use crate::hc::{self, Hc};
 use crate::out::plural;
 use crate::pool::{Machine, World};
+use crate::sharing;
 use crate::ui::{self, Item, Tone};
 use serde_json::Value;
 use std::path::Path;
@@ -18,22 +19,25 @@ use std::process::{Command, Stdio};
 
 pub const INIT_HELP: &str = "herdr-pool init [user@host ...] [--yes]
 
-Sets the pool up, asking as it goes: hc on this machine; the machines to add
-(found in your ssh config and on Tailscale, or the ones you name); hc
-installed on them; ssh logins that work on their own; git identities; and the
-agent skill for Claude Code. Run it again any time: it does only what is
-missing.
+Connect computers by ssh and install hc with your approval. Choose
+signed-in hosts and trusted helpers, or keep native launches and check
+Git identities and the Claude Code skill. Run again to check the pool.
 
-  --yes    no questions: add only the machines named, fix what can be fixed";
+  --yes    add only the machines named and fix what can be fixed
+           sharing still needs an explicit --share and named hosts";
 
 pub const ADD_HELP: &str = "herdr-pool add [ssh-target] [--name N] [--tags a,b] [--max-agents N] [--max-jobs N]
-herdr-pool add --via '<command>' --name N ...
+herdr-pool add --via '<command>' --name N ... [--defer] [--yes]
 
-Adds a machine: hc installed there when it lacks it, its pool settings
-recorded, its login PATH asked and your hc templates copied. At a terminal,
-with no target: pick from the machines in your ssh config and on Tailscale.
-ssh must get in on its own (the pool reconnects without you), and add helps
-with that when it can ask: a user name, the host key, your ssh key.";
+Connect one computer and record its pool settings. With no target at a
+terminal, pick a machine from your ssh config or Tailscale. The pool needs
+ssh to reconnect on its own. Guided setup can help you configure access,
+install hc and choose roles before copying eligible templates.
+
+  --defer  connect only. Choose roles later with herdr-pool init --share
+           before copying templates or checking agents.
+  --yes    also allow hc installation without a question. Does not enroll
+           this computer in sharing.";
 
 /// A machine on its way in.
 struct Joining {
@@ -56,9 +60,19 @@ impl Joining {
 }
 
 pub fn init(argv: &[String]) -> Result<i32> {
-    let a = args::parse(argv, &["yes"], &[], false)?;
+    let a = args::parse(argv, &["yes", "share", "unshare"], &["host", "helper", "require", "on"], false)?;
     if a.flag("help") {
-        println!("{INIT_HELP}");
+        println!("{INIT_HELP}\n\n{}\n\n{}", sharing::HELP, sharing::DISCLOSURE.join("\n"));
+        return Ok(0);
+    }
+    sharing::validate_flags(&a)?;
+    if a.flag("share") || a.flag("unshare") {
+        let cfg = config::load()?;
+        let mut hc = Hc::connect()?;
+        let world = World::discover(&mut hc, &cfg)?;
+        ui::intro("herdr-pool", "choose how your computers participate");
+        sharing::configure(&mut hc, &world, &cfg, Some(&a))?;
+        ui::outro("Check participation with herdr-pool doctor");
         return Ok(0);
     }
     let yes = a.flag("yes");
@@ -76,45 +90,65 @@ pub fn init(argv: &[String]) -> Result<i32> {
         (true, true) => Vec::new(),
         (true, false) => choose(&world)?,
     };
-    let (_, failed) = join(&mut hc, &cfg, joining, yes)?;
+    let (added, failed) = join(joining, yes)?;
     let world = World::discover(&mut hc, &cfg)?;
+    if prepare_joined(&mut hc, &world, &cfg, &added, yes, false)? {
+        ui::outro("Check participation with herdr-pool doctor");
+        return Ok(i32::from(failed > 0));
+    }
     tune(&mut hc, &world, &cfg, yes, None)?;
-    skill(yes)?;
+    if sharing::uses_skill(&mut hc, &world)? {
+        skill(yes)?;
+    }
     let code = finish(&mut hc, &cfg)?;
     // A machine that should have joined and didn't fails the run, for scripts.
     Ok(if failed > 0 { 1 } else { code })
 }
 
 pub fn add(argv: &[String]) -> Result<i32> {
-    let a = args::parse(argv, &["via", "temp", "yes"], &["name", "max-agents", "max-jobs", "tags", "session"], false)?;
+    let a = args::parse(argv, &["via", "temp", "yes", "defer"], &["name", "max-agents", "max-jobs", "tags", "session"], false)?;
     if a.flag("help") || a.rest.len() > 1 {
         println!("{ADD_HELP}");
         return Ok(if a.flag("help") { 0 } else { 2 });
+    }
+    if a.value("yes").is_some() || a.value("defer").is_some() {
+        return Err(Error::usage("--yes and --defer take no value"));
     }
     let cfg = config::load()?;
     let mut hc = Hc::connect()?;
     let world = World::discover(&mut hc, &cfg)?;
     let Some(target) = a.rest.first() else {
-        if !ui::can_ask() {
+        if !ui::can_ask() || a.flag("yes") {
             return Err(Error::usage("add needs a machine (there is no terminal to pick one in): herdr-pool add user@host"));
         }
         ui::intro("herdr-pool", "add machines");
         let joining = choose(&world)?;
-        let (added, failed) = join(&mut hc, &cfg, joining, false)?;
+        let (added, failed) = join(joining, false)?;
         let world = World::discover(&mut hc, &cfg)?;
+        if prepare_joined(&mut hc, &world, &cfg, &added, false, a.flag("defer"))? {
+            ui::outro("Check participation with herdr-pool doctor");
+            return Ok(i32::from(failed > 0));
+        }
         tune(&mut hc, &world, &cfg, false, Some(&added))?;
         let code = finish(&mut hc, &cfg)?;
         return Ok(if failed > 0 { 1 } else { code });
     };
     // The guided way only with someone to answer it; else hc's own, which asks nothing.
-    let mut j = match (a.flag("via"), ui::can_ask()) {
-        // hc's own way: it asks at the terminal itself, if there is one.
+    let ask = ui::can_ask() && !a.flag("yes");
+    let mut j = match (a.flag("via"), ask) {
+        // Use hc's JSON mode with closed stdin, including --yes at a terminal.
         (_, false) => {
             let name = match a.value("name") {
                 Some(n) => n.to_string(),
                 None if a.flag("via") => return Err(Error::usage("--via needs --name")),
                 None => discover::machine_name(target.rsplit('@').next().unwrap_or(target).split('.').next().unwrap_or(target)),
             };
+            if let Some(why) = discover::bad_machine_name(&name) {
+                return Err(Error::usage(format!("invalid --name. {why}")));
+            }
+            if name == crate::pool::LOCAL {
+                return Err(Error::usage("--name local is reserved for this computer"));
+            }
             let mut j = Joining::new(target.clone(), name, Probe::default());
             j.via = a.flag("via");
             j
@@ -165,16 +199,19 @@ pub fn add(argv: &[String]) -> Result<i32> {
     j.max_jobs = a.num("max-jobs")?;
     j.tags = a.list("tags");
     let name = j.name.clone();
-    let added = match ui::can_ask() {
-        false => join_plainly(&mut hc, &cfg, j)?,
-        true => join(&mut hc, &cfg, vec![j], a.flag("yes"))?.0,
+    let added = match ask {
+        false => join_plainly(j, a.flag("yes"))?,
+        true => join(vec![j], false)?.0,
     };
     if added.is_empty() {
         return Ok(1);
     }
-    if ui::can_ask() {
-        let world = World::discover(&mut hc, &cfg)?;
-        tune(&mut hc, &world, &cfg, a.flag("yes"), Some(&added))?;
+    let world = World::discover(&mut hc, &cfg)?;
+    if prepare_joined(&mut hc, &world, &cfg, &added, !ask, a.flag("defer"))? {
+        return Ok(0);
+    }
+    if ask {
+        tune(&mut hc, &world, &cfg, false, Some(&added))?;
     } else {
         println!("next: herdr-pool doctor --on {name}");
     }
@@ -559,9 +596,9 @@ fn named(targets: &[String], world: &World, yes: bool) -> Result<Vec<Joining>> {
     Ok(joining)
 }
 
-/// Adds them: hc installed where missing (once you say so), the machine
-/// recorded, its login PATH and your templates. The names added.
-fn join(hc: &mut Hc, cfg: &Config, mut joining: Vec<Joining>, yes: bool) -> Result<(Vec<String>, usize)> {
+/// Connect first. Resolve roles for the entire selection before any template
+/// transfer or Git identity setup.
+fn join(mut joining: Vec<Joining>, yes: bool) -> Result<(Vec<String>, usize)> {
     let version = hc_version(&hc::binary()).unwrap_or_default();
     let how = "a copy of this one, or the release for its system, into ~/.local/bin there";
     // Machines that were looked at and lack hc: one question for all of them.
@@ -576,7 +613,6 @@ fn join(hc: &mut Hc, cfg: &Config, mut joining: Vec<Joining>, yes: bool) -> Resu
             }
         }
     }
-    let templates = fleet::local_templates();
     let (mut added, mut failed) = (Vec::new(), 0);
     for j in joining {
         let with_hc = yes || install.contains(&j.name);
@@ -616,17 +652,11 @@ fn join(hc: &mut Hc, cfg: &Config, mut joining: Vec<Joining>, yes: bool) -> Resu
             continue;
         }
         config::add_machine(&j.name, j.max_agents, j.max_jobs, &j.tags)?;
-        s.set(format!("Asking {} for its login PATH", j.name));
-        let world = World::discover(hc, cfg)?;
-        let ready = world.find(&j.name).and_then(|i| fleet::prepare(hc, &world.machines[0], &world.machines[i], &templates));
         let what = match j.found.summary() {
             s if s == "?" => String::new(),
             s => format!("  {}", ui::dim(s)),
         };
-        match ready {
-            Ok(_) => s.ok(format!("Added {}{what}", j.name)),
-            Err(e) => s.warn(format!("Added {}, but couldn't get it ready: {e}", j.name)),
-        }
+        s.ok(format!("Added {}{what}", j.name));
         added.push(j.name);
     }
     Ok((added, failed))
@@ -673,31 +703,40 @@ fn machine_add(j: &Joining, install: bool) -> std::result::Result<Value, Refused
     Err(Refused { kind: String::new(), msg: crate::out::tail(&text, 6) })
 }
 
-/// `add` without a terminal (or `--via`): hc's own output, as before.
-fn join_plainly(hc: &mut Hc, cfg: &Config, j: Joining) -> Result<Vec<String>> {
-    let mut cmd = Command::new(hc::binary());
-    cmd.args(["machine", "add", "--install", "--name", &j.name]);
-    match j.via {
-        true => cmd.args(["--via", &j.target]),
-        false => cmd.arg(&j.target),
-    };
-    if let Some(s) = &j.session {
-        cmd.args(["--session", s]);
-    }
-    if j.temp {
-        cmd.arg("--temp");
-    }
-    if !cmd.status()?.success() {
-        fail!("hc machine add failed (see above)");
+/// An explicit add permits a connection. Installing hc also requires --yes.
+fn join_plainly(j: Joining, yes: bool) -> Result<Vec<String>> {
+    if let Err(e) = machine_add(&j, yes) {
+        if !yes && matches!(e.kind.as_str(), "hc_missing" | "incompatible") {
+            fail!("{} needs hc. Repeat add with --yes to install it", j.name);
+        }
+        fail!("hc couldn't add {}. Check the target with hc machine ls", j.name);
     }
     if config::add_machine(&j.name, j.max_agents, j.max_jobs, &j.tags)? {
         println!("{}: added to {}", j.name, config::path().display());
     }
-    let world = World::discover(hc, cfg)?;
-    let i = world.find(&j.name)?;
-    let msg = fleet::prepare(hc, &world.machines[0], &world.machines[i], &fleet::local_templates())?;
-    println!("{}: {msg}", j.name);
     Ok(vec![j.name])
+}
+
+fn prepare_joined(hc: &mut Hc, world: &World, cfg: &Config, names: &[String], yes: bool, defer: bool) -> Result<bool> {
+    if defer {
+        ui::done("Connected only. Choose roles with herdr-pool init --share before sending templates.");
+        return Ok(true);
+    }
+    if !yes && ui::can_ask() && ui::confirm(
+        "Set up shared work now?",
+        "Choose signed-in hosts and trusted helpers before sending templates.",
+        false,
+    )? {
+        sharing::configure(hc, world, cfg, None)?;
+        return Ok(true);
+    }
+    let templates = fleet::local_templates();
+    for name in names {
+        let m = &world.machines[world.find(name)?];
+        let msg = fleet::prepare(hc, &world.machines[0], m, &templates)?;
+        ui::done(&format!("{name}: {msg}"));
+    }
+    Ok(false)
 }
 
 fn words(names: &[String]) -> String {
@@ -717,8 +756,14 @@ pub fn older(a: &str, b: &str) -> bool {
 /// What every machine (or the ones in `only`) needs to run agents well, put
 /// right where it can be: git's identity, hc's version. The rest is said.
 pub fn tune(hc: &mut Hc, world: &World, cfg: &Config, yes: bool, only: Option<&[String]>) -> Result<()> {
-    let wanted: Vec<&Machine> =
-        world.machines.iter().filter(|m| m.reachable() && only.is_none_or(|o| o.contains(&m.name))).collect();
+    let sharing = sharing::snapshot(hc, &world.machines[0])?.policy().is_some();
+    let mut wanted = Vec::new();
+    for m in world.machines.iter().filter(|m| m.reachable() && only.is_none_or(|o| o.contains(&m.name))) {
+        let current = sharing::snapshot(hc, m)?;
+        if !sharing || current.policy().is_some() {
+            wanted.push(m);
+        }
+    }
     if wanted.is_empty() {
         return Ok(());
     }
@@ -726,10 +771,10 @@ pub fn tune(hc: &mut Hc, world: &World, cfg: &Config, yes: bool, only: Option<&[
     let reports = fleet::health_of(&wanted, cfg, false);
     s.clear();
     let mut fine = true;
-    let me = fleet::git_identity();
     let nameless: Vec<&Machine> = reports.iter().filter(|(_, r)| r.as_ref().is_ok_and(|h| h.hosts_agents && !h.has_identity)).map(|(m, _)| *m).collect();
     if !nameless.is_empty() {
         fine = false;
+        let me = fleet::git_identity();
         let names: Vec<String> = nameless.iter().map(|m| m.name.clone()).collect();
         match &me {
             None => ui::step(
@@ -876,7 +921,7 @@ fn finish(hc: &mut Hc, cfg: &Config) -> Result<i32> {
             format!("{dot} {}  {}", ui::pad(&fleet::label(m, &world), width), ui::dim(about))
         })
         .collect();
-    if cfg.defaults.trust && !fleet::claude_dirs().is_empty() {
+    if cfg.defaults.trust && sharing::uses_skill(hc, &world)? && !fleet::claude_dirs().is_empty() {
         lines.push(String::new());
         lines.push(ui::dim("Claude Code started by the pool is told to trust its work tree, so it won't stop to ask"));
         lines.push(ui::dim("(trust = false turns that off: herdr-pool help config)"));
