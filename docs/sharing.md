@@ -14,6 +14,22 @@ either role.
 * Pause stops new admissions of both kinds. Resume retains the choices.
   Existing work can finish after a pause, a lower limit or an opt-out.
 
+## Agent readiness
+
+`herdr-pool doctor` shows each installed agent's version and login state
+on agent hosts. Codex and Claude report their own status on that computer.
+Only the result leaves it. A working hc connection and a version number
+tell you nothing about an agent's login.
+
+If the session expired or the agent signed out, sign in on its host and
+run `herdr-pool doctor --refresh`. This also checks the login PATH again.
+An unavailable check may mean the host took too long to reply.
+
+An **unverified** agent is installed, but its login could not be confirmed.
+Codex and Claude require a positive status for shared placement. For agents
+without a supported login check, explicitly select a host where the agent
+works. Compute-only helpers need no agent login.
+
 ## Limits
 
 | Setting | Default | Applies to |
@@ -57,6 +73,15 @@ Rules cannot enable machines or authorize commands. Unknown rules and
 unsafe paths are errors. Never delegate on the strength of a parse failure.
 
 ## Storage and handoff
+
+Resolve the requested command with `readiness::Program::resolve` and the
+result of `templates.list`. Use `Request::for_program` for placement and
+`Cache::probe` to receive one report per machine as results arrive. Pass
+the same `readiness::deadline()` to `Hc::connect_until` for related calls.
+The cache keeps only successful login checks in memory for up to five
+seconds per core and executable. Set `Request::refresh` for a fresh check
+or call `Cache::invalidate` on a failed launch. Check `Report::can_host`
+alongside the destination's policy limits and current occupancy.
 
 The destination's hc document `herdr-pool-capacity` holds schema 1, its
 permanent core ID, the optional policy and reservations keyed by operation

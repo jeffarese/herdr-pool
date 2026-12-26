@@ -26,7 +26,7 @@ def policy(name):
     return {
         "schema": 1, "core_id": name + "-id", "reservations": {},
         "policy": {
-            "agents": ["claude"] if name == "studio" else [], "paused": False,
+            "agents": ["claude", "gemini"] if name == "studio" else [], "paused": False,
             "lend_compute": name == "mini", "helpers": [],
             "limits": {"max_agents": 8, "max_jobs": 2, "min_free_pct": 10, "max_load_per_core": 1.0},
         },
@@ -85,7 +85,10 @@ def rpc(root, method, params):
     data = base64.b64decode(params.get("input", ""))
     clean(data, "machine input")
     args = params["argv"]
-    if "python3 -I -S" in args[2]:
+    if "auth status --json" in args[2]:
+        assert name == "studio"
+        assert args[4:] == ["agent", "claude", "agent", "gemini"]
+    elif "python3 -I -S" in args[2]:
         assert name == "studio"
         with (root / "edits").open("a") as out:
             out.write("edit\n")
@@ -225,7 +228,25 @@ def exercise(root, binary):
     assert "2 hc templates copied" in cli("refresh", "--on", "studio")
     for home in [local, studio]:
         (home / "legacy").unlink()
-    assert "claude 1.2.3" in cli("doctor", "--on", "studio", expected=1)
+    script(studio / "bin/gemini", 'test "$*" = --version || exit 1\necho "gemini 4.5.6"')
+    doctor = cli("doctor", "--on", "studio,mini", expected=1)
+    assert "claude 1.2.3 (unverified)" in doctor and "gemini 4.5.6 (unverified)" in doctor
+    script(studio / "bin/claude", r"""
+case "$*" in
+  --version) echo "claude 1.2.3 $PRIVATE_INPUT" ;;
+  'auth status --json')
+    echo "$PRIVATE_INPUT" >&2
+    if test -f "$HOME/out"; then
+      printf '{"loggedIn":false,"email":"%s"}\n' "$PRIVATE_INPUT"; exit 1
+    fi
+    printf '{"loggedIn":true,"email":"%s"}\n' "$PRIVATE_INPUT" ;;
+  *) exit 2 ;;
+esac""")
+    assert "claude 1.2.3 (signed in)" in cli("doctor", "--on", "studio", expected=1)
+    (studio / "out").touch()
+    doctor = cli("doctor", "--refresh", "--on", "studio", expected=1)
+    assert "claude 1.2.3 (signed out)" in doctor and "sign in on that computer" in doctor
+    (studio / "out").unlink()
     cfg.write_text("[defaults]\ntrust = false\n")
     cli("run", "--on", "studio", "--name", "manual", "reviewer", "Review changes")
     assert profile.read_text() == initial and not (root / "edits").exists()
