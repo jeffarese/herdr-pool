@@ -223,6 +223,50 @@ Use `r` to recheck logins immediately, especially after signing in.
   their readiness alongside the tasks and their activity. `NO_COLOR=1`
   keeps keyboard controls in a terminal and turns off color.
 
+## Preparing a helper
+
+For a shared agent with a pool worktree and an approved helper, `run`
+starts the agent first. Its own tree still needs to be usable at launch.
+An hc worker on the signed-in host can then prepare one helper while the
+agent works. The worker needs no connection back to the laptop. It checks
+the agent terminal, job and tree lease and stops when the agent exits.
+A worker launch failure leaves the agent running. A lost launch reply
+never triggers a second worker.
+
+The host checks its outgoing hc routes by core ID and rechecks the helper's
+participation, capacity, OS, CPU architecture and tools. Automatic work
+requires matching systems and architectures. Use an explicit matrix such
+as `herdr-pool test --each --on studio,mini 'make test'` to test different
+platforms. That choice still requires an available slot on each machine.
+
+The worker uses the pinned starting snapshot, original repository key,
+roots and setup overrides. A local mirror URL stays on the host. A required
+input must be a regular file in the snapshot. A root `.env` present on the
+caller or host is also treated as required, so an ignored `.env` prevents
+helper use. Neither its contents nor any missing file is added to the
+snapshot to make a helper eligible.
+
+Use `herdr-pool ls` to see which helper is preparing, waiting or finished.
+While waiting for a full helper, the worker holds no slot or checkout.
+It stops waiting after ten minutes or on parent exit. Preparation takes
+one compute slot through transfer, checkout and setup. Completion or a
+confirmed stop returns the slot and worktree. If the installer outcome
+is unknown, the lease stays protected until hc can confirm it ended.
+
+The next operation can reuse the checkout and its successful setup mark.
+Changing the lockfile or configured setup inputs invalidates the mark.
+`--fresh` discards cached dependencies and `--no-setup` skips installation
+on both hops. Idle agents hold no helper slots. A prepared tree can be
+reused or reclaimed at any time.
+
+When placing a check, call `prepare::Plan::new` again with the current
+snapshot and actual executable. This applies local program rules and
+requests the command's tools in addition to the setup tools. Use
+`prepare::reserve` with the check's deadline and a new operation ID.
+Acquire a separate tree lease and verify project-relative programs in
+that checkout after setup. A past preparation gives no right to reuse
+a slot or to assume that the agent's edits have already been sent.
+
 ## Following a job
 
 Give shared jobs a short name you can show on screen. Without `--name`,

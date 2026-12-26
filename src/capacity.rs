@@ -368,6 +368,29 @@ pub fn reserve(hc: &mut impl Monitor, m: &Machine, job: &JobContext, mut request
     })
 }
 
+/// A preparation worker can lose the write acknowledgment for its
+/// reservation or its first start intent before it calls terminal.run.
+/// Only that process can attest that it never sent the request. This is
+/// never a way to resolve an uncertain terminal.run.
+pub(crate) fn abandon_unsent(hc: &mut Hc, m: &Machine, job: &JobContext) -> Result<()> {
+    edit(hc, m, |hc, _, records| {
+        let Some(record) = records.get(&job.operation_id) else { return Ok(()) };
+        let world = hc.world()?;
+        if record.owner != world.me.id
+            || record.owner != job.host_id
+            || record.parent != job.parent_id
+            || record.kind != Kind::Job
+            || record.pid != std::process::id()
+            || !matches!((&record.phase, record.step), (Phase::Held, 0) | (Phase::Starting, 1))
+            || terminals(&world, m)?.iter().any(|t| label(t, OPERATION) == Some(&job.operation_id))
+        {
+            fail!("preparation reservation changed");
+        }
+        records.remove(&job.operation_id);
+        Ok(())
+    })
+}
+
 /// Evidence from the caller. A transport error or an empty list supplies
 /// neither of these. In that case leave the reservation for reconciliation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -410,6 +433,20 @@ impl Permit {
         request: Request<'_>,
         install: &Install<'_>,
     ) -> std::result::Result<Setup, SetupFailure> {
+        self.setup_watched(hc, m, job, request, install, None)
+    }
+
+    /// The agent host owns a background preparation. Observe its parent
+    /// between bounded waits, without involving the original caller.
+    pub(crate) fn setup_watched(
+        &mut self,
+        hc: &mut Hc,
+        m: &Machine,
+        job: &JobContext,
+        request: Request<'_>,
+        install: &Install<'_>,
+        alive: Option<&dyn Fn() -> bool>,
+    ) -> std::result::Result<Setup, SetupFailure> {
         job.validate()?;
         if self.released
             || self.core != m.id
@@ -423,6 +460,9 @@ impl Permit {
         if install.warm(hc, m)? {
             return Ok(Setup::Warm);
         }
+        if alive.is_some_and(|live| !live()) {
+            return Err(Error::cancelled().into());
+        }
         let mut argv = install.argv(m, false)?;
         argv[0] = "/bin/sh".into(); // An hc template named sh must not intercept setup.
         let mut separate;
@@ -434,15 +474,27 @@ impl Permit {
             }
             Kind::Job => (self, AfterExit::Hold),
         };
-        let mut labels = json!({JOB: format!("setup-{}", slot.op), KIND: "install"});
+        let mut labels = if alive.is_some() {
+            json!({JOB: format!("prep-{}", slot.op), KIND: "preparation", pool::HOST: job.host_id})
+        } else {
+            json!({JOB: format!("setup-{}", slot.op), KIND: "install"})
+        };
         if let Err(e) = slot.dispatch(hc, m, &mut labels, after) {
             if after == AfterExit::Release {
                 let _ = slot.cancel(hc, m);
             }
             return Err(e.into());
         }
-        let (address, t) = slot.run_install(hc, m, argv, labels, install.env)?;
-        slot.finish(hc, m, Confirmed::Exited).map_err(SetupFailure::Exited)?;
+        let (address, t) = slot.run_install(hc, m, argv, labels, install.env, alive)?;
+        if let Err(e) = slot.finish(hc, m, Confirmed::Exited) {
+            if alive.is_none() || !hc.disconnected() {
+                return Err(SetupFailure::Exited(e));
+            }
+            // Only replay the bookkeeping after a proven exit, never the
+            // launch. The first write may already have returned us to Held.
+            hc.reconnect_if_closed().map_err(SetupFailure::Exited)?;
+            slot.finish(hc, m, Confirmed::Exited).map_err(SetupFailure::Exited)?;
+        }
         let _ = hc.call("terminal.rm", json!({"terminal":address}));
         if t["exit_code"] != 0 {
             return Err(SetupFailure::Exited(Error::new(format!(
@@ -460,6 +512,7 @@ impl Permit {
         argv: Vec<String>,
         labels: Value,
         env: &Env,
+        alive: Option<&dyn Fn() -> bool>,
     ) -> std::result::Result<(String, Value), SetupFailure> {
         // A terminal leaves evidence of completion even if the caller dies.
         // The script still runs the installer with empty stdin and only the
@@ -468,6 +521,11 @@ impl Permit {
         let mut params = json!({"argv":argv, "labels":labels, "env":env, "no_notify":true, "keep":false});
         if let Some(on) = &m.on {
             params["on"] = on.as_str().into();
+        }
+        if alive.is_some() {
+            if let Some(worker) = crate::hc::caller() {
+                params["caller"] = worker.into();
+            }
         }
         let unknown = || SetupFailure::Uncertain(Error::new(format!(
             "dependency setup outcome unknown on {}. The slot stays reserved", m.name
@@ -498,10 +556,6 @@ impl Permit {
         // A fast exit may already have been reconciled. Always check the
         // terminal itself and never repeat terminal.run.
         let _ = self.started(hc, m, &address);
-        let wait = hc.call("terminal.wait", json!({"terminal":address, "timeout":600.0}));
-        if wait.is_err() {
-            hc.reconnect_if_closed().map_err(|_| unknown())?;
-        }
         let get = |hc: &mut Hc| -> std::result::Result<Value, SetupFailure> {
             let t = hc.call("terminal.get", json!({"terminal":address})).map_err(|_| unknown())?;
             if !matches_step(&t, &self.op, self.record.step) {
@@ -509,15 +563,33 @@ impl Permit {
             }
             Ok(t)
         };
-        let mut t = get(hc)?;
-        if pool::is_live(&t) && wait.is_ok_and(|r| r["reason"] == "timeout") {
+        let started = std::time::Instant::now();
+        loop {
+            let timeout = if alive.is_some() { 1.0 } else { 600.0 };
+            let wait = hc.call("terminal.wait", json!({"terminal":address, "timeout":timeout}));
+            if wait.is_err() {
+                hc.reconnect_if_closed().map_err(|_| unknown())?;
+            }
+            let t = get(hc)?;
+            if exited(&t) {
+                return Ok((address, t));
+            }
+            let elapsed = wait.is_ok_and(|r| r["reason"] == "timeout");
+            if !pool::is_live(&t) || (!elapsed && alive.is_none()) {
+                return Err(unknown());
+            }
+            if elapsed && started.elapsed().as_secs() < 600 && alive.is_some_and(|live| live()) {
+                continue;
+            }
+            // Only stop a live terminal after verifying its operation and
+            // step. Acknowledging kill alone does not release the tree.
             let _ = hc.call("terminal.kill", json!({"terminal":address}));
-            t = get(hc)?;
+            if alive.is_some() {
+                let _ = hc.call("terminal.wait", json!({"terminal":address, "timeout":2.0}));
+            }
+            let t = get(hc)?;
+            return if exited(&t) { Ok((address, t)) } else { Err(unknown()) };
         }
-        if !exited(&t) {
-            return Err(unknown());
-        }
-        Ok((address, t))
     }
 
     /// Compare the owner and step as well as the document version. A
@@ -536,6 +608,9 @@ impl Permit {
                 }
                 fail!("reservation no longer held");
             };
+            if proof == Some(Confirmed::Exited) && next.as_ref() == Some(r) {
+                return Ok(()); // This owner's exact transition was already saved.
+            }
             let mut observed = self.record.clone();
             if observed.phase == Phase::Starting
                 && matches!(r.phase, Phase::Running(_))

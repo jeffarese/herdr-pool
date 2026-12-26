@@ -159,7 +159,7 @@ pub fn test(argv: &[String]) -> Result<i32> {
         total,
         each,
         fresh: a.flag("fresh"),
-        setup: if a.flag("no-setup") { None } else { setup_for(&cfg, &repo, &snap.sha) },
+        setup: if a.flag("no-setup") { None } else { sync::setup_for(&cfg, &repo, &snap.sha) },
         timeout: shard_timeout,
         tail,
         queue: &queue,
@@ -659,20 +659,6 @@ pub fn split(command: &str, total: usize) -> Result<String> {
     Err(Error::usage(format!(
         "can't tell how to split `{command}`: put {{shard}} and {{total}} in it (e.g. `npm test -- --shard={{shard}}/{{total}}`), or pass --shards 1"
     )))
-}
-
-fn setup_for(cfg: &config::Config, repo: &Repo, sha: &str) -> Option<(String, Vec<String>)> {
-    let conf = cfg.repo(&repo.names, &repo.root);
-    let files: Vec<String> = crate::git::git(&repo.root, &["ls-tree", "--name-only", sha])
-        .unwrap_or_default()
-        .lines()
-        .map(String::from)
-        .collect();
-    match conf.setup {
-        Some(cmd) if cmd.trim().is_empty() => None,
-        Some(cmd) => Some((cmd, conf.setup_when.unwrap_or_else(|| sync::default_setup(&files).map(|d| d.1).unwrap_or_default()))),
-        None => sync::default_setup(&files),
-    }
 }
 
 fn run_id() -> Result<String> {

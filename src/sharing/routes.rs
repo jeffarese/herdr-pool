@@ -206,24 +206,7 @@ fn inspect(hc: &mut Hc, host: &str, ids: &[String], limit: &Deadline) -> HostRes
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    // Incoming connections alone are not durable outgoing routes. Require a
-    // machine added on this host and the matching live ID in terminal.list.
-    let list = hc.call("machine.list", json!({})).map_err(|_| HostIssue::Session)?;
-    let outgoing = list["machines"].as_array().ok_or(HostIssue::Session)?;
-    let targets: Vec<_> = ids
-        .iter()
-        .map(|id| {
-            world
-                .machines
-                .iter()
-                .filter(|m| {
-                    m.on.is_some()
-                        && m.id == *id
-                        && outgoing.iter().any(|record| record["name"] == m.name && (record.get("id").is_none() || record["id"] == *id))
-                })
-                .max_by_key(|m| m.reachable())
-        })
-        .collect();
+    let targets = direct(hc, &world, ids).map_err(|_| HostIssue::Session)?;
     let mut routes = vec![Route::Unknown; ids.len()];
     let git = Request { tools: ["git".into()].into(), ..Request::default() };
     std::thread::scope(|s| {
@@ -255,6 +238,28 @@ fn inspect(hc: &mut Hc, host: &str, ids: &[String], limit: &Deadline) -> HostRes
         }
     });
     Ok(routes)
+}
+
+pub(crate) fn direct<'a>(hc: &mut Hc, world: &'a World, ids: &[String]) -> Result<Vec<Option<&'a Machine>>> {
+    // Incoming connections alone are not durable outgoing routes. Require a
+    // machine added on this host and the matching live ID in terminal.list.
+    let list = hc.call("machine.list", json!({}))?;
+    let outgoing = list["machines"].as_array().ok_or("missing outgoing machine list")?;
+    let targets: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            world
+                .machines
+                .iter()
+                .filter(|m| {
+                    m.on.is_some()
+                        && m.id == *id
+                        && outgoing.iter().any(|record| record["name"] == m.name && (record.get("id").is_none() || record["id"] == *id))
+                })
+                .max_by_key(|m| m.reachable())
+        })
+        .collect();
+    Ok(targets)
 }
 
 fn repair(host: &Machine, command: &str, args: &[&str]) -> Result<()> {

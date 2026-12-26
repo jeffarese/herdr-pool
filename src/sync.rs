@@ -547,6 +547,19 @@ fn run(hc: &mut Hc, m: &Machine, body: &str, args: &[&str], env: &Env, timeout: 
 /// Gets the job's snapshot (already pinned in `repo`) into `m`'s mirror.
 /// Returns how many bytes travelled (none: it was there already, or here).
 pub fn ship(hc: &mut Hc, m: &Machine, repo: &Repo, job: &str, snap: &str, env: &Env) -> Result<u64> {
+    ship_while(hc, m, repo, job, snap, env, &|| true)
+}
+
+/// The host can stop a preparation before bundling or between chunks.
+pub(crate) fn ship_while(
+    hc: &mut Hc,
+    m: &Machine,
+    repo: &Repo,
+    job: &str,
+    snap: &str,
+    env: &Env,
+    alive: &dyn Fn() -> bool,
+) -> Result<u64> {
     let (root, key) = (m.root(), repo.key.as_str());
     if m.on.is_none() {
         let src = repo.root.to_string_lossy();
@@ -559,9 +572,15 @@ pub fn ship(hc: &mut Hc, m: &Machine, repo: &Repo, job: &str, snap: &str, env: &
         return Ok(0);
     }
     let known: Vec<String> = lines.map(String::from).filter(|l| l.len() >= 40).collect();
+    if !alive() {
+        return Err(Error::cancelled());
+    }
     let bundle = repo.bundle(job, &known)?;
     let chunks: Vec<&[u8]> = bundle.chunks(CHUNK_MB << 20).collect();
     for (i, chunk) in chunks.iter().enumerate() {
+        if !alive() {
+            return Err(Error::cancelled());
+        }
         let first = if i == 0 { "1" } else { "0" };
         let last = if i + 1 == chunks.len() { "1" } else { "0" };
         let mut argv = vec!["sh".to_string(), "-c".into(), script(RECEIVE), "herdr-pool".into()];
@@ -659,6 +678,41 @@ impl Install<'_> {
             _ => fail!("couldn't check installed dependencies on {}", m.name),
         }
     }
+}
+
+/// Resolve overrides at the original checkout. A second hop supplies
+/// these same settings from the job context, even for an originless repo.
+pub fn setup_for(cfg: &crate::config::Config, repo: &Repo, sha: &str) -> Option<(String, Vec<String>)> {
+    let conf = cfg.repo(&repo.names, &repo.root);
+    setup_plan(&root_files(repo, sha).unwrap_or_default(), conf.setup, conf.setup_when)
+}
+
+pub(crate) fn root_files(repo: &Repo, sha: &str) -> Result<Vec<String>> {
+    let files = crate::git::git(&repo.root, &["ls-tree", "--name-only", sha])?;
+    Ok(files.lines().map(String::from).collect())
+}
+
+pub(crate) fn setup_plan(
+    files: &[String],
+    setup: Option<String>,
+    setup_when: Option<Vec<String>>,
+) -> Option<(String, Vec<String>)> {
+    match setup {
+        Some(cmd) if cmd.trim().is_empty() => None,
+        Some(cmd) => Some((cmd, setup_when.unwrap_or_else(|| default_setup(files).map(|d| d.1).unwrap_or_default()))),
+        None => default_setup(files),
+    }
+}
+
+/// On a detached helper checkout, only the operation's transfer files
+/// need cleaning. Never run a delayed checkout or delete a user branch
+/// after another operation may have acquired this tree.
+pub(crate) fn finish_transfer(hc: &mut Hc, m: &Machine, key: &str, job: &str, env: &Env) -> Result<()> {
+    let cleanup = r#"job=$3
+rm -f "$root/tmp/$job.bundle"
+if [ -d "$mirror" ]; then git -C "$mirror" update-ref -d "refs/herdr-pool/$job"; fi
+"#;
+    run(hc, m, cleanup, &[m.root(), key, job], env, 2.0).map(|_| ())
 }
 
 /// The dependency install a tree needs, from the lockfile at its root.
