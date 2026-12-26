@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cargo build --locked && python3 tests/exec.py [agents|fallback|streams|recovery|placement]
+"""cargo build --locked && python3 tests/exec.py [agents|fallback|streams|pipes|paths|recovery|placement]
 
 Real hc cores, disposable homes, no ssh. Before running the second agent,
 the laptop has no route to mini. Only studio does. Neither agent is real.
@@ -258,22 +258,108 @@ class Lab:
         print("ok  exact argv, exit 37, failed command edits, warm cache, >8 MB per stream", flush=True)
 
     @contextmanager
-    def blocked(self, body):
+    def blocked(self, body, *, stderr=sp.PIPE):
         # A FIFO makes the test deterministic. The child cannot finish until
         # its caller sees live output and releases it or sends a signal.
         gate = self.base / "mini/gate"
         gate.unlink(missing_ok=True)
         os.mkfifo(gate)
-        p = sp.Popen(["herdr-pool", "exec", "--", "sh", "-ec", 'echo ready; ' + body],
-                     env=self.env["laptop"], cwd=self.repo, stdout=sp.PIPE, stderr=sp.PIPE)
-        try:
-            assert select.select([p.stdout], [], [], 20)[0], "no live output"
-            assert p.stdout.readline() == b"ready\n", "missing worker readiness line"
-            yield p
-        finally:
-            if p.returncode is None:
-                p.terminate()
-                p.communicate(timeout=15)
+        with sp.Popen(["herdr-pool", "exec", "--", "sh", "-ec", 'echo ready; ' + body],
+                      env=self.env["laptop"], cwd=self.repo, stdout=sp.PIPE, stderr=stderr, bufsize=0) as p:
+            try:
+                assert select.select([p.stdout], [], [], 20)[0], "no live output"
+                assert p.stdout.readline() == b"ready\n", "missing worker readiness line"
+                yield p
+            finally:
+                if p.returncode is None:
+                    p.terminate()
+                    p.communicate(timeout=15)
+
+    def pipes(self):
+        def branches():
+            return set(self.run("git", "for-each-ref", "--format=%(refname)", "refs/heads/pool/exec-*").stdout.splitlines())
+
+        for stream in ("stdout", "stderr"):
+            for close in (False, True):
+                before = branches()
+                out = "" if stream == "stdout" else " >&2"
+                body = ('echo once >> "$HOME/starts"; echo partial > interrupted; '
+                        'head -c 500000 /dev/zero' + out + '; exec cat "$HOME/gate"')
+                with self.blocked(body) as p:
+                    pipe = getattr(p, stream)
+                    assert select.select([pipe], [], [], 10)[0], "no command output"
+                    if close:
+                        pipe.close()
+                    else:
+                        p.terminate()
+                    # Do not drain even stderr until exec has stopped the
+                    # worker and exited. A blocking write would hang here.
+                    assert p.wait(timeout=5) == (141 if close else 130), (stream, close, p.returncode)
+                starts = self.base / "mini/starts"
+                assert starts.read_text() == "once\n" and not (self.base / "laptop/starts").exists()
+                starts.unlink()
+                assert not (self.repo / "interrupted").exists()
+                branch, = branches() - before
+                assert self.run("git", "show", branch.decode() + ":interrupted").stdout == b"partial\n"
+                self.clean()
+        # A reader like head can exit after the first line of an otherwise
+        # silent command. Detect the hangup even with no further writes.
+        with self.blocked('exec cat "$HOME/gate"') as p:
+            p.stdout.close()
+            assert p.wait(timeout=5) == 141
+        self.clean()
+        # A slow stdout reader can see stderr first and resume without
+        # losing a byte. bufsize=0 keeps readline from reading ahead.
+        with self.blocked('head -c 500000 /dev/zero; echo diagnostic >&2; cat "$HOME/gate"; exit 23') as p:
+            assert select.select([p.stderr], [], [], 5)[0] and p.stderr.readline() == b"diagnostic\n"
+            (self.base / "mini/gate").write_text("end\n")
+            out, err = p.communicate(timeout=15)
+            assert p.returncode == 23 and out == bytes(500000) + b"end\n" and not err, (p.returncode, len(out), err)
+        self.clean()
+        # 2>&1 shares the same limited buffer, including for the final
+        # interruption notice. The parent still has not drained either fd.
+        both = 'head -c 500000 /dev/zero; head -c 500000 /dev/zero >&2; exec cat "$HOME/gate"'
+        with self.blocked(both, stderr=sp.STDOUT) as p:
+            assert select.select([p.stdout], [], [], 10)[0]
+            p.terminate()
+            assert p.wait(timeout=5) == 130
+        self.clean()
+        print("ok  full and closed stdout/stderr stop the worker once without draining", flush=True)
+
+    def paths(self):
+        exclude = self.repo / ".git/info/exclude"
+        original = exclude.read_text()
+        for ignored in (False, True):
+            notes = self.repo / ("hidden" if ignored else "visible")
+            notes.mkdir()
+            (notes / "old").write_text("original\n")
+            if ignored:
+                exclude.write_text(original + "\nhidden/new\n")
+            body = (f'rm {notes.name}/old; rmdir {notes.name}; echo worker > {notes.name}; '
+                    'cat "$HOME/gate" > independent')
+            with self.blocked(body) as p:
+                (notes / "new").write_text("caller\n")
+                (self.base / "mini/gate").write_text(notes.name + "\n")
+                _, err = p.communicate(timeout=20)
+                assert p.returncode == 0 and b"concurrent edits" in err, err
+                branch = re.search(rb"pool/exec-[0-9a-f]+", err)[0].decode()
+                assert self.run("git", "show", f"{branch}:{notes.name}").stdout == b"worker\n"
+                assert (notes / "old").read_text() == "original\n"
+                assert (notes / "new").read_text() == "caller\n"
+                assert (self.repo / "independent").read_text() == notes.name + "\n"
+            self.clean()
+        exclude.write_text(original + "\nprivate\n")
+        (self.repo / "private").write_text("local only\n")
+        p = self.run("herdr-pool", "exec", "--", "sh", "-ec",
+                     "echo worker > private; echo safe > independent; exit 23", code=23)
+        assert b"concurrent edits" in p.stderr and b"private" in p.stderr, p
+        branch = re.search(rb"pool/exec-[0-9a-f]+", p.stderr)[0].decode()
+        assert self.run("git", "show", f"{branch}:private").stdout == b"worker\n"
+        assert (self.repo / "private").read_text() == "local only\n"
+        assert (self.repo / "independent").read_text() == "safe\n"
+        exclude.write_text(original)
+        self.clean()
+        print("ok  directory replacements and ignored collisions preserve local paths and return safe files", flush=True)
 
     def recovery(self):
         with self.blocked('cat "$HOME/gate" > item; echo safe > generated') as p:
@@ -378,7 +464,7 @@ class Lab:
 
 
 def main():
-    parts = sys.argv[1:] or ["agents", "fallback", "streams", "recovery", "placement"]
+    parts = sys.argv[1:] or ["agents", "fallback", "streams", "pipes", "paths", "recovery", "placement"]
     with tempfile.TemporaryDirectory(prefix="hpex.", dir="/tmp") as work:
         lab = Lab(Path(work))
         try:
@@ -390,6 +476,10 @@ def main():
                 lab.fallback()
             if "streams" in parts:
                 lab.streams()
+            if "pipes" in parts:
+                lab.pipes()
+            if "paths" in parts:
+                lab.paths()
             if "recovery" in parts:
                 lab.recovery()
             if "placement" in parts:

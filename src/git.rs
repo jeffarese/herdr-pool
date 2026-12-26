@@ -233,12 +233,27 @@ impl Repo {
             }
             let here = names("--cached", base)?;
             let local: HashSet<_> = paths(&here).collect();
-            // A file replacing a directory (or vice versa) would also
-            // affect the paths below it. A literal Git path can name both.
-            let parents: HashSet<_> = local.iter().flat_map(|p| p.ancestors().skip(1)).collect();
+            // After add -A, --others without exclusions finds even paths
+            // ignored only here. Collapse untracked directories so a build
+            // cache doesn't cost a walk through every dependency.
+            let others = git_bytes(&self.root, &["ls-files", "--others", "--directory", "-z"], env, None)?;
+            let hidden: HashSet<_> = paths(&others).collect();
+            let parents: HashSet<_> = local.iter().chain(&hidden).flat_map(|p| p.ancestors()).collect();
             let there = names(base, result)?;
-            let (conflicts, safe): (Vec<_>, Vec<_>) = paths(&there)
-                .partition(|p| parents.contains(p) || p.ancestors().any(|a| local.contains(a)));
+            let changed: HashSet<_> = paths(&there).collect();
+            let mut blocked = HashSet::new();
+            for p in &changed {
+                if parents.contains(p)
+                    || p.ancestors().any(|a| local.contains(a))
+                    || (p.ancestors().any(|a| hidden.contains(a)) && !vacant(&self.root, p))
+                {
+                    // A directory/file replacement is a single operation.
+                    // Never delete its old children when the new file is
+                    // blocked, or include a blocked child via a parent pathspec.
+                    blocked.extend(p.ancestors().filter(|a| changed.contains(a)));
+                }
+            }
+            let (conflicts, safe): (Vec<_>, Vec<_>) = paths(&there).partition(|p| p.ancestors().any(|a| blocked.contains(a)));
             let applied = safe.len();
             if applied > 0 {
                 let mut diff = Command::new("git");
@@ -279,6 +294,22 @@ impl Repo {
             Err(e) => Err(e.context("the changes conflict with your work tree; resolve the markers, or merge the branch instead")),
         }
     }
+}
+
+/// A collapsed directory may be the caller's initially empty cwd. Adding
+/// a new file beneath it is safe only through real directories, without
+/// overwriting an ignored entry or following a symlink.
+fn vacant(root: &Path, path: &Path) -> bool {
+    let mut at = root.to_path_buf();
+    for part in path {
+        at.push(part);
+        match at.symlink_metadata() {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn valid_key(key: &str) -> bool {
@@ -360,20 +391,22 @@ mod tests {
         assert_eq!(slug("a//b  c"), "a-b-c");
     }
 
+    fn run_in(dir: &Path, script: &str) {
+        let ok = Command::new("sh")
+            .args(["-ec", script])
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .envs(IDENTITY)
+            .status()
+            .unwrap();
+        assert!(ok.success(), "{script}");
+    }
+
     #[test]
     fn exec_returns_only_unchanged_paths_and_never_touches_the_real_index() {
         let dir = std::env::temp_dir().join(format!("herdr-pool-return-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        let sh = |script: &str| {
-            let ok = Command::new("sh")
-                .args(["-ec", script])
-                .current_dir(&dir)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .envs(IDENTITY)
-                .status()
-                .unwrap();
-            assert!(ok.success(), "{script}");
-        };
+        let sh = |script: &str| run_in(&dir, script);
         sh("git init -q -b main; mkdir dir; echo first > dir/child; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n' > both; echo old > kept; echo remove > old; \
             echo original > gone; git add -A; git commit -qm first; echo staged > kept; git add kept; \
             echo dirty >> kept; echo new > 'new *'");
@@ -393,6 +426,32 @@ mod tests {
         sh("test ! -e old && test ! -e gone && test -x binary; grep -qx caller both; grep -qx caller added; grep -qx caller dir/child; \
             grep -qx worker 'new *'; grep -qx worker kept; grep -qx unrelated local");
         assert_eq!(std::fs::read(dir.join("binary")).unwrap(), b"a\0b");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn exec_preflights_ignored_subtrees_and_keeps_replacements_together() {
+        let dir = std::env::temp_dir().join(format!("herdr-pool-obstructions-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let sh = |script: &str| run_in(&dir, script);
+        sh("git init -q -b main; echo staged > tracked; git add tracked; git commit -qm first; mkdir a b c; \
+            echo old > a/old; cp a/old b/old; cp a/old c/old; echo file > d");
+        let repo = Repo::find(&dir).unwrap();
+        let base = repo.snapshot(false).unwrap().sha;
+        sh("rm a/old b/old c/old d; rmdir a b c; echo worker > a; cp a b; cp a c; mkdir d cache link; cp a d/new; cp a cache/collision; \
+            cp a cache/new; cp a link/worker; cp a generated");
+        let result = repo.snapshot(false).unwrap().sha;
+        sh("rm a b c d/new cache/collision cache/new link/worker generated; rmdir link d; mkdir a b c elsewhere; echo file > d; \
+            echo old > a/old; cp a/old b/old; cp a/old c/old; echo caller > a/new; cp a/new b/new; cp a/new cache/collision; \
+            ln -s elsewhere link; printf 'b/new\\ncache/\\nlink\\n' >> .git/info/exclude");
+        let index = || std::fs::read(dir.join(".git/index")).unwrap();
+        let before = index();
+        let returned = repo.return_files(&base, &result).unwrap();
+        assert_eq!(returned.conflicts, ["a", "a/old", "b", "b/old", "cache/collision", "link/worker"].map(PathBuf::from));
+        assert_eq!(returned.applied, 6);
+        assert_eq!(index(), before);
+        sh("grep -qx old a/old; grep -qx old b/old; grep -qx caller a/new; grep -qx caller b/new; grep -qx caller cache/collision; \
+            test -L link; test ! -e elsewhere/worker; grep -qx worker c; grep -qx worker d/new; grep -qx worker generated; grep -qx worker cache/new");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

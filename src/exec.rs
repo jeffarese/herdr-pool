@@ -11,8 +11,8 @@ use crate::pool::{self, Kind, Machine, World, BASE, JOB, KIND, TREE};
 use crate::sync::{self, Lease, Outcome, Then};
 use crate::{out, signal, ui};
 use serde_json::json;
-use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -177,16 +177,16 @@ pub fn exec(argv: &[String]) -> Result<i32> {
     let result = run.start(&mut hc, paths, relative, &a.rest);
     if signal::stopped() {
         if let Err(e) = result {
-            eprintln!("herdr-pool: {e}");
+            notice(&format!("herdr-pool: {e}"));
         }
-        eprintln!("herdr-pool: interrupted on {}", m.name);
+        notice(&format!("herdr-pool: interrupted on {}", m.name));
         return Ok(130);
     }
     let code = result?;
     if ui::live() {
         let elapsed = out::span(started.elapsed().as_millis() as u64);
         let status = if code == 0 { ui::good("Finished") } else { ui::bad(format!("Exit {code}")) };
-        eprintln!("{status} on {}  {}", ui::bold(&m.name), ui::dim(elapsed));
+        notice(&format!("{status} on {}  {}", ui::bold(&m.name), ui::dim(elapsed)));
     }
     Ok(code)
 }
@@ -354,6 +354,11 @@ struct Run<'a> {
     slot: u32,
 }
 
+enum Completion {
+    Exited(i32),
+    Cancelled(i32),
+}
+
 // Keep setup under the same supervisor. Redirect before it starts so a
 // failed setup is also visible. The final exec preserves signals and argv.
 const LAUNCH: &str = r#"set -e
@@ -418,18 +423,31 @@ impl Run<'_> {
         let terminal = pool::split_address(address).1.to_string();
         self.lease.terminal = Some(terminal.clone());
         if let Err(e) = sync::update(hc, self.m, &self.repo.key, self.slot, &self.lease.job, |l| l.terminal = Some(terminal.clone())) {
-            eprintln!("herdr-pool: {} started but could not record its terminal: {e}", self.lease.job);
+            notice(&format!("herdr-pool: {} started but could not record its terminal: {e}", self.lease.job));
         }
         // hc can reuse a terminal id after removal. Address this job by
         // its unique name for the rest of its lifetime.
         let address = pool::address_on(self.m, &self.lease.job);
-        let code = self.follow(hc, &address, &logs).map_err(|e| self.recover(&logs, e))?;
+        let end = self.follow(hc, &address, &logs).map_err(|e| self.recover(&logs, e))?;
+        let (code, apply) = match end {
+            Completion::Exited(code) => (code, true),
+            Completion::Cancelled(code) => (code, false),
+        };
         // Once the exit status is known, a retryable transfer or cleanup
         // problem must never change it and trigger another build.
-        if let Err(e) = self.collect(hc) {
-            eprintln!("herdr-pool: {}", self.recover(&logs, e.context(&format!("command exited {code}"))));
-        } else if let Err(e) = self.release(hc) {
-            eprintln!("herdr-pool: could not finish cleaning up {} ({e}). Check herdr-pool ls --all", self.lease.job);
+        let report = match self.collect(hc, apply) {
+            Ok(report) => {
+                if let Err(e) = self.release(hc) {
+                    notice(&format!("herdr-pool: could not finish cleaning up {} ({e}). Check herdr-pool ls --all", self.lease.job));
+                }
+                report
+            }
+            Err(e) => Some(format!("herdr-pool: {}", self.recover(&logs, e.context(&format!("command exited {code}"))))),
+        };
+        if let Some(message) = report {
+            // After a normal exit, allow a slow reader to receive the
+            // entire recovery advice without holding the worker open.
+            let _ = forward(&[], format!("{message}\n").as_bytes(), !apply || signal::stopped());
         }
         Ok(code)
     }
@@ -462,19 +480,12 @@ impl Run<'_> {
         ))
     }
 
-    fn follow(&self, hc: &mut Hc, address: &str, logs: &str) -> Result<i32> {
+    fn follow(&self, hc: &mut Hc, address: &str, logs: &str) -> Result<Completion> {
         let mut output = Output::default();
         let mut timeout = 0.15;
-        loop {
+        let code = loop {
             if signal::stopped() {
-                let t = hc.call("terminal.get", json!({"terminal": address}))?;
-                if !pool::belongs(&t, &self.lease.job) {
-                    fail!("{} no longer owns {address}", self.lease.job);
-                }
-                if pool::is_live(&t) {
-                    hc.call("terminal.kill", json!({"terminal": address}))?;
-                }
-                return Ok(130);
+                break 130;
             }
             let r = hc.call("terminal.wait", json!({"terminal": address, "timeout": timeout}))?;
             let end = match r["reason"].as_str() {
@@ -482,15 +493,32 @@ impl Run<'_> {
                 Some("exit") => Some(exit_code(&r)?),
                 _ => fail!("lost contact with {address}: {}", r["reason"]),
             };
-            let wrote = output.drain(hc, self.m, logs)?;
+            timeout = match output.drain(hc, self.m, logs, end.is_none())? {
+                Delivery::Idle => (timeout * 2.0_f64).min(1.0),
+                Delivery::Wrote => 0.15,
+                Delivery::Failed(_) if signal::stopped() => break 130,
+                Delivery::Failed(e) => {
+                    notice(&format!("herdr-pool: cannot deliver command output ({e}), stopping {}", self.lease.job));
+                    break if e.kind() == io::ErrorKind::BrokenPipe { 128 + libc::SIGPIPE } else { 1 };
+                }
+            };
             if let Some(code) = end {
-                return Ok(code);
+                return Ok(Completion::Exited(code));
             }
-            timeout = if wrote { 0.15 } else { (timeout * 2.0_f64).min(1.0) };
+        };
+        // A failed local write is different from losing the hc connection.
+        // We still have the supervisor and can stop this exact job.
+        let t = hc.call("terminal.get", json!({"terminal": address}))?;
+        if !pool::belongs(&t, &self.lease.job) {
+            fail!("{} no longer owns {address}", self.lease.job);
         }
+        if pool::is_live(&t) {
+            hc.call("terminal.kill", json!({"terminal": address}))?;
+        }
+        Ok(Completion::Cancelled(code))
     }
 
-    fn collect(&self, hc: &mut Hc) -> Result<()> {
+    fn collect(&self, hc: &mut Hc, apply: bool) -> Result<Option<String>> {
         let (job, base) = (&self.lease.job, &self.lease.base);
         let (doc, _) = sync::leases(hc, self.m)?;
         if !doc.held(&self.repo.key, self.slot).is_some_and(|l| l.job == *job && l.base == *base) {
@@ -499,8 +527,9 @@ impl Run<'_> {
         let branch = format!("pool/{job}");
         let dst = format!("refs/heads/{branch}");
         let outcome = sync::bring_back(hc, self.m, Some(self.repo), &self.repo.key, self.slot, job, base, &dst, false, &self.env)?;
-        let Outcome::Fetched(result) = outcome else { return Ok(()) };
-        if !signal::stopped() {
+        let Outcome::Fetched(result) = outcome else { return Ok(None) };
+        let mut report = String::new();
+        if apply && !signal::stopped() {
             match self.repo.return_files(base, &result) {
                 Ok(files) => {
                     if files.applied > 0 && ui::live() {
@@ -508,20 +537,20 @@ impl Run<'_> {
                     }
                     if files.conflicts.is_empty() {
                         git::git(&self.repo.root, &["update-ref", "-d", &dst, &result])?;
-                        return Ok(());
+                        return Ok(None);
                     }
-                    eprintln!("herdr-pool: kept your concurrent edits to");
+                    report.push_str("herdr-pool: kept your concurrent edits to\n");
                     for p in files.conflicts {
-                        eprintln!("  {p:?}");
+                        report.push_str(&format!("  {p:?}\n"));
                     }
                 }
-                Err(e) => eprintln!("herdr-pool: couldn't safely apply the worker's changes: {e}"),
+                Err(e) => report.push_str(&format!("herdr-pool: couldn't safely apply the worker's changes: {e}\n")),
             }
         }
-        eprintln!(
+        report.push_str(&format!(
             "herdr-pool: worker changes saved on {branch}. Review with\n  git diff {base}..{branch}\nTo take a worker file after review, run\n  git restore --source={branch} --worktree -- <path>"
-        );
-        Ok(())
+        ));
+        Ok(Some(report))
     }
 
     fn release(&self, hc: &mut Hc) -> Result<()> {
@@ -532,7 +561,7 @@ impl Run<'_> {
                 let address = pool::address_on(self.m, job);
                 if let Err(e) = hc.call("terminal.rm", json!({"terminal": address})) {
                     if e.kind != "not_found" {
-                        eprintln!("herdr-pool: could not remove {address}: {}", e.message);
+                        notice(&format!("herdr-pool: could not remove {address}: {}", e.message));
                     }
                 }
             }
@@ -575,6 +604,73 @@ if [ "$e" -gt 0 ]; then tail -c "+$(($3+1))" err | head -c "$e"; fi
 
 const CHUNK: usize = 3 << 20;
 
+fn writable(fds: [RawFd; 2], timeout: i32) -> io::Result<[bool; 2]> {
+    let mut pipes = fds.map(|fd| libc::pollfd { fd, events: libc::POLLOUT, revents: 0 });
+    // SAFETY: pipes holds two writable pollfd structs. Negative fds
+    // disable streams with nothing pending.
+    if unsafe { libc::poll(pipes.as_mut_ptr(), 2, timeout) } < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok([false; 2]);
+        }
+        return Err(err);
+    }
+    if pipes.iter().any(|p| p.revents & (libc::POLLHUP | libc::POLLERR) != 0) {
+        return Err(io::ErrorKind::BrokenPipe.into());
+    }
+    // Darwin can report POLLNVAL even on a valid /dev/null. Let write
+    // report any actual error on such descriptors.
+    Ok(pipes.map(|p| p.revents != 0))
+}
+
+/// Forward whichever stream can make progress. Check again after each
+/// pipe-sized write, even for 2>&1 where both share a pipe. Never set
+/// O_NONBLOCK on an open file description shared with the calling shell.
+fn forward(out: &[u8], err: &[u8], diagnostic: bool) -> io::Result<()> {
+    let mut pending = [(libc::STDOUT_FILENO, out), (libc::STDERR_FILENO, err)];
+    while pending.iter().any(|(_, bytes)| !bytes.is_empty()) {
+        if !diagnostic && signal::stopped() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let fds = pending.map(|(fd, b)| if b.is_empty() { -1 } else { fd });
+        let ready = writable(fds, if signal::stopped() { 0 } else { 100 })?;
+        let Some(i) = ready.iter().position(|&ok| ok) else {
+            if diagnostic {
+                return Ok(());
+            }
+            continue;
+        };
+        let (fd, bytes) = pending[i];
+        let len = bytes.len().min(libc::PIPE_BUF);
+        // SAFETY: len is within the live byte slice.
+        let n = unsafe { libc::write(fd, bytes.as_ptr().cast(), len) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if diagnostic || !matches!(err.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
+                return Err(err);
+            }
+        } else if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        } else {
+            pending[i].1 = &bytes[n as usize..];
+            pending.swap(0, 1);
+        }
+    }
+    Ok(())
+}
+
+// Cleanup must finish even when stderr itself is full, closed or merged
+// with the broken stdout pipe.
+fn notice(message: &str) {
+    let _ = forward(&[], format!("{message}\n").as_bytes(), true);
+}
+
+enum Delivery {
+    Idle,
+    Wrote,
+    Failed(io::Error),
+}
+
 #[derive(Default)]
 struct Output {
     stdout: u64,
@@ -582,8 +678,17 @@ struct Output {
 }
 
 impl Output {
-    fn drain(&mut self, hc: &mut Hc, m: &Machine, logs: &str) -> Result<bool> {
-        let mut wrote = false;
+    fn drain(&mut self, hc: &mut Hc, m: &Machine, logs: &str, live: bool) -> Result<Delivery> {
+        // The reader can close after its first line and the job can then
+        // run silently for hours. Don't rely on another write to find out.
+        if live {
+            let out = if self.stdout > 0 { libc::STDOUT_FILENO } else { -1 };
+            let err = if self.stderr > 0 { libc::STDERR_FILENO } else { -1 };
+            if let Err(e) = writable([out, err], 0) {
+                return Ok(Delivery::Failed(e));
+            }
+        }
+        let mut result = Delivery::Idle;
         loop {
             let args = [logs, &self.stdout.to_string(), &self.stderr.to_string(), &CHUNK.to_string()];
             let r = hc.sh(m.on.as_deref(), READ, &args, &Env::new(), 15.0)?;
@@ -591,17 +696,16 @@ impl Output {
                 fail!("reading output from {}: {}", m.name, r.why());
             }
             let (out, err) = split_output(&r.stdout).ok_or("short or malformed command output from hc")?;
-            if !out.is_empty() {
-                let mut stdout = std::io::stdout().lock();
-                stdout.write_all(out)?;
-                stdout.flush()?;
+            if let Err(e) = forward(out, err, false) {
+                return Ok(Delivery::Failed(e));
             }
-            std::io::stderr().write_all(err)?;
             self.stdout += out.len() as u64;
             self.stderr += err.len() as u64;
-            wrote |= !out.is_empty() || !err.is_empty();
+            if !out.is_empty() || !err.is_empty() {
+                result = Delivery::Wrote;
+            }
             if signal::stopped() || (out.len() < CHUNK && err.len() < CHUNK) {
-                return Ok(wrote);
+                return Ok(result);
             }
         }
     }
