@@ -16,7 +16,54 @@ struct Source {
     target: PathBuf,
     // Also detect a replacement that happens to have the same contents.
     identity: Option<(u64, u64, u32)>,
+    access: Access,
     text: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+    Pool,            // The pool's own configuration keeps its usual save policy.
+    Plain(u32, u32), // Third-party settings need the same owner and group.
+    Restricted,      // Reading can confirm existing trust, but never rewrite.
+}
+
+// Do not try to translate access lists to mode bits. A denied reader could
+// regain access, or the new file could inherit grants from the directory.
+#[cfg(target_os = "macos")]
+fn plain_access(file: &File) -> bool {
+    unsafe extern "C" {
+        fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+        fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+    }
+    // SAFETY: the live descriptor belongs to file. A non-null ACL belongs
+    // to the caller and is freed exactly once. Only ENOENT means no ACL.
+    let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
+    if acl.is_null() {
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+    }
+    unsafe { acl_free(acl) };
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn plain_access(file: &File) -> bool {
+    // POSIX ACLs and security labels are extended attributes. Decline an
+    // unfamiliar attribute too, since the replacement wouldn't carry it.
+    // SAFETY: a zero-length query does not dereference the buffer.
+    unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) == 0 }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn plain_access(_: &File) -> bool {
+    false
+}
+
+fn settings_access(file: &File, meta: &fs::Metadata) -> Access {
+    if plain_access(file) {
+        Access::Plain(meta.uid(), meta.gid())
+    } else {
+        Access::Restricted
+    }
 }
 
 /// Resolve existing links even in the middle of a path. A dangling link
@@ -33,8 +80,12 @@ fn resolve(path: &Path) -> Result<PathBuf> {
 
 impl Source {
     fn read(path: &Path) -> Result<Self> {
-        let target = resolve(path)?;
+        Self::read_target(resolve(path)?, false)
+    }
+
+    fn read_target(target: PathBuf, preserve_access: bool) -> Result<Self> {
         let mut text = String::new();
+        let mut access = Access::Pool;
         let identity = match fs::symlink_metadata(&target) {
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
@@ -46,45 +97,110 @@ impl Source {
                 if !m.is_file() {
                     fail!("config must point to a regular file");
                 }
+                if preserve_access {
+                    access = settings_access(&file, &m);
+                }
                 file.read_to_string(&mut text)?;
                 Some((m.dev(), m.ino(), m.mode()))
             }
         };
-        Ok(Self { target, identity, text })
+        Ok(Self { target, identity, access, text })
     }
 
     fn replace(&self, path: &Path, text: String) -> Result<Self> {
+        if self.access == Access::Restricted {
+            fail!("cannot preserve settings access");
+        }
+        let settings = self.access != Access::Pool;
         let dir = self.target.parent().ok_or("config needs a file name")?;
-        fs::create_dir_all(dir)?;
+        if self.identity.is_none() {
+            fs::create_dir_all(dir)?;
+        }
         let _lock = SaveLock::take(dir)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let temp = dir.join(format!(".herdr-pool-{}-{id}.tmp", std::process::id()));
         let mut out = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
         let temp = Temp(temp);
+        if settings {
+            // Check the empty file. Even a 0600 file can inherit an ACL.
+            let m = out.metadata()?;
+            if m.mode() & 0o077 != 0 || settings_access(&out, &m) != self.access {
+                fail!("cannot preserve settings access");
+            }
+        }
         out.write_all(text.as_bytes())?;
         let mode = self.identity.map_or(0o600, |(_, _, mode)| mode & 0o7777);
-        out.set_permissions(Permissions::from_mode(mode))?;
+        if !settings {
+            out.set_permissions(Permissions::from_mode(mode))?;
+        }
         out.sync_all()?;
-        let m = out.metadata()?;
-        if !Self::read(path).is_ok_and(|s| s == *self) {
+        if !Self::read_target(self.target.clone(), settings).is_ok_and(|s| s == *self) {
             fail!("config changed on disk, reopen before saving");
         }
-        if let Some((_, _, mode)) = self.identity {
+        if self.identity.is_some() {
             // Directory write permission alone allows rename over a read-only
             // file. Respect both an explicit read-only mode and the actual
             // user's write access (including ACLs), without truncating it.
             if mode & 0o222 == 0 {
                 fail!("The config file is read-only.");
             }
-            OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&self.target)?;
+            let current =
+                OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&self.target)?;
+            if settings {
+                // Keep the new settings private until we've checked again
+                // that the original file and its access haven't changed.
+                let src = current.metadata()?;
+                if self.identity != Some((src.dev(), src.ino(), src.mode()))
+                    || settings_access(&current, &src) != self.access
+                {
+                    fail!("cannot preserve settings access");
+                }
+                out.set_permissions(Permissions::from_mode(mode))?;
+            }
+        }
+        let m = out.metadata()?;
+        if settings {
+            let named = fs::symlink_metadata(&temp.0)?;
+            if (m.dev(), m.ino()) != (named.dev(), named.ino())
+                || m.mode() & 0o7777 != mode
+                || settings_access(&out, &m) != self.access
+            {
+                fail!("cannot preserve settings access");
+            }
+        }
+        if resolve(path).as_ref().ok() != Some(&self.target) {
+            fail!("config changed on disk, reopen before saving");
+        }
+        if self.identity.is_some() {
             fs::rename(&temp.0, &self.target)?;
         } else {
             // Publish a complete new file only if no other writer got there first.
             fs::hard_link(&temp.0, &self.target)?;
         }
-        Ok(Self { target: self.target.clone(), identity: Some((m.dev(), m.ino(), m.mode())), text })
+        Ok(Self {
+            target: self.target.clone(),
+            identity: Some((m.dev(), m.ino(), m.mode())),
+            access: self.access,
+            text,
+        })
     }
+}
+
+/// Same locked compare-and-rename for existing settings owned by another
+/// program. Resolve parent directories only. Never follow a final symlink,
+/// create a missing file, or expose the contents in an error.
+pub(crate) fn update_regular<T>(path: &Path, edit: impl FnOnce(&str) -> (T, Option<String>)) -> Result<T> {
+    let parent = path.parent().ok_or("missing parent")?.canonicalize()?;
+    let source = Source::read_target(parent.join(path.file_name().ok_or("missing file name")?), true)?;
+    if source.identity.is_none() {
+        fail!("missing settings");
+    }
+    let (result, text) = edit(&source.text);
+    if let Some(text) = text {
+        source.replace(path, text)?;
+    }
+    Ok(result)
 }
 
 // Lock the directory since the file's inode changes on publication.
@@ -330,6 +446,61 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn regular_updates_never_create_files_follow_links_or_lose_concurrent_changes() {
+        let tmp = Scratch::new();
+        let path = tmp.0.join("settings");
+        let other = tmp.0.join("other");
+        let untouched = |_: &str| -> ((), Option<String>) { panic!("must not read this file") };
+        assert!(update_regular(&path, untouched).is_err());
+        assert!(!path.exists());
+        fs::write(&other, "keep").unwrap();
+        fs::write(&path, "original").unwrap();
+        let edited = update_regular(&path, |s| {
+            assert_eq!(s, "original");
+            fs::write(&path, "newer").unwrap();
+            ((), Some("stale".into()))
+        });
+        assert!(edited.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "newer");
+        let swapped = update_regular(&path, |_| {
+            fs::remove_file(&path).unwrap();
+            symlink(&other, &path).unwrap();
+            ((), Some("stale".into()))
+        });
+        assert!(swapped.is_err());
+        assert!(update_regular(&path, untouched).is_err());
+        assert!(path.is_symlink());
+        assert_eq!(fs::read_to_string(other).unwrap(), "keep");
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn regular_updates_refuse_a_switched_profile_directory() {
+        let tmp = Scratch::new();
+        let selected = tmp.0.join("selected");
+        let next = tmp.0.join("next");
+        for profile in ["a", "b"] {
+            let dir = tmp.0.join(profile);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("settings"), profile).unwrap();
+        }
+        symlink("a", &selected).unwrap();
+        symlink("b", &next).unwrap();
+        let result = update_regular(&selected.join("settings"), |text| {
+            assert_eq!(text, "a");
+            fs::rename(&next, &selected).unwrap();
+            ((), Some("stale".into()))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_link(selected).unwrap(), Path::new("b"));
+        for profile in ["a", "b"] {
+            let dir = tmp.0.join(profile);
+            assert_eq!(fs::read_to_string(dir.join("settings")).unwrap(), profile);
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
         }
     }
 

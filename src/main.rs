@@ -137,6 +137,7 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
         }
     };
     match cmd {
+        "__trust-v1" if rest.is_empty() => Ok(trust::on_target()),
         "init" => onboard::init(rest),
         "config" => panel::config(rest),
         "status" | "st" => fleet::status(rest),

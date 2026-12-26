@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 # preserve_order: files we edit for someone else (Claude Code's config) keep their key order.
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 toml_edit = { version = "0.22", default-features = false, features = ["parse", "display"] }
 base64 = "0.22"
