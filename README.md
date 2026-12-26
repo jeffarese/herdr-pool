@@ -69,18 +69,23 @@ doesn't shadow the new one.
    lets you check its host key once.
 4. **hc there.** It asks before copying hc to machines that lack it (or have
    one too old to work with this one).
-5. **Ready to work.** For each machine it reads the login PATH, copies eligible
-   hc templates to agent hosts, and checks git, the agents and disk. It offers to set your git
-   identity where it is missing and to update hc where it is behind.
-6. **The skill.** It installs or updates the agent skill for Claude Code.
+5. **Choose roles.** You can keep native launches or pick signed-in agent
+   hosts and trusted helpers before templates are copied. The sharing plan
+   shows what can travel and asks you to confirm.
+6. **Check the pool.** Run `herdr-pool doctor` to see each agent's login,
+   direct helper connections and any fixes. Compute-only helpers need hc,
+   Git and the tools for their work. Only agent hosts need agent logins.
 
 One machine at a time: `herdr-pool add` (pick from what was found),
 `herdr-pool add user@host`, or `herdr-pool add --via '<command>' --name N` for
 machines you reach some other way (`fly ssh console -a app --pty=false -C`).
-Without a terminal (scripts, agents), `add` behaves like
-`hc machine add --install` and asks nothing. `herdr-pool doctor` checks
-everything later; `doctor --fix` puts right what it can, asking first (without a
-terminal it changes only what `--yes` allows).
+For a new helper, use `add --defer user@host` to connect first and choose
+roles later. Without a terminal, `add` asks nothing and needs `--yes` to
+install hc. Neither `add --yes` nor `init --yes` enables sharing on its own.
+
+Already connected? Run `herdr-pool init --share` on your laptop. See
+[sharing setup](docs/sharing.md#setup-from-the-laptop) for the scripted
+equivalent, direct connection checks and how to opt out.
 
 **Claude Code's folder trust.** Claude Code asks before it works in a folder it
 hasn't seen, and an agent in a new pool tree would sit at that question. It keys
@@ -242,10 +247,10 @@ there: their session logs (`~/.claude/projects/<tree>`) stay unless you add
 | `each -- <cmd>` | A shell command on every machine at once |
 | `gc` | Give back trees of finished jobs and remove finished terminals (`--purge` deletes free trees) |
 | `repos [rm [repo]]` | What each machine keeps of your repositories; `rm` deletes it (`--all`, `--on`, `--agent-logs`) |
-| `init` | Set the pool up: find your machines, help ssh in, install hc, check them, install the skill |
-| `add [target]` | Add a machine: pick from those found, `user@host`, or `--via '<command>' --name N` |
-| `doctor [--fix]` | Check hc, git, the agents and disk everywhere; `--fix` puts right what it can |
-| `refresh` | Ask machines' login PATH again and copy your hc templates there (was `setup`) |
+| `init` | Connect machines, set up shared roles with `--share` or restore native launches with `--unshare` |
+| `add [target]` | Add a machine by ssh or `--via '<command>' --name N`. Use `--defer` to choose roles later |
+| `doctor [--fix]` | Check hc, Git, agent logins, direct helper connections and disk. Offer fixes with `--fix` |
+| `refresh` | Read each login PATH again and copy eligible hc templates to agent hosts |
 | `skill [install]` | The agent skill: print it, or install it in every `~/.claude*/skills` |
 
 Every command takes `--help`, and the ones that report take `--json`.

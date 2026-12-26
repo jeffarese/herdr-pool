@@ -23,6 +23,7 @@ mod pool;
 pub mod readiness;
 mod repos;
 mod shards;
+pub mod sharing;
 #[cfg(test)]
 mod sharing_tests;
 mod signal;
@@ -65,11 +66,11 @@ const GROUPS: &[(&str, &[Command])] = &[
     (
         "Machines",
         &[
-            ("init", "", "set the pool up: find machines, install hc, check them"),
+            ("init", "[--share]", "connect machines and choose agent hosts and helpers"),
             ("status", "", "every machine: room, CPU, memory"),
             ("add", "[ssh-target]", "add a machine (no target: pick from those found)"),
-            ("doctor", "[--fix]", "check every machine, and put right what can be"),
-            ("refresh", "", "ask machines' login PATH again, copy hc templates"),
+            ("doctor", "[--fix]", "check tools, agent logins and helper connections"),
+            ("refresh", "", "refresh login PATHs and agent host templates"),
             ("repos", "[rm [repo]]", "what each machine keeps of your repositories; rm deletes it"),
             ("skill", "[install]", "the agent skill: print it, or install it for Claude Code"),
         ],
@@ -140,6 +141,7 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
         }
     };
     match cmd {
+        "__sharing-check" => sharing::check_here(rest),
         "init" => onboard::init(rest),
         "status" | "st" => fleet::status(rest),
         "run" => jobs::run(rest),
