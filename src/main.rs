@@ -10,6 +10,7 @@ mod error;
 mod args;
 mod config;
 mod discover;
+mod exec;
 mod fleet;
 mod git;
 mod hc;
@@ -34,6 +35,7 @@ const GROUPS: &[(&str, &[Command])] = &[
         "Start work",
         &[
             ("run", "<prog> [task]", "start an agent or a command where there is room"),
+            ("exec", "-- <cmd> ...", "run a build or test now and bring back its changes"),
             ("test", "[-- cmd]", "one test suite split across machines"),
             ("each", "-- <cmd>", "a command on every machine"),
         ],
@@ -136,6 +138,7 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
         "init" => onboard::init(rest),
         "status" | "st" => fleet::status(rest),
         "run" => jobs::run(rest),
+        "exec" => exec::exec(rest),
         "ls" | "list" => jobs::ls(rest),
         "wait" => jobs::wait(rest),
         "diff" => jobs::diff(rest),
