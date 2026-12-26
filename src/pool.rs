@@ -277,10 +277,7 @@ impl Machine {
     }
 
     pub fn cap(&self, kind: Kind, d: &Defaults) -> u32 {
-        match kind {
-            Kind::Agent => self.conf.max_agents.unwrap_or(d.max_agents),
-            Kind::Job => self.conf.max_jobs.unwrap_or(d.max_jobs),
-        }
+        crate::policy::Limits::for_caller(d, &self.conf).cap(kind)
     }
 
     pub fn used(&self, kind: Kind) -> u32 {
