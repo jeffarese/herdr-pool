@@ -118,7 +118,7 @@ pub fn exec(argv: &[String]) -> Result<i32> {
         return Ok(0);
     }
     signal::install();
-    let Choice { cfg, mut hc, world, i, fallback, slot } = choose(&needs, false)?;
+    let Choice { cfg, world, i, fallback, slot } = choose(&needs, false)?;
     let claim = slot.ok_or("no reserved slot")?;
     claim.check()?;
     let cwd = std::env::current_dir()?;
@@ -133,7 +133,6 @@ pub fn exec(argv: &[String]) -> Result<i32> {
     }
     let m = &world.machines[i];
     if m.on.is_none() {
-        drop(hc);
         return run_here(&a.rest, &cfg, repo.as_ref(), setup, claim);
     }
     let mut repo = repo.ok_or("a worker needs a Git checkout")?;
@@ -152,24 +151,32 @@ pub fn exec(argv: &[String]) -> Result<i32> {
         env,
         lease: Lease {
             job,
-            kind: Kind::Job.label().into(),
+            kind: "exec".into(),
             terminal: None,
             base: snap.sha.clone(),
             since: crate::state::now_ms(),
             by: world.me.id.clone(),
             claim: Some(claim.id().into()),
+            collector: None,
             pulled: None,
         },
         slot: 0,
     };
     claim.check()?;
-    let prepare = run.begin((setup != Setup::Skip).then_some(&cfg), &claim);
-    let paths = match prepare {
-        Ok(paths) => paths,
+    // Protect the result before pinning or shipping anything. Failure to
+    // open the caller's lock is still a pre-dispatch preparation failure.
+    let prepare = sync::Collector::hold(claim.id())
+        .map_err(lock_error)
+        .and_then(|(collector, lock)| {
+            run.lease.collector = Some(collector);
+            let paths = run.begin((setup != Setup::Skip).then_some(&cfg), &claim)?;
+            Ok((paths, lock))
+        });
+    let (paths, _lock) = match prepare {
+        Ok(prepared) => prepared,
         Err(_) if signal::stopped() => return Ok(130),
         Err(e) if fallback => {
             drop(claim);
-            drop(hc);
             // Preparation may have taken minutes. Compete for an actual
             // local slot now, never use the old availability snapshot.
             let mut here = World::for_placement(&cfg)?;
@@ -190,7 +197,7 @@ pub fn exec(argv: &[String]) -> Result<i32> {
             &[],
         );
     }
-    let result = run.start(&mut hc, paths, relative, &a.rest, claim);
+    let result = run.start(paths, relative, &a.rest, claim);
     if signal::stopped() {
         if let Err(e) = result {
             notice(&format!("herdr-pool: {e}"));
@@ -198,8 +205,8 @@ pub fn exec(argv: &[String]) -> Result<i32> {
         notice(&format!("herdr-pool: interrupted on {}", m.name));
         return Ok(130);
     }
-    let code = result?;
-    if ui::live() {
+    let (code, returned) = result?;
+    if ui::live() && returned {
         let elapsed = out::span(started.elapsed().as_millis() as u64);
         let status = if code == 0 { ui::good("Finished") } else { ui::bad(format!("Exit {code}")) };
         notice(&format!("{status} on {}  {}", ui::bold(&m.name), ui::dim(elapsed)));
@@ -270,18 +277,23 @@ fn local(argv: &[String]) -> Result<i32> {
 
 struct Choice {
     cfg: Config,
-    hc: Hc,
     world: World,
     i: usize,
     fallback: bool,
     slot: Option<Slot>,
 }
 
+fn lock_error(e: io::Error) -> Error {
+    Error::new(format!("cannot protect the worker result at {:?} on this computer: {e}", sync::Collector::path()))
+}
+
 fn choose(needs: &[String], check: bool) -> Result<Choice> {
     let cfg = config::load()?;
+    if check {
+        sync::Collector::check().map_err(lock_error)?;
+    }
     let cwd = std::env::current_dir()?;
     let can_ship = git::git(&cwd, &["rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"]).is_ok();
-    let hc = Hc::connect()?;
     let mut world = World::for_placement(&cfg)?;
     let here = world.find(pool::LOCAL)?;
     // Local usage can change in either direction during a worker copy.
@@ -289,7 +301,7 @@ fn choose(needs: &[String], check: bool) -> Result<Choice> {
     let m = &world.machines[here];
     let fallback = m.eligible(needs) && m.cap(Kind::Job, &cfg.defaults) > 0;
     let (i, slot) = place(&mut world, &cfg, needs, can_ship, check)?;
-    Ok(Choice { cfg, hc, world, i, fallback, slot })
+    Ok(Choice { cfg, world, i, fallback, slot })
 }
 
 fn room(m: &Machine, cfg: &Config, needs: &[String]) -> bool {
@@ -395,8 +407,15 @@ struct Run<'a> {
 }
 
 enum Completion {
-    Exited(i32),
+    Exited(i32, Result<()>),
     Cancelled(i32),
+    Unconfirmed(i32, Error),
+}
+
+enum Missing {
+    Status,
+    Output(i32),
+    Changes(i32),
 }
 
 // Keep setup under the same supervisor. Redirect before it starts so a
@@ -432,10 +451,12 @@ impl Run<'_> {
         })
     }
 
-    fn start(&mut self, hc: &mut Hc, (dir, logs): (String, String), relative: &str, argv: &[String], mut claim: Slot) -> Result<i32> {
+    /// Return the command's status separately from delivery. A successful
+    /// command with a failed transfer must not get a green "Finished" line.
+    fn start(&mut self, (dir, logs): (String, String), relative: &str, argv: &[String], mut claim: Slot) -> Result<(i32, bool)> {
         if signal::stopped() {
             self.release()?;
-            return Ok(130);
+            return Ok((130, false));
         }
         let mut command =
             vec!["/bin/sh".into(), "-c".into(), LAUNCH.into(), "herdr-pool".into(), logs.clone(), format!("{dir}/{relative}")];
@@ -443,7 +464,7 @@ impl Run<'_> {
         let mut params = json!({
             "on": self.m.on, "argv": command, "env": self.env, "cwd": dir,
             "name": self.lease.job, "no_notify": true,
-            "labels": {JOB: self.lease.job, KIND: self.lease.kind, TREE: format!("{}/{}", self.repo.key, self.slot), BASE: self.lease.base},
+            "labels": {JOB: self.lease.job, KIND: self.lease.terminal_kind(), TREE: format!("{}/{}", self.repo.key, self.slot), BASE: self.lease.base},
         });
         self.env.remove("HERDR_POOL_EXEC_SETUP");
         if let Some(caller) = hc::caller() {
@@ -451,7 +472,7 @@ impl Run<'_> {
         }
         let launched = match claim.launch(self.m, params) {
             Ok(t) => t,
-            Err(e) if claim.is_uncertain() => return Err(self.recover(&logs, e)),
+            Err(e) if claim.is_uncertain() => return Err(self.recover(&logs, Missing::Status, e)),
             Err(e) => {
                 self.release()?;
                 return Err(e);
@@ -468,28 +489,56 @@ impl Run<'_> {
         // hc can reuse a terminal id after removal. Address this job by
         // its unique name for the rest of its lifetime.
         let address = pool::address_on(self.m, &self.lease.job);
-        let end = self.follow(hc, &address, &logs).map_err(|e| self.recover(&logs, e))?;
+        let end = match self.follow(&address, &logs) {
+            Ok(end) => end,
+            Err(e) => {
+                // A failed wait may have raced a recorded exit. Only
+                // accept a status from this exact launch and checkout.
+                let confirmed = sync::bounded(|line| {
+                    self.check_tree(line)?;
+                    let t = self.terminal(line)?.filter(|t| t["state"] == "finished").ok_or("exit unconfirmed")?;
+                    exit_code(&t)
+                });
+                match confirmed {
+                    Ok(code) => Completion::Exited(code, Err(e)),
+                    Err(_) => return Err(self.recover(&logs, Missing::Status, e)),
+                }
+            }
+        };
         let (code, apply) = match end {
-            Completion::Exited(code) => (code, true),
+            Completion::Exited(code, Ok(())) => (code, true),
+            Completion::Exited(code, Err(e)) => {
+                notice(&format!("herdr-pool: {}", self.recover(&logs, Missing::Output(code), e)));
+                return Ok((code, false));
+            }
             Completion::Cancelled(code) => (code, false),
+            Completion::Unconfirmed(code, e) => {
+                notice(&format!(
+                    "herdr-pool: Could not confirm cancellation of {address} ({e}).\nExit status unknown. The command may still be running. It was not retried.\nWhen connected, check\n  herdr-pool ls --all"
+                ));
+                return Ok((code, false));
+            }
         };
         // Once the exit status is known, a retryable transfer or cleanup
         // problem must never change it and trigger another build.
-        let report = match self.collect(hc, apply) {
+        let (report, returned) = match self.collect(apply) {
             Ok(report) => {
                 if let Err(e) = self.release() {
                     notice(&format!("herdr-pool: could not finish cleaning up {} ({e}). Check herdr-pool ls --all", self.lease.job));
                 }
-                report
+                (report, true)
             }
-            Err(e) => Some(format!("herdr-pool: {}", self.recover(&logs, e.context(&format!("command exited {code}"))))),
+            Err(e) => {
+                let missing = if apply { Missing::Changes(code) } else { Missing::Status };
+                (Some(format!("herdr-pool: {}", self.recover(&logs, missing, e))), false)
+            }
         };
         if let Some(message) = report {
             // After a normal exit, allow a slow reader to receive the
             // entire recovery advice without holding the worker open.
             let _ = forward(&[], format!("{message}\n").as_bytes(), !apply || signal::stopped());
         }
-        Ok(code)
+        Ok((code, returned))
     }
 
     fn prepare(&mut self, hc: &mut Hc, setup: Option<&Config>) -> Result<(String, String)> {
@@ -510,22 +559,121 @@ impl Run<'_> {
         Ok((dir, logs))
     }
 
-    fn recover(&self, logs: &str, cause: Error) -> Error {
-        let job = &self.lease.job;
-        let stdout = out::quote(&format!("{logs}/out"));
-        let stderr = out::quote(&format!("{logs}/err"));
-        Error::new(format!(
-            "{cause}\n{job} on {} was not retried. When connected, check herdr-pool ls --all, then run\n  herdr-pool wait {job}\n  herdr-pool cat {job} {stdout}\n  herdr-pool cat {job} {stderr}\n  herdr-pool pull {job}\n  herdr-pool rm {job}",
-            self.m.name,
-        ))
+    fn check_tree(&self, hc: &mut Hc) -> Result<()> {
+        let (doc, _) = sync::leases(hc, self.m)?;
+        let held = doc.held(&self.repo.key, self.slot);
+        if held.is_some_and(|l| l.missing_proof_from(&self.lease)) {
+            fail!("The checkout ownership record is incomplete.");
+        }
+        if !held.is_some_and(|l| l.owned_by(&self.lease)) {
+            fail!("{} no longer owns its work tree", self.lease.job);
+        }
+        Ok(())
     }
 
-    fn follow(&self, hc: &mut Hc, address: &str, logs: &str) -> Result<Completion> {
+    fn terminal(&self, hc: &mut Hc) -> Result<Option<serde_json::Value>> {
+        let address = pool::address_on(self.m, &self.lease.job);
+        let t = match hc.call("terminal.get", json!({"terminal": address})) {
+            Ok(t) => t,
+            Err(e) if e.kind == "not_found" => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let tree = format!("{}/{}", self.repo.key, self.slot);
+        if !self.lease.matches(&t) || pool::label(&t, TREE) != Some(&tree)
+            || self.lease.terminal.as_ref().is_some_and(|id| pool::address_on(self.m, id) != t["address"])
+        {
+            fail!("{address} now belongs to another job");
+        }
+        Ok(Some(t))
+    }
+
+    fn recover(&self, logs: &str, missing: Missing, cause: Error) -> Error {
+        let job = &self.lease.job;
+        let status = match missing {
+            Missing::Status => "Exit status unknown. Output and changes may be incomplete.".into(),
+            Missing::Output(code) => format!("Command exited {code}. Output incomplete. Changes were not returned."),
+            Missing::Changes(code) => format!("Command exited {code}. Could not return the changes."),
+        };
+        let mut msg = format!("{status}\n{cause}\n{job} on {} was not retried.", self.m.name);
+        // A dropped reply doesn't tell us whether the worker still has
+        // anything. Verify on a fresh line before suggesting any named
+        // commands, especially a destructive one like rm.
+        let verified = sync::bounded(|hc| {
+            let (doc, _) = sync::leases(hc, self.m)?;
+            let held = doc.held(&self.repo.key, self.slot).ok_or("missing work tree")?;
+            let read_only = held.missing_proof_from(&self.lease);
+            if !read_only && !held.owned_by(&self.lease) {
+                fail!("work tree changed hands");
+            }
+            self.terminal(hc)?.ok_or("missing terminal")?;
+            let files = sync::recovery_files(hc, self.m, &self.repo.key, self.slot, &self.lease, &self.env)?;
+            Ok((read_only, files))
+        });
+        let Ok((read_only, files)) = verified else {
+            return Error::new(format!("{msg}\nCould not verify the worker result. When connected, check\n  herdr-pool ls --all"));
+        };
+        if matches!(missing, Missing::Status) {
+            msg.push_str(&format!("\nCheck the command before taking its result\n  herdr-pool wait {job}"));
+        }
+        if !matches!(missing, Missing::Changes(_)) {
+            if !files.is_empty() {
+                msg.push_str("\nRead the available logs");
+            }
+            for f in ["out", "err"] {
+                if files.lines().any(|line| line == f) {
+                    let path = out::quote(&format!("{logs}/{f}"));
+                    msg.push_str(&format!("\n  herdr-pool cat {job} {path}"));
+                } else {
+                    msg.push_str(&format!("\nThe worker's std{f} log is missing."));
+                }
+            }
+        }
+        if read_only {
+            return Error::new(format!(
+                "{msg}\nInspect the protected checkout from here\n  herdr-pool diff {job} --stat\nRead a file with herdr-pool cat {job} PATH\nReplace PATH with its name from the diff."
+            ));
+        }
+        Error::new(format!("{msg}\nRecover changes here, then remove the job\n  herdr-pool pull {job}\n  herdr-pool rm {job}"))
+    }
+
+    fn follow(&self, address: &str, logs: &str) -> Result<Completion> {
+        // A sleeping worker can stall even a short terminal.wait. Interrupt
+        // the reader only. The supervisor still has a separate connection
+        // to check the exact owner before stopping anything.
+        let observed = Hc::interruptible(
+            || if signal::stopped() { Err(Error::cancelled()) } else { Ok(()) },
+            |line| self.read_output(line, address, logs),
+        );
+        let code = match observed {
+            Err(_) if signal::stopped() => 130,
+            Ok(Completion::Cancelled(code)) => code,
+            other => return other,
+        };
+        // Do not wait on a stalled ownership read or kill acknowledgement.
+        // A second interrupt cuts this check short. Leave the lease and
+        // files alone unless we can confirm the exact job was stopped.
+        let stop = || signal::times() > 1;
+        let result = Hc::probe_until(Duration::from_secs(2), Some(&stop), |line| -> Result<()> {
+            self.check_tree(line)?;
+            let t = self.terminal(line)?.ok_or("missing command terminal")?;
+            if pool::is_live(&t) {
+                line.call("terminal.kill", json!({"terminal": address}))?;
+            }
+            Ok(())
+        });
+        Ok(match result {
+            Some(Ok(())) => Completion::Cancelled(code),
+            Some(Err(e)) => Completion::Unconfirmed(code, e),
+            None => Completion::Unconfirmed(code, "worker check interrupted or timed out".into()),
+        })
+    }
+
+    fn read_output(&self, hc: &mut Hc, address: &str, logs: &str) -> Result<Completion> {
         let mut output = Output::default();
         let mut timeout = 0.15;
-        let code = loop {
+        loop {
             if signal::stopped() {
-                break 130;
+                return Err(Error::cancelled());
             }
             let r = hc.call("terminal.wait", json!({"terminal": address, "timeout": timeout}))?;
             let end = match r["reason"].as_str() {
@@ -533,40 +681,42 @@ impl Run<'_> {
                 Some("exit") => Some(exit_code(&r)?),
                 _ => fail!("lost contact with {address}: {}", r["reason"]),
             };
-            timeout = match output.drain(hc, self.m, logs, end.is_none())? {
+            let delivery = output.drain(hc, self.m, logs, end.is_none());
+            if let Some(code) = end {
+                let delivered = delivery.and_then(|d| match d {
+                    Delivery::Failed(e) => Err(e.into()),
+                    _ => Ok(()),
+                });
+                return Ok(Completion::Exited(code, delivered));
+            }
+            timeout = match delivery? {
                 Delivery::Idle => (timeout * 2.0_f64).min(1.0),
                 Delivery::Wrote => 0.15,
-                Delivery::Failed(_) if signal::stopped() => break 130,
                 Delivery::Failed(e) => {
                     notice(&format!("herdr-pool: cannot deliver command output ({e}), stopping {}", self.lease.job));
-                    break if e.kind() == io::ErrorKind::BrokenPipe { 128 + libc::SIGPIPE } else { 1 };
+                    let code = if e.kind() == io::ErrorKind::BrokenPipe { 128 + libc::SIGPIPE } else { 1 };
+                    return Ok(Completion::Cancelled(code));
                 }
             };
-            if let Some(code) = end {
-                return Ok(Completion::Exited(code));
-            }
-        };
-        // A failed local write is different from losing the hc connection.
-        // We still have the supervisor and can stop this exact job.
-        let t = hc.call("terminal.get", json!({"terminal": address}))?;
-        if !pool::belongs(&t, &self.lease.job) {
-            fail!("{} no longer owns {address}", self.lease.job);
         }
-        if pool::is_live(&t) {
-            hc.call("terminal.kill", json!({"terminal": address}))?;
-        }
-        Ok(Completion::Cancelled(code))
     }
 
-    fn collect(&self, hc: &mut Hc, apply: bool) -> Result<Option<String>> {
+    fn collect(&self, apply: bool) -> Result<Option<String>> {
         let (job, base) = (&self.lease.job, &self.lease.base);
-        let (doc, _) = sync::leases(hc, self.m)?;
-        if !doc.held(&self.repo.key, self.slot).is_some_and(|l| l.job == *job && l.base == *base) {
-            fail!("{job} no longer owns its work tree");
-        }
         let branch = format!("pool/{job}");
         let dst = format!("refs/heads/{branch}");
-        let outcome = sync::bring_back(hc, self.m, Some(self.repo), &self.repo.key, self.slot, job, base, &dst, false, &self.env)?;
+        // The worker has stopped. A stalled transfer can be cancelled on
+        // its own line, leaving the tree and logs available for recovery.
+        // After cancelling a running command, still save its partial edits
+        // on a branch unless the caller interrupts a second time.
+        let stops = if apply { 0 } else { signal::times() };
+        let outcome = Hc::interruptible(
+            || if signal::times() > stops { Err(Error::new("file transfer interrupted")) } else { Ok(()) },
+            |line| {
+                self.check_tree(line)?;
+                sync::bring_back(line, self.m, Some(self.repo), &self.repo.key, self.slot, job, base, &dst, false, &self.env)
+            },
+        )?;
         let Outcome::Fetched(result) = outcome else { return Ok(None) };
         let mut report = String::new();
         if apply && !signal::stopped() {
@@ -596,11 +746,21 @@ impl Run<'_> {
     fn release(&self) -> Result<()> {
         let (key, job) = (&self.repo.key, &self.lease.job);
         let cleaner = sync::cleaner(&self.lease, &self.lease.by);
-        sync::bounded(|hc| {
+        // The terminal check and removal, two CASes and a guarded drop
+        // take nine round trips. Give them a single bounded window on
+        // slower links, still interruptible even after cancellation.
+        let stops = signal::times();
+        let stop = || signal::times() > stops;
+        Hc::probe_until(Duration::from_secs(5), Some(&stop), |hc| {
+            let remove = self.lease.terminal.is_some() && self.terminal(hc)?.is_some();
             if !sync::finish_owned(hc, self.m, key, self.slot, &self.lease, &cleaner)? {
                 fail!("tree lease changed hands");
             }
-            if self.lease.terminal.is_some() {
+            // From here the result has been delivered (or never started)
+            // and only the cleaner remains. A lost DROP reply must not
+            // leave a permanent pin in the caller's repository.
+            self.repo.unpin(job, &self.lease.base);
+            if remove {
                 let address = pool::address_on(self.m, job);
                 if let Err(e) = hc.call("terminal.rm", json!({"terminal": address})) {
                     if e.kind != "not_found" {
@@ -608,12 +768,8 @@ impl Run<'_> {
                     }
                 }
             }
-            let dropped = sync::drop_tree(hc, self.m, key, self.slot, job, false, &self.env);
-            sync::release(hc, self.m, key, self.slot, &cleaner)?;
-            dropped
-        })?;
-        self.repo.unpin(job, &self.lease.base);
-        Ok(())
+            sync::drop_tree(hc, self.m, key, self.slot, &cleaner, false, &self.env)
+        }).ok_or("worker cleanup interrupted or timed out")?
     }
 }
 
