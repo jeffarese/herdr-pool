@@ -186,10 +186,11 @@ Automatic placement prefers a verified subscription. A known API/provider
 login needs the same billing class here for that CLI, an explicit allowance
 there in this config, or a one-time --on choice. No credentials are shared.
 The agent computer runs herdr-pool exec using its own workers and settings.
-Setup stays beside the agent by default. Try herdr-pool exec --check inside
-that agent. If blocked, ask for approval for the exact command. A one-time
-approval does not establish access for later sessions. Worker setup grants
-no permissions. Reset it if the agent's sandbox or launcher changes.
+Setup stays beside the agent by default. If blocked, request one-time
+approval for the exact command. Only choose worker setup if both
+herdr-pool exec --check and a build with exec worked on a worker inside
+that agent without an approval prompt. Worker setup grants no permissions.
+Reset it if the agent's sandbox or launcher changes.
 
   [repo.\"org/repo\"]       by origin path or folder name; also .herdr-pool.toml in the repo
   setup = \"npm ci\"        default: from the lockfile (npm, pnpm, yarn, bun); \"\" for none

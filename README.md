@@ -159,22 +159,25 @@ test directly in the agent checkout if its dependencies are ready. If a
 command may already have started, inspect `herdr-pool ls --all` before
 doing anything else. Never assume a lost reply means it did not run.
 
-**To install only on a worker**, first run `herdr-pool exec --check` and a
-small build **inside that agent** on its signed-in computer. If both work
-without one-time approval, open `herdr-pool config` on the laptop, select
+**To install only on a worker**, first run `herdr-pool exec --check` and
+a small command such as `herdr-pool exec -- npm test` **inside that agent**.
+Confirm the command actually ran on the worker. If both worked without
+an approval prompt, open `herdr-pool config` on the laptop, select
 that computer and press Enter. Choose **Codex setup** or **Claude setup**,
 set it to **Worker** and press **s**. Ordinary launches now leave setup to
 the first `exec` when a worker is available. Dependencies may be absent in
 the agent checkout. The preference grants no access. A single approval
-never changes it. If the launcher or sandbox changes, reset it with **x**
+never changes it. If the launcher or sandbox changes, keep the current
+checkout and collect any edits first. Reset the setup field with **x**
 and save. Use `run --setup-on-agent` on your next launch if access is blocked
 or editor and type tools need local dependencies. Use `run --setup-on-worker`
 for one run after checking access.
 
 The saved choice applies to a plain invocation such as `run codex "Fix totals"`
-on the selected computer. A template, explicit executable path, additional
-agent options or local profile override (`CODEX_HOME` or `CLAUDE_CONFIG_DIR`)
-keeps setup beside the agent. The setting is in the caller's user
+on the selected computer. Templates, explicit executable paths, noninteractive
+commands (`codex exec` or `claude -p`), extra agent options and local profile
+overrides (`CODEX_HOME` or `CLAUDE_CONFIG_DIR`) keep setup beside the agent.
+The setting is in the caller's user
 config, for example `worker_setup_agents = ["codex"]` under `[machine.studio]`.
 It is independent of API billing and cannot be set by a repository.
 

@@ -124,7 +124,7 @@ impl Field {
                 "Allow automatic use of this computer's existing login. API charges may apply. No login is shared."
             }
             Setup(_) => {
-                "Try herdr-pool exec --check and a build inside this agent. Choose Worker only if both work without one-time approval. Grants no access. Reset with x if permissions change."
+                "Did herdr-pool exec --check and herdr-pool exec -- <build> work inside this agent without an approval prompt? Only then choose Worker. Grants no access. Reset with x."
             }
         }
     }

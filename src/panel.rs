@@ -30,7 +30,8 @@ The build preview assumes a Git checkout here with a commit and no --needs.
 Host routes show workers reachable from the computer that runs the agent.
 Try herdr-pool exec --check inside the agent. If its sandbox blocks a command,
 request one-time approval for that exact command. Only set Codex setup or
-Claude setup to Worker after checking ongoing access on this computer.
+Claude setup to Worker if a build with herdr-pool exec ran on a worker
+inside this agent without an approval prompt.
 This changes setup only. Use x to reset if permissions change.
 See herdr-pool help config for the config file.";
 

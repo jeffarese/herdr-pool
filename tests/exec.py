@@ -409,6 +409,7 @@ class Lab:
                         'echo once >> "$HOME/count"; echo result > lost.txt; echo output; echo diagnostics >&2',
                         code=1, extra={"HERDR_POOL_HC": str(proxy)})
         assert b"not retried" in lost.stderr, lost.stderr
+        assert b"approval" not in lost.stderr and b"No command started" not in lost.stderr, lost.stderr
         job = re.search(rb"exec-[0-9a-f]+", lost.stderr)[0].decode()
         self.run("herdr-pool", "wait", job, "--timeout", "15")
         # Execute the printed recovery commands for both output files.

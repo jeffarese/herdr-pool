@@ -624,7 +624,7 @@ esac
 
     def blocked_state(self):
         home = self.base / "laptop"
-        locked = home / "locked"
+        locked = home / "locked state"
         locked.mkdir()
         env = {"HERDR_POOL_STATE": str(locked / "state.json")}
         args = ("herdr-pool", "exec")
@@ -641,26 +641,36 @@ esac
                     locked.chmod(0o500)
                 failed = self.run(*args, "--check", extra=env, code=1)
                 assert not failed.stdout and b"protect the worker result" in failed.stderr, failed
+                assert b"one-time approval" in failed.stderr and b"No command started" in failed.stderr, failed
                 assert os.fsencode(proof) in failed.stderr, failed
                 if existing:
                     assert proof.read_text() == "unchanged"
             assert not list(locked.iterdir())
-            for flags, config in [(("--needs", "fast"), CONFIG), ((), CONFIG + "[machine.local]\nmax_jobs = 0\n")]:
-                self.config.write_text(config)
-                failed = self.run(*args, *flags, *run, extra=env, code=1)
-                assert b"protect the worker result" in failed.stderr, failed
-                assert os.fsencode(proof) in failed.stderr, failed
-                assert not (home / "count").exists() and not self.claims()
-            self.config.write_text(CONFIG)
-            local = self.run(*args, *run, extra=env, code=23)
-            assert b"Running locally" in local.stderr and (home / "count").read_bytes() == b"once\n", local
-            assert not (self.base / "mini/count").exists() and not self.claims()
+            # Change only the pool state path. hc still uses its own scratch core.
+            core = self.base / "original-core"
+            script(core, '#!/bin/sh\nunset XDG_STATE_HOME\nexec hc "$@"\n')
+            xdg = {"XDG_STATE_HOME": str(locked), "HERDR_POOL_HC": str(core)}
+            for settings, path in [(env, proof), (xdg, locked / "herdr-pool/state.json.collectors")]:
+                for flags, config in [(("--needs", "fast"), CONFIG), ((), CONFIG + "[machine.local]\nmax_jobs = 0\n")]:
+                    self.config.write_text(config)
+                    failed = self.run(*args, *flags, *run, extra=settings, code=1)
+                    assert b"protect the worker result" in failed.stderr, failed
+                    assert b"exact herdr-pool exec command" in failed.stderr and b"echo once" not in failed.stderr, failed
+                    assert os.fsencode(path) in failed.stderr, failed
+                    assert not (home / "count").exists() and not self.claims()
+                self.config.write_text(CONFIG)
+                local = self.run(*args, *run, extra=settings, code=23)
+                assert b"Running locally" in local.stderr and (home / "count").read_bytes() == b"once\n", local
+                assert b"approval" not in local.stderr and b"No command started" not in local.stderr, local
+                assert not (self.base / "mini/count").exists() and not self.claims() and not self.claims("laptop")
+                (home / "count").unlink()
+            assert not list(locked.iterdir())
             # The fake agent calls exec from a subdirectory, with setup
             # disabled and enabled, and verifies a single local install.
             (home / "signed-in").touch()
             (home / "fallback").touch()
             agent = home / "bin/codex"
-            script(agent, agent.read_text().replace("set -eu", 'set -eu\nexport HERDR_POOL_STATE="$HOME/locked/state.json"'))
+            script(agent, agent.read_text().replace("set -eu", 'set -eu\nexport HERDR_POOL_STATE="$HOME/locked state/state.json"'))
             self.run("herdr-pool", "run", "--on", "local", "--name", "agent", "--no-setup", "codex", "Build the shop")
             status = self.run("herdr-pool", "wait", "agent", "--timeout", "30").stdout
             output = self.run("hc", "read", "agent").stdout

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cargo build --locked && python3 -B tests/workflow.py [studio|laptop|access|isolation|fallback|billing]
+"""cargo build --locked && python3 -B tests/workflow.py [studio|laptop|access|state|isolation|fallback|billing]
 
 One ordinary run from a parent terminal, with an unsigned build worker and a
 stand-in for the agent. Each core has its own disposable home and PATH.
@@ -104,6 +104,22 @@ if [ -f "$HOME/mode" ]; then
       echo edit >> item
       grep -qx edit item && grep -qx dirty item && test -f build/setup
       echo "Local tests passed" > "$HOME/checked"
+      exit ;;
+    state)
+      # Only the agent's commands lose permission to protect the result.
+      # Leave an edit in the agent checkout before asking for the worker.
+      test ! -f build/setup
+      echo preserved >> item
+      export HERDR_POOL_STATE="$HOME/restricted/state.json"
+      if herdr-pool exec --check > "$HOME/worker" 2> "$HOME/check"; then exit 1; fi
+      if herdr-pool exec -- sh -c 'touch never' 2> "$HOME/refused"; then exit 1; fi
+      test ! -s "$HOME/worker" && test ! -e never
+      for result in "$HOME/check" "$HOME/refused"; do
+        grep -q 'restricted/state.json.collectors' "$result"
+        grep -q 'No command started' "$result"
+        grep -q 'one-time approval' "$result"
+        if grep -q 'touch never' "$result"; then exit 1; fi
+      done
       exit ;;
     absent|copy|gone|skip)
       mode=$(cat "$HOME/mode")
@@ -219,7 +235,8 @@ class Workflow(Pool):
             assert b"codex signed out" in check and b"run codex login" in check, check
 
     def started(self, name, agent, *args, tool="codex", prompt="Review totals"):
-        launch = self.run("herdr-pool", "run", "--json", "--name", name, *args, tool, *([prompt] if prompt else []))
+        words = [prompt] if isinstance(prompt, str) else (prompt or [])
+        launch = self.run("herdr-pool", "run", "--json", "--name", name, *args, tool, *words)
         assert b"PRIVATE_CANARY" not in launch.stdout + launch.stderr
         if (self.base / agent / "provider").exists():
             assert b"charges may apply" in launch.stderr
@@ -272,6 +289,7 @@ class Workflow(Pool):
                 for args in (("--check",), ("--no-setup", "--", "touch", "never")):
                     p = pool(*args, code=1)
                     assert not p.stdout and b"approval" in p.stderr and bytes(directory) in p.stderr, p
+                    assert b"No command started" in p.stderr and b"touch never" not in p.stderr, p
                     assert not (tree / "src/never").exists() and not self.worker.exists()
             finally:
                 directory.chmod(mode)
@@ -282,6 +300,43 @@ class Workflow(Pool):
         self.run("herdr-pool", "rm", "--force", "limited")
         self.clean()
         print("ok  host sees mini, agent cannot use hc, local test passes, custom Git mirror writes checked", flush=True)
+
+    def state(self):
+        self.connect("studio")
+        host = self.base / "studio"
+        self.config.write_text('[machine.studio]\nworker_setup_agents = ["codex"]\n')
+        # Refuse local fallback on studio so the caller sees a definite
+        # pre-dispatch failure. The launcher can still reach mini.
+        with (host / ".config/herdr-pool/config.toml").open("a") as out:
+            out.write('[defaults]\nlocal = false\n')
+        restricted = host / "restricted"
+        restricted.mkdir(mode=0o500)
+        try:
+            if os.access(restricted, os.W_OK):
+                return  # elevated users can bypass mode bits
+            check = self.run("herdr-pool", "exec", "--check", host="studio", code=1,
+                             extra={"XDG_STATE_HOME": str(restricted)})
+            assert bytes(restricted / "herdr-pool/state.json.collectors") in check.stderr, check
+            assert not check.stdout and b"exact herdr-pool exec command" in check.stderr, check
+            (host / "mode").write_text("state")
+            for name, flags in [("deferred", []), ("skipped", ["--no-setup"])]:
+                tree, prompt = self.started(name, "studio", "--fresh", *flags)
+                refused = (host / "refused").read_text()
+                if flags:
+                    assert "Automatic setup was skipped" in prompt and "Automatic setup was skipped" in refused
+                    assert "--setup-on-agent" not in refused and "deferred" not in refused, refused
+                else:
+                    assert "Dependencies may be absent" in prompt and "Setup was deferred" in refused, refused
+                    assert "--setup-on-agent" in refused and "press x and s" in refused and "Keep your edits" in refused
+                item = self.run("herdr-pool", "cat", name, "item").stdout
+                assert b"dirty\npreserved\n" in item and not (tree / "never").exists()
+                assert not list(restricted.iterdir()) and not self.worker.exists() and not self.claims()
+                self.run("herdr-pool", "rm", "--force", name)
+            self.private()
+            self.clean()
+        finally:
+            restricted.chmod(0o700)
+        print("ok  refused agent result lock names caller state, preserves edits and distinguishes --no-setup", flush=True)
 
     def sandbox(self):
         # No model, profile lookup or sign-in. Only the sandbox command
@@ -304,6 +359,12 @@ class Workflow(Pool):
                        capture_output=True, timeout=20)
             assert p.returncode and b"sandbox" in p.stderr and b"one-time approval" in p.stderr, p
             assert b"exact herdr-pool exec command" in p.stderr and b"--setup-on-agent" in p.stderr, p
+            # The result-lock preflight comes first on --check. An actual
+            # command must find a destination before acquiring that lock.
+            if "--check" in args:
+                assert b"state.json.collectors" in p.stderr, p
+            else:
+                assert b"Cannot access hc" in p.stderr and b"No command started" in p.stderr, p
         assert not (tree / "never").exists() and not self.worker.exists()
         sp.run([*sandbox, "sh", "-ec", 'echo edit > receipt; echo scratch > "$TMPDIR/probe"; '
                 'grep -qx edit receipt; grep -qx dirty item; test -f build/setup'],
@@ -373,17 +434,25 @@ class Workflow(Pool):
         assert "Dependencies may be absent" in self.launch("ordinary", "studio")
         assert "Automatic setup was skipped" in self.launch("skip", "studio", "--no-setup")
         assert not (host / "installs").exists()
-        for name, tool, flags, task in [
-                ("editor", "codex", ["--setup-on-agent"], "Test"),
-                ("raw", "codex", ["--raw"], "Test"),
-                ("no-task", "codex", [], None),
-                ("other", "claude", [], "Test"),
-                ("path", str(host / "bin/codex"), [], "Test")]:
+        cases = [
+            ("editor", "codex", ["--setup-on-agent"], "Test"),
+            ("raw", "codex", ["--raw"], "Test"),
+            ("no-task", "codex", [], None),
+            ("other", "claude", [], "Test"),
+            ("path", str(host / "bin/codex"), [], "Test"),
+            ("batch", "codex", [], ["exec", "Test"]),
+            ("sandbox", "codex", [], ["--sandbox", "workspace-write", "Test"]),
+            ("approval", "codex", [], ["Test", "--ask-for-approval", "on-request"]),
+        ]
+        installed = self.env["studio"]["HC_SESSION"] + "\n"
+        for n, (name, tool, flags, task) in enumerate(cases, 1):
             prompt = self.launch(name, "studio", "--fresh", *flags, tool=tool, prompt=task)
             assert "Dependencies may be absent" not in prompt
             assert ("[herdr-pool]" in prompt) == (name not in ("raw", "no-task"))
+            if name == "approval":
+                assert prompt.strip().endswith("--ask-for-approval on-request"), prompt
+            assert (host / "installs").read_text() == installed * n, name
         assert self.config.read_text() == initial
-        assert (host / "installs").read_text() == (self.env["studio"]["HC_SESSION"] + "\n") * 5
 
         # A same-name template is still a different launcher.
         for home in [self.base / "laptop", host]:
@@ -393,7 +462,7 @@ class Workflow(Pool):
         # A template on the destination shadows the direct CLI there.
         assert self.preview()["codex"]["machine"] is None
         self.launch("template", "studio", "--fresh", "--on", "studio")
-        assert (host / "installs").read_text() == (self.env["studio"]["HC_SESSION"] + "\n") * 6
+        assert (host / "installs").read_text() == installed * (len(cases) + 1)
         for home in [self.base / "laptop", host]:
             (home / ".config/herdr-core/templates/codex.md").unlink()
 
@@ -414,7 +483,7 @@ class Workflow(Pool):
         self.config.write_text(initial)
         self.run("hc", "machine", "rm", "mini", host="studio")
         assert "herdr-pool exec" not in self.launch("no-worker", "studio", "--on", "studio", "--fresh")
-        assert (host / "installs").read_text() == (self.env["studio"]["HC_SESSION"] + "\n") * 7
+        assert (host / "installs").read_text() == installed * (len(cases) + 2)
         self.private()
         self.clean()
         print("ok  setup scoped by host and launcher, explicit overrides and fresh route check", flush=True)
@@ -602,12 +671,14 @@ def laboratory():
 
 
 if __name__ == "__main__":
-    for case in sys.argv[1:] or ["studio", "laptop", "access", "isolation", "fallback", "billing"]:
+    for case in sys.argv[1:] or ["studio", "laptop", "access", "state", "isolation", "fallback", "billing"]:
         with laboratory() as lab:
             if case in ("studio", "laptop"):
                 lab.ordinary(case)
             elif case == "access":
                 lab.access()
+            elif case == "state":
+                lab.state()
             elif case == "isolation":
                 lab.isolation()
             elif case == "sandbox":

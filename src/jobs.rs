@@ -345,7 +345,9 @@ impl SetupPlan {
     /// absolute path, subcommand or alternate profile may run in a different
     /// sandbox even when it happens to be called codex or claude.
     fn saved(machine: &pool::Machine, args: &[String], template: bool) -> Self {
-        if !template && args.len() == 2 && !args[0].contains('/') && Agent::prefers_worker_setup(machine, &args[0]) {
+        if !template && args.len() == 2 && task_at(args) == Some(1)
+            && !args[0].contains('/') && Agent::prefers_worker_setup(machine, &args[0])
+        {
             Self::Worker
         } else {
             Self::Agent
@@ -708,7 +710,8 @@ fn task_at(program: &[String]) -> Option<usize> {
             && (matches!(program[i].as_str(), "exec" | "resume" | "fork")
                 || matches!(
                     program[i - 1].as_str(),
-                    "resume" | "fork" | "-c" | "-p" | "--sandbox" | "-s" | "--cd" | "-C" | "--image" | "-i"
+                    "resume" | "fork" | "-c" | "-p" | "--sandbox" | "-s" | "--ask-for-approval" | "-a"
+                        | "--cd" | "-C" | "--image" | "-i"
                 ))
         {
             return false;
@@ -722,6 +725,7 @@ fn task_at(program: &[String]) -> Option<usize> {
                     | "--profile"
                     | "--config"
                     | "--settings"
+                    | "--setting-sources"
                     | "--cwd"
                     | "--add-dir"
                     | "--resume"
@@ -1785,6 +1789,11 @@ mod tests {
         assert_eq!(task_at(&s(&["claude", "--model", "opus", "Fix it"])), Some(3));
         assert_eq!(task_at(&s(&["claude", "Fix it", "--effort", "high"])), Some(1));
         assert_eq!(task_at(&s(&["claude", "--effort", "high"])), None);
+        assert_eq!(task_at(&s(&["claude", "Review", "--setting-sources", "user"])), Some(1));
+        for flag in ["--ask-for-approval", "-a"] {
+            assert_eq!(task_at(&s(&["codex", "Review", flag, "on-request"])), Some(1));
+            assert_eq!(task_at(&s(&["codex", flag, "on-request"])), None);
+        }
         assert_eq!(task_at(&s(&["claude"])), None);
         assert_eq!(task_at(&s(&["claude", "--continue"])), None);
         assert_eq!(task_at(&s(&["codex", "--model", "fast"])), None);
@@ -1809,10 +1818,18 @@ mod tests {
             s(&["claude", "Review"]),
             s(&["/opt/bin/codex", "Review"]),
             s(&["codex", "--profile", "other", "Review"]),
+            s(&["codex", "--sandbox", "workspace-write", "Review"]),
+            s(&["codex", "--ask-for-approval", "on-request", "Review"]),
+            s(&["codex", "--config", "model=other", "Review"]),
+            s(&["codex", "exec"]),
             s(&["codex", "exec", "Review"]),
         ] {
             assert!(SetupPlan::saved(&m, &other, false) == SetupPlan::Agent);
         }
+        m.conf.worker_setup_agents.push("claude".into());
+        assert!(SetupPlan::saved(&m, &s(&["claude", "Review"]), false) == SetupPlan::Worker);
+        assert!(SetupPlan::saved(&m, &s(&["claude", "-p"]), false) == SetupPlan::Agent);
+        assert!(SetupPlan::saved(&m, &s(&["claude", "-p", "Review"]), false) == SetupPlan::Agent);
     }
 
     #[test]

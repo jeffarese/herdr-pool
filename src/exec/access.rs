@@ -1,6 +1,7 @@
 //! A host may see its workers while the agent's own commands cannot open
 //! hc or write to the checkout's shared Git directory. Check as this caller.
 
+use super::Setup;
 use crate::error::{Error, Result};
 use crate::git;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -11,11 +12,35 @@ use std::path::Path;
 const HELP: &str = "No command started.
 If the sandbox blocks access, request one-time approval
 for this exact herdr-pool exec command. Approve only if you trust it.
-hc can start programs outside the sandbox here and on linked computers.
-If setup was deferred, dependencies may be missing here. Use
-run --setup-on-agent next time and reset Worker in herdr-pool config.";
+hc can start programs outside the sandbox here and on linked computers.";
+const RESET: &str = "Keep your edits. Use herdr-pool run --setup-on-agent next time.
+To reset the preference, open herdr-pool config on the launcher.
+Select the agent computer and its CLI setup field, then press x and s.";
 
-fn denied(error: &Error) -> bool {
+/// Never add this to a fallback or a lost dispatch reply. Before we can
+/// verify a lease we don't know whether setup ran, even with agent hints.
+pub(super) fn refused(mut error: Error, setup: Option<Setup>) -> Error {
+    error.msg += &format!(". {HELP}\n");
+    match setup {
+        Some(Setup::Skip) => error.msg += "Automatic setup was skipped. Run here only if dependencies are ready.",
+        Some(Setup::Normal) => error.msg += "You can build here if dependencies are ready.",
+        Some(Setup::Deferred) => {
+            error.msg += "Setup was deferred. Dependencies may be missing here.\n";
+            error.msg += RESET;
+        }
+        None => {
+            error.msg += "If setup was deferred, dependencies may be missing here.\n";
+            error.msg += RESET;
+        }
+    }
+    error
+}
+
+pub(super) fn forbidden(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem)
+}
+
+pub(super) fn denied(error: &Error) -> bool {
     let msg = error.msg.to_ascii_lowercase();
     [
         "permission denied",
@@ -29,22 +54,13 @@ fn denied(error: &Error) -> bool {
 
 pub(super) fn hc(error: Error) -> Error {
     if denied(&error) {
-        return Error::new(format!("Cannot access hc. {HELP}"));
-    }
-    error
-}
-
-/// Other local checks (such as the result lock) name the affected path.
-/// Only add approval advice before dispatch, never on a lost job reply.
-pub(super) fn preflight(mut error: Error) -> Error {
-    if !error.msg.ends_with(HELP) && denied(&error) {
-        error.msg += &format!(". {HELP}");
+        return refused(Error::new("Cannot access hc"), None);
     }
     error
 }
 
 fn blocked(action: &str, path: &Path) -> Error {
-    Error::new(format!("Cannot {action} at {path:?}. {HELP}"))
+    Error::new(format!("Cannot {action} at {path:?}"))
 }
 
 /// Never create a Git object, ref or index. Probe the actual write

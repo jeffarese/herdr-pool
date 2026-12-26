@@ -29,7 +29,7 @@ Use this computer when no worker fits and local jobs are allowed.
 
   --needs TAG    require a machine tag (repeatable)
   --no-setup     skip the repository's dependency install
-  --check        test hc and Git writes here, then print a suitable worker
+  --check        check hc, Git and local state, then print a suitable worker
   --for-agent    preview the host route only, without an agent checkout
 
 The worker sees this Git checkout, including uncommitted and untracked
@@ -117,9 +117,7 @@ pub fn exec(argv: &[String]) -> Result<i32> {
         std::thread::spawn(move || {
             let _ = tx.send(choose(&needs, true, preview).map(|p| p.world.machines[p.i].name.clone()));
         });
-        let name = rx.recv_timeout(Duration::from_secs(5))
-            .map_err(|_| Error::new("worker check timed out"))?
-            .map_err(access::preflight)?;
+        let name = rx.recv_timeout(Duration::from_secs(5)).map_err(|_| Error::new("worker check timed out"))??;
         println!("{name}");
         return Ok(0);
     }
@@ -141,13 +139,20 @@ pub fn exec(argv: &[String]) -> Result<i32> {
     if m.on.is_none() {
         return run_here(&a.rest, &cfg, repo.as_ref(), setup, claim);
     }
+    access::checkout(&cwd).map_err(|e| access::refused(e, Some(setup)))?;
     let mut repo = repo.ok_or("a worker needs a Git checkout")?;
     let relative = cwd.strip_prefix(&repo.root).ok().and_then(|p| p.to_str()).ok_or("cannot map this directory to a worker")?;
     // A pool mirror may point to a local path. Even a normal origin may
     // carry credentials. Send only a Git bundle, never the origin URL.
     repo.origin = None;
     let started = Instant::now();
-    let snap = repo.snapshot(false)?;
+    let snap = repo.snapshot(false).map_err(|e| {
+        if access::denied(&e) {
+            access::refused(Error::new(format!("Cannot snapshot the checkout at {:?}", repo.root)), Some(setup))
+        } else {
+            e
+        }
+    })?;
     let job = job_id()?;
     let mut env = claim.prepare(|line| Ok(pool::env_for(line, m)))?;
     env.insert(ACTIVE.into(), "1".into());
@@ -171,13 +176,14 @@ pub fn exec(argv: &[String]) -> Result<i32> {
     claim.check()?;
     // Protect the result before pinning or shipping anything. Failure to
     // open the caller's lock is still a pre-dispatch preparation failure.
-    let prepare = sync::Collector::hold(claim.id())
-        .map_err(lock_error)
-        .and_then(|(collector, lock)| {
-            run.lease.collector = Some(collector);
-            let paths = run.begin((setup != Setup::Skip).then_some(&cfg), &claim)?;
-            Ok((paths, lock))
-        });
+    let protection = sync::Collector::hold(claim.id());
+    let blocked = protection.as_ref().is_err_and(access::forbidden);
+    let refusal = |error| if blocked { access::refused(error, Some(setup)) } else { error };
+    let prepare = protection.map_err(lock_error).and_then(|(collector, lock)| {
+        run.lease.collector = Some(collector);
+        let paths = run.begin((setup != Setup::Skip).then_some(&cfg), &claim)?;
+        Ok((paths, lock))
+    });
     let (paths, _lock) = match prepare {
         Ok(prepared) => prepared,
         Err(_) if signal::stopped() => return Ok(130),
@@ -188,12 +194,12 @@ pub fn exec(argv: &[String]) -> Result<i32> {
             let mut here = World::for_placement(&cfg)?;
             let local = here.find(pool::LOCAL)?;
             let Some(local_slot) = here.machines[local].reserve(Kind::Job, &cfg.defaults) else {
-                return Err(e.context("worker preparation failed and local has no free slot"));
+                return Err(refusal(e.context("worker preparation failed and local has no free slot")));
             };
             eprintln!("herdr-pool: {} could not prepare the checkout ({e}). Running locally.", m.name);
             return run_here(&a.rest, &cfg, Some(&repo), setup, local_slot);
         }
-        Err(e) => return Err(e.context(&format!("preparing {}", m.name))),
+        Err(e) => return Err(refusal(e.context(&format!("preparing {}", m.name)))),
     };
     if ui::live() {
         let dirty = if snap.dirty { " with current edits" } else { "" };
@@ -297,13 +303,15 @@ fn lock_error(e: io::Error) -> Error {
 fn choose(needs: &[String], check: bool, preview: bool) -> Result<Choice> {
     let cfg = config::load()?;
     if check {
-        sync::Collector::check().map_err(lock_error)?;
+        sync::Collector::check().map_err(|e| {
+            if access::forbidden(&e) { access::refused(lock_error(e), None) } else { lock_error(e) }
+        })?;
     }
     let cwd = std::env::current_dir()?;
-    let can_ship = if preview {
-        git::git(&cwd, &["--version"]).is_ok()
+    let git = if preview {
+        git::git(&cwd, &["--version"])
     } else {
-        git::git(&cwd, &["rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"]).is_ok()
+        git::git(&cwd, &["rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"])
     };
     let mut world = World::for_placement(&cfg).map_err(access::hc)?;
     let here = world.find(pool::LOCAL)?;
@@ -311,9 +319,15 @@ fn choose(needs: &[String], check: bool, preview: bool) -> Result<Choice> {
     // Recount it at fallback, even if it is full now.
     let m = &world.machines[here];
     let fallback = m.eligible(needs) && m.cap(Kind::Job, &cfg.defaults) > 0;
-    let (i, slot) = place(&mut world, &cfg, needs, can_ship, check)?;
-    if !preview && world.machines[i].on.is_some() {
-        access::checkout(&cwd)?;
+    let (i, slot) = place(&mut world, &cfg, needs, git.is_ok(), check).map_err(|e| {
+        if e.code != 130 && git.as_ref().is_err_and(access::denied) {
+            access::refused(Error::new(format!("Cannot access Git at {cwd:?}")), None)
+        } else {
+            e
+        }
+    })?;
+    if check && !preview {
+        access::checkout(&cwd).map_err(|e| access::refused(e, None))?;
     }
     Ok(Choice { cfg, world, i, fallback, slot })
 }
