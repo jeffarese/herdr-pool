@@ -125,10 +125,16 @@ outputs = ["dist/index.js"]
 Set `local_only = true` to keep all agent checks on the host. Otherwise
 `local_commands` lists program names to keep there. A required input missing
 from the helper snapshot keeps a check local. Never send an ignored input
-to fill the gap. `outputs` names exact build files to return, relative to
-the repository root. Check for unsafe links again when collecting files.
-Rules cannot enable machines or authorize commands. Unknown rules and
-unsafe paths are errors. Never delegate on the strength of a parse failure.
+to fill the gap. `outputs` names exact regular files relative to the
+repository root. List each product separately. Directories, links and
+paths outside the tree are unsafe. Rules cannot enable machines or
+authorize commands. Unknown rules and unsafe paths are errors.
+
+Common build commands such as `cargo build`, `make` and `npm run build`
+stay on the host without declared outputs. Explicit destinations such as
+`-o dist/app` must match the declarations. For a custom build script or
+one with unpredictable outputs, put its program in `local_commands`.
+The pool cannot infer which files a shell script will need later.
 
 ## Storage and handoff
 
@@ -344,11 +350,50 @@ reconnecting. A later admission or `gc` reconciles confirmed exits.
 When the caller has disappeared, `gc` also saves a matching terminal's
 exit in the host's check history before removing the terminal.
 
-Compute is free as soon as the terminal confirms exit. The tree remains
-leased through collection. If a check leaves source changes, declares
-outputs or cannot verify that the tree is empty, the pool reports
-`results pending` with the helper and operation ID. The checkout stays
-protected, including during `gc --force` and `repos rm`.
+## Returning check results
+
+The helper releases its compute slot on exit. The pool returns edits,
+deletions and new source files to the agent tree, even when the check
+failed. It leaves the agent's Git index and the laptop checkout alone.
+A later `herdr-pool pull <job>` brings the agent's final source changes
+back to the laptop as usual.
+
+For example, declare `outputs = ["dist/index.js"]` in
+`.herdr-pool.shared.toml` to let the agent use that build file even if Git
+ignores `dist/`. The pool uses the list from the start of the check.
+Absent products, untouched files from a previous build and other ignored
+files stay out of the result. A rebuild that writes the same bytes can
+still supply a missing artifact. Ignored products remain outside the
+agent's normal Git pull.
+
+Before installing any changes the pool checks the entire transfer,
+the original snapshot and the destinations of changed outputs. A check
+with nothing to return can finish while the agent keeps editing. When
+two checks change files from the same snapshot, the first can install
+its edits. The other keeps its result on the helper.
+
+If a transfer breaks, a link is unsafe or the agent has newer edits,
+the pool reports the helper and operation ID on standard error. A
+passing command then returns status 1 to signal the collection problem.
+A failed command keeps its original exit status. The helper keeps the
+result through `gc --force --purge` and `repos rm --force`.
+
+Run these commands from a computer connected to the helper.
+
+```sh
+herdr-pool results                # list the pending operation IDs
+herdr-pool results <operation>    # save a private binary Git patch
+```
+
+Recovery prints the patch path beside the pool state and releases the
+helper tree. It never runs the check again or applies the patch. A
+repeat request finds the saved copy. Inspect the patch with
+`git apply --stat <patch>` and test it with `git apply --check <patch>`
+in the intended tree. Reconcile conflicting edits before applying.
+If the original caller disappeared, run `herdr-pool gc` after reconnecting
+to identify abandoned checks. For an unsafe result, inspect the leased
+tree on the helper. Only after saving any work you need elsewhere, use
+`herdr-pool results <operation> --discard` to release it without a patch.
 
 ## Following a job
 

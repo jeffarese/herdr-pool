@@ -11,7 +11,7 @@ use crate::hc::Hc;
 use crate::policy::valid_name;
 use crate::pool::{self, Machine, World, BASE, HOST, JOB, KIND, TREE};
 use crate::prepare::Destination;
-use crate::transfer;
+use crate::{transfer, ui};
 use serde_json::{json, Value};
 
 pub(super) enum Attempt {
@@ -27,7 +27,7 @@ impl Call<'_> {
         dest: Destination,
     ) -> std::result::Result<Attempt, Failure> {
         let Destination { machine: m, mut permit, .. } = dest;
-        let mut tree = Tree::new(&m, &project.repo.key, &self.job.operation_id, snap);
+        let mut tree = Tree::new(&m, &project.repo.key, &self.job.operation_id, &snap.sha);
         let unsent = |tree: &Tree, why: Reason| {
             let release = || reconnect().and_then(|mut hc| capacity::abandon_unsent(&mut hc, &m, &self.job));
             let released = release().or_else(|_| release());
@@ -37,7 +37,12 @@ impl Call<'_> {
             }
             if matches!(
                 why,
-                Reason::Cancelled | Reason::ParentExited | Reason::TimedOut | Reason::Denied | Reason::LostReply
+                Reason::Cancelled
+                    | Reason::ParentExited
+                    | Reason::TimedOut
+                    | Reason::Denied
+                    | Reason::LostReply
+                    | Reason::UnsafeOutput
             ) {
                 return Err(self.stopped(why));
             }
@@ -105,17 +110,26 @@ impl Call<'_> {
         let _ = permit.started(&mut hc, &m, &address);
         let _ = tree.started(&mut hc, local);
         let (outcome, reason) = self.follow(&mut hc, &tree, &mut permit, &address).map_err(|_| self.unknown(&m))?;
-        let pending = tree.collect(self);
+        let returned = tree.collect(self, project, snap);
         let mut done = self.entry(State::Finished).on(&m.id).outcome(outcome);
-        if pending {
+        if let Err(why) = &returned {
             done = done.because(Reason::ResultPending);
-            eprintln!("herdr-pool: results pending on {} for {}", crate::activity::name(&m.name), tree.op);
+            let passed = if outcome == Outcome::Exit(0) { "check passed, but " } else { "" };
+            let warning = format!("herdr-pool: {passed}{why}.");
+            let command = format!("herdr-pool results {}", tree.op);
+            eprintln!("{}", if ui::live() { ui::warn(warning) } else { warning });
+            eprintln!("Changes kept on {}.", crate::activity::name(&m.name));
+            eprintln!("Recover the patch with {}", if ui::live() { ui::accent(command) } else { command });
         } else if let Some(reason) = reason {
             done = done.because(reason);
+        } else if returned == Ok(true) {
+            done = done.because(Reason::ResultReturned);
         }
         let _ = done.record();
         describe(&m, outcome);
-        Ok(Attempt::Done(outcome))
+        // History records the actual command exit. Only convert success to
+        // failure for the caller when its results couldn't be returned.
+        Ok(Attempt::Done(if returned.is_err() && outcome == Outcome::Exit(0) { Outcome::Failed } else { outcome }))
     }
 
     fn follow(

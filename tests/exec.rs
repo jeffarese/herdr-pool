@@ -7,8 +7,12 @@ static CLUSTERS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
 
 fn exercise(index: usize, scenario: &str) {
     let _cluster = CLUSTERS[index].lock().unwrap_or_else(|e| e.into_inner());
+    let (script, scenario) = match scenario.strip_prefix("results/") {
+        Some(test) => ("tests/results.py", test),
+        None => ("tests/exec.py", scenario),
+    };
     let result = std::process::Command::new("python3")
-        .args(["-I", "-S", "tests/exec.py", env!("CARGO_BIN_EXE_herdr-pool"), scenario])
+        .args(["-I", "-S", script, env!("CARGO_BIN_EXE_herdr-pool"), scenario])
         .status();
     match result {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => eprintln!("exec fixture needs Python 3"),
@@ -84,4 +88,29 @@ fn exit_releases_compute_before_collection() {
 #[test]
 fn edit_during_transfer_and_ownership_loss() {
     exercise(1, "revalidation");
+}
+
+#[test]
+fn return_changes_and_pull_from_laptop() {
+    exercise(0, "results/roundtrip");
+}
+
+#[test]
+fn ignored_caches_and_unused_outputs() {
+    exercise(1, "results/optional");
+}
+
+#[test]
+fn recover_interrupted_artifact_transfer() {
+    exercise(0, "results/partial");
+}
+
+#[test]
+fn preserve_newer_output_and_agent_edits() {
+    exercise(1, "results/conflict");
+}
+
+#[test]
+fn reject_unsafe_results_and_undeclared_builds() {
+    exercise(0, "results/unsafe");
 }

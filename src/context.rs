@@ -37,6 +37,19 @@ pub(crate) fn relative_file(s: &str) -> bool {
         && s.split('/').all(|c| !matches!(c, "" | "." | "..") && !c.eq_ignore_ascii_case(".git"))
 }
 
+/// Outputs are literal repo files. A declaration cannot turn a credential,
+/// pool metadata or a directory into a transferable build product.
+pub(crate) fn output_file(s: &str) -> bool {
+    relative_file(s)
+        && !crate::transfer::sensitive(s)
+        && !s.split('/').any(|part| {
+            let name = part.to_ascii_lowercase();
+            name == ".env"
+                || name.starts_with(".env.")
+                || matches!(name.as_str(), ".aws" | ".ssh" | ".claude" | ".codex" | ".npmrc" | ".netrc" | ".herdr-pool")
+        })
+}
+
 /// Job settings may travel. Never follow a repo link to a file outside the
 /// tree or expose its contents in a parse error.
 fn read_settings<T: serde::de::DeserializeOwned + Default>(root: &Path, name: &str) -> Result<T> {
@@ -64,7 +77,8 @@ impl RepoRules {
 
     fn validate(&self) -> Result<()> {
         if self.local_commands.iter().any(|name| !valid_name(name))
-            || self.requires.iter().chain(&self.outputs).any(|s| !relative_file(s))
+            || self.requires.iter().any(|s| !relative_file(s))
+            || self.outputs.iter().any(|s| !output_file(s))
         {
             fail!("expected program names and repository-relative file paths in {RULES_FILE}");
         }

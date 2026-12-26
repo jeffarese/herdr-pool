@@ -1,6 +1,6 @@
 //! One admission clock. An unknown tool deadline allows a single pass.
 //! The execution and stream readers have no aggregate 600-second limit.
-use super::{Call, Failure, Project};
+use super::{result, Call, Failure, Project};
 use crate::activity::{Outcome, Reason, State};
 use crate::capacity::{self, Permit, Request};
 use crate::context::RepoRules;
@@ -44,7 +44,7 @@ impl Budget {
 pub(super) struct Snapshot {
     pub sha: String,
     pub plan: Plan,
-    pub outputs: bool,
+    pub outputs: result::Files,
 }
 
 impl Call<'_> {
@@ -68,10 +68,21 @@ impl Call<'_> {
         if settings.rules.requires_local(executable) {
             return Err(Reason::LocalOnly);
         }
+        // An ignored rules file can be present only in the job context.
+        // Freeze what is known now, before the helper receives any files.
+        let declared = if project.repo.root.join(crate::context::RULES_FILE).symlink_metadata().is_ok() {
+            &current.outputs
+        } else {
+            &settings.rules.outputs
+        };
+        if super::build(self.argv) && !result::covers(self.argv, &project.relative, declared) {
+            return Err(Reason::LocalOnly);
+        }
+        let outputs = result::baseline(&project.repo.root, declared).map_err(|_| Reason::UnsafeOutput)?;
         let sha = project.repo.snapshot(false).map_err(|_| Reason::MissingInput)?.sha;
         let mut plan = Plan::new(&project.repo, &sha, &settings, Some(executable))?;
         plan.tools.insert("python3".into());
-        Ok(Snapshot { sha, plan, outputs: !settings.rules.outputs.is_empty() || !current.outputs.is_empty() })
+        Ok(Snapshot { sha, plan, outputs })
     }
 
     fn local_permit(&self) -> std::result::Result<Permit, Reason> {
@@ -133,6 +144,9 @@ impl Call<'_> {
                     }
                     why
                 }
+                // Running locally could follow the very link that made an
+                // output unsafe. Do not treat it as a cold helper.
+                Err(Reason::UnsafeOutput) => return Err(self.stopped(Reason::UnsafeOutput)),
                 Err(reason) => reason,
             };
             if signal::stopped() {
