@@ -4,6 +4,9 @@
 use crate::config::{Config, Defaults, MachineConf};
 use crate::error::{Error, Result};
 use crate::hc::{Env, Hc};
+use crate::policy::{Limits, Policy, Work};
+use crate::readiness::{self, Report};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const LOCAL: &str = "local";
@@ -15,6 +18,8 @@ pub const KIND: &str = "herdr-pool.kind";
 pub const TREE: &str = "herdr-pool.tree";
 pub const BASE: &str = "herdr-pool.base";
 pub const RUN: &str = "herdr-pool.run";
+pub const OPERATION: &str = "herdr-pool.operation";
+pub const PARENT: &str = "herdr-pool.parent";
 /// The short-lived terminal `reply_address` starts to learn a machine's name for us.
 pub const PROBE_LABEL: &str = "herdr-pool.probe";
 
@@ -55,7 +60,8 @@ pub struct Load {
     pub model: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// Mostly waits on a model: limited by count and memory.
     Agent,
@@ -105,6 +111,20 @@ pub fn is_live(t: &Value) -> bool {
     t["state"] == "live"
 }
 
+/// Keep counting terminals from old clients, including every concurrent
+/// lane of the same suite. Only working manual agents take an agent slot.
+pub fn terminal_kind(t: &Value) -> Option<Kind> {
+    if !is_live(t) || label(t, PROBE_LABEL).is_some() {
+        return None;
+    }
+    match label(t, JOB) {
+        Some(_) if label(t, KIND) == Some("agent") => Some(Kind::Agent),
+        Some(_) => Some(Kind::Job),
+        None if t["status"]["state"] == "working" => Some(Kind::Agent),
+        None => None,
+    }
+}
+
 /// The word an agent last reported, else the terminal's state.
 pub fn word(t: &Value) -> String {
     if !is_live(t) {
@@ -127,7 +147,7 @@ impl World {
             version: status["version"].as_str().unwrap_or_default().into(),
         };
         let list = hc.call("terminal.list", json!({"all": true}))?;
-        let terminals = list["terminals"].as_array().cloned().unwrap_or_default();
+        let terminals = list["terminals"].as_array().cloned().ok_or("hc returned no terminal list")?;
         let mut local = cfg.machine(LOCAL);
         local.disabled |= !cfg.defaults.local;
         let mut machines = vec![Machine {
@@ -169,14 +189,13 @@ impl World {
     /// What each machine runs now: pool work by its kind, and anyone's agent
     /// that is working (yours, started by hand, share the machine too).
     fn count(&mut self) {
-        for t in self.terminals.iter().filter(|t| is_live(t)) {
+        for t in &self.terminals {
+            let Some(kind) = terminal_kind(t) else { continue };
             let (machine, _) = split_address(t["address"].as_str().unwrap_or_default());
             let Some(m) = self.machines.iter_mut().find(|m| m.name == machine) else { continue };
-            match label(t, JOB) {
-                Some(_) if label(t, KIND) == Some("agent") => m.agents += 1,
-                Some(_) => m.jobs += 1,
-                None if t["status"]["state"] == "working" => m.agents += 1,
-                None => {}
+            match kind {
+                Kind::Agent => m.agents += 1,
+                Kind::Job => m.jobs += 1,
             }
         }
     }
@@ -286,9 +305,15 @@ impl Machine {
     /// memory are, favouring this machine a little (nothing to copy) and
     /// following the configured weight.
     pub fn score(&self, kind: Kind, d: &Defaults, extra: u32) -> f64 {
-        let cpu = self.load.as_ref().map_or(0.5, |l| l.load1 / f64::from(l.ncpu.max(1)));
-        let mem = self.load.as_ref().map_or(0.5, |l| f64::from(100 - l.mem_free.min(100)) / 100.0);
-        let fill = f64::from(self.used(kind) + extra) / f64::from(self.cap(kind, d).max(1));
+        self.pressure(kind, self.load.as_ref(), self.used(kind).saturating_add(extra), self.cap(kind, d))
+    }
+
+    fn pressure(&self, kind: Kind, load: Option<&Load>, used: u32, cap: u32) -> f64 {
+        let cpu = load
+            .filter(|l| l.ncpu > 0 && l.load1.is_finite() && l.load1 >= 0.0)
+            .map_or(0.5, |l| l.load1 / f64::from(l.ncpu));
+        let mem = load.map_or(0.5, |l| f64::from(100 - l.mem_free.min(100)) / 100.0);
+        let fill = f64::from(used) / f64::from(cap.max(1));
         let raw = match kind {
             Kind::Agent => fill + 0.5 * cpu + 0.3 * mem,
             Kind::Job => cpu + 0.5 * fill + 0.3 * mem,
@@ -300,6 +325,84 @@ impl Machine {
     pub fn root(&self) -> &str {
         self.conf.root.as_deref().unwrap_or("~/.herdr-pool")
     }
+}
+
+/// Per-destination inputs to shared placement. Recheck the expiry at the
+/// point of admission, including on every failed compare-and-swap.
+#[derive(Clone, Copy)]
+pub struct Request<'a> {
+    /// For an agent use the full resolved executable, as in Report::agents.
+    pub work: Work<'a>,
+    pub caller: Limits,
+    pub needs: &'a [String],
+    pub pinned: bool,
+    pub report: &'a Report,
+}
+
+impl Request<'_> {
+    /// The same gate for ranking and reserving. Only the latter grants a slot.
+    pub fn score(self, m: &Machine, policy: Option<&Policy>, used: u32) -> Result<f64> {
+        if self.report.core_id != m.id {
+            fail!("readiness report belongs to a different core");
+        }
+        if !m.reachable() || self.report.connection != readiness::Connection::Connected {
+            fail!("unreachable");
+        }
+        if m.conf.disabled && !self.pinned {
+            fail!("disabled for automatic placement");
+        }
+        if !self.needs.iter().all(|tag| m.conf.tags.contains(tag)) {
+            fail!("missing a required tag");
+        }
+        let policy = policy.ok_or("sharing is not configured")?;
+        let load = self.report.fresh_load();
+        let role = match self.work {
+            Work::Agent(executable) => Work::Agent(readiness::basename(executable)),
+            Work::Compute => Work::Compute,
+        };
+        policy.check(role, self.caller, used, load)?;
+        if let Work::Agent(executable) = self.work {
+            if !self.report.can_host(executable, policy) {
+                fail!("agent {}", self.report.agent(executable).label());
+            }
+        }
+        let kind = self.work.kind();
+        let cap = policy.limits.narrow(self.caller).cap(kind);
+        Ok(m.pressure(kind, load, used, cap))
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Ranking {
+    /// Machine indices in preference order. The first alias of each core wins.
+    pub eligible: Vec<usize>,
+    pub excluded: Vec<(usize, String)>,
+}
+
+/// The caller checks command-specific requirements and invokes Capacity::score.
+/// Keep all exclusions for diagnostics. Never break ties by probe order.
+pub fn rank(machines: &[Machine], mut score: impl FnMut(usize, &Machine) -> Result<f64>) -> Ranking {
+    let mut ranked = Ranking::default();
+    let mut candidates = Vec::new();
+    for (i, m) in machines.iter().enumerate() {
+        match score(i, m) {
+            Ok(n) => candidates.push((i, n)),
+            Err(e) => ranked.excluded.push((i, e.msg)),
+        }
+    }
+    candidates.sort_by(|(a, x), (b, y)| {
+        let (a, b) = (&machines[*a], &machines[*b]);
+        x.total_cmp(y).then_with(|| a.id.cmp(&b.id)).then_with(|| a.name.cmp(&b.name))
+    });
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, _) in candidates {
+        if seen.insert(&machines[i].id) {
+            ranked.eligible.push(i);
+        } else {
+            ranked.excluded.push((i, "another route to the same core".into()));
+        }
+    }
+    ranked
 }
 
 pub(crate) fn parse_load(text: &str) -> Option<Load> {

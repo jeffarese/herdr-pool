@@ -153,6 +153,13 @@ pub struct Report {
 }
 
 impl Report {
+    /// Admission reuses the original observation time across CAS retries.
+    pub fn fresh_load(&self) -> Option<&Load> {
+        self.load.as_ref().filter(|_| {
+            self.connection == Connection::Connected && self.failure.is_none() && self.observed_at.elapsed() < TTL
+        })
+    }
+
     fn new(m: &Machine) -> Self {
         let connection = match m.state.as_str() {
             _ if m.reachable() => Connection::Connected,
