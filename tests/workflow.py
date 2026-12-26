@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cargo build --locked && python3 -B tests/workflow.py [studio|laptop|access|state|isolation|fallback|billing]
+"""cargo build --locked && python3 -B tests/workflow.py [studio|laptop|access|refs|reftable|state|isolation|fallback|billing]
 
 One ordinary run from a parent terminal, with an unsigned build worker and a
 stand-in for the agent. Each core has its own disposable home and PATH.
@@ -300,6 +300,70 @@ class Workflow(Pool):
         self.run("herdr-pool", "rm", "--force", "limited")
         self.clean()
         print("ok  host sees mini, agent cannot use hc, local test passes, custom Git mirror writes checked", flush=True)
+
+    def refs(self):
+        self.connect("laptop")
+        # A branch named pool prevents Git from saving pool/<job>, even
+        # if the branch was packed and no longer appears on disk.
+        self.run("git", "branch", "pool")
+        for packed in (False, True):
+            if packed:
+                self.run("git", "pack-refs", "--all")
+                assert not (self.repo / ".git/refs/heads/pool").exists()
+            for args in (("--check",), ("--", "touch", "never")):
+                p = self.run("herdr-pool", "exec", *args, code=1)
+                assert not p.stdout and b"branch" in p.stderr and b"pool/" in p.stderr, p
+                assert b"approval" not in p.stderr and b"sandbox" not in p.stderr, p
+                assert not (self.repo / "never").exists() and not self.worker.exists()
+                assert not self.claims("mini")
+        self.run("git", "branch", "-d", "pool")
+        # A non-directory in the way of a pin is not a permission denial.
+        self.run("git", "update-ref", "refs/herdr-pool", "HEAD")
+        p = self.run("herdr-pool", "exec", "--check", code=1)
+        assert b"refs/herdr-pool" in p.stderr and b"approval" not in p.stderr and b"sandbox" not in p.stderr, p
+        self.run("git", "update-ref", "-d", "refs/herdr-pool")
+        assert self.run("herdr-pool", "exec", "--check").stdout == b"mini\n"
+        self.clean()
+        print("ok  loose and packed pool branches and obstructed pins refuse before dispatch without approval advice",
+              flush=True)
+
+    def reftable(self):
+        home = self.base / "laptop"
+        with (home / ".gitconfig").open("a") as out:
+            out.write("[init]\n\tdefaultRefFormat = reftable\n")
+        checkout = home / "table"
+        self.run("git", "init", "-q", checkout)
+        if not (checkout / ".git/reftable").is_dir():
+            print("skip  Git lacks init.defaultRefFormat=reftable", flush=True)
+            return
+        self.run("git", "commit", "-qm", "start", "--allow-empty", cwd=checkout)
+        (checkout / "item").write_text("dirty\n")
+        self.connect("laptop")
+        tree, prompt = self.started("table", "laptop", "--setup-on-worker")
+        assert "herdr-pool exec --" in prompt and "Dependencies may be absent here" in prompt, prompt
+        for cwd in (checkout, tree):
+            common = self.run("git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd)
+            tables = Path(common.stdout.decode().strip()) / "reftable"
+            assert tables.is_dir(), tables
+            mode = tables.stat().st_mode
+            tables.chmod(0o555)
+            try:
+                if not os.access(tables, os.W_OK):
+                    for args in (("--check",), ("--", "touch", "never")):
+                        p = self.run("herdr-pool", "exec", *args, cwd=cwd, code=1)
+                        assert bytes(tables) in p.stderr and b"one-time approval" in p.stderr, p
+                        assert not (cwd / "never").exists() and not self.claims("mini")
+            finally:
+                tables.chmod(mode)
+            assert self.run("herdr-pool", "exec", "--check", cwd=cwd).stdout == b"mini\n"
+            self.run("herdr-pool", "exec", "--no-setup", "--", "sh", "-ec",
+                     'test "$(basename "$HOME")" = mini; grep -qx dirty item; echo edit > result', cwd=cwd)
+            assert (cwd / "result").read_text() == "edit\n"
+            assert not list(tables.glob(".herdr-pool-*.lock"))
+            assert not self.claims("mini")
+        self.run("herdr-pool", "rm", "--force", "table")
+        self.clean()
+        print("ok  reftable checkout and linked agent mirror, read-only refusal and worker edits returned", flush=True)
 
     def state(self):
         self.connect("studio")
@@ -671,12 +735,16 @@ def laboratory():
 
 
 if __name__ == "__main__":
-    for case in sys.argv[1:] or ["studio", "laptop", "access", "state", "isolation", "fallback", "billing"]:
+    for case in sys.argv[1:] or ["studio", "laptop", "access", "refs", "reftable", "state", "isolation", "fallback", "billing"]:
         with laboratory() as lab:
             if case in ("studio", "laptop"):
                 lab.ordinary(case)
             elif case == "access":
                 lab.access()
+            elif case == "refs":
+                lab.refs()
+            elif case == "reftable":
+                lab.reftable()
             elif case == "state":
                 lab.state()
             elif case == "isolation":

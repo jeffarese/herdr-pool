@@ -139,7 +139,7 @@ pub fn exec(argv: &[String]) -> Result<i32> {
     if m.on.is_none() {
         return run_here(&a.rest, &cfg, repo.as_ref(), setup, claim);
     }
-    access::checkout(&cwd).map_err(|e| access::refused(e, Some(setup)))?;
+    access::checkout(&cwd, Some(setup))?;
     let mut repo = repo.ok_or("a worker needs a Git checkout")?;
     let relative = cwd.strip_prefix(&repo.root).ok().and_then(|p| p.to_str()).ok_or("cannot map this directory to a worker")?;
     // A pool mirror may point to a local path. Even a normal origin may
@@ -327,7 +327,7 @@ fn choose(needs: &[String], check: bool, preview: bool) -> Result<Choice> {
         }
     })?;
     if check && !preview {
-        access::checkout(&cwd).map_err(|e| access::refused(e, None))?;
+        access::checkout(&cwd, None)?;
     }
     Ok(Choice { cfg, world, i, fallback, slot })
 }

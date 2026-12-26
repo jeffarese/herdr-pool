@@ -59,13 +59,9 @@ pub(super) fn hc(error: Error) -> Error {
     error
 }
 
-fn blocked(action: &str, path: &Path) -> Error {
-    Error::new(format!("Cannot {action} at {path:?}"))
-}
-
 /// Never create a Git object, ref or index. Probe the actual write
 /// locations, including a linked worktree's mirror under a custom root.
-pub(super) fn checkout(cwd: &Path) -> Result<()> {
+pub(super) fn checkout(cwd: &Path, setup: Option<Setup>) -> Result<()> {
     let paths = git::git(
         cwd,
         &[
@@ -76,34 +72,54 @@ pub(super) fn checkout(cwd: &Path) -> Result<()> {
             "index",
             "--git-path",
             "objects",
-            "--git-path",
-            "refs/herdr-pool",
-            "--git-path",
-            "refs/heads/pool",
+            "--git-common-dir",
         ],
     )
-    .map_err(|_| blocked("locate Git storage", cwd))?;
+    .map_err(|e| {
+        let error = Error::new(format!("git rev-parse could not locate Git storage at {cwd:?}"));
+        if denied(&e) {
+            refused(error, setup)
+        } else {
+            error
+        }
+    })?;
     let paths: Vec<_> = paths.split('\n').map(Path::new).collect();
-    let [root, index, objects, pins, results] = paths.as_slice() else {
-        return Err(blocked("locate Git storage", cwd));
+    let [root, index, objects, common] = paths.as_slice() else {
+        fail!("Expected four Git storage paths at {cwd:?}");
     };
     if !paths.iter().all(|p| p.is_absolute()) {
-        return Err(blocked("locate Git storage", cwd));
+        fail!("Git did not return absolute storage paths at {cwd:?}");
     }
+    // Both loose and packed branches can block the result namespace.
+    if git::git(cwd, &["show-ref", "--verify", "--quiet", "refs/heads/pool"]).is_ok() {
+        fail!("Git branch 'pool' blocks results on pool/<job>. No command started.");
+    }
+    let failed = |action: &str, path: &Path, e: io::Error| {
+        let error = Error::new(format!("Cannot {action} at {path:?} ({e})"));
+        if forbidden(&e) {
+            refused(error, setup)
+        } else {
+            error
+        }
+    };
     // The user's own index needs only to be readable. Git writes a copy
     // under TMPDIR, and a new checkout may not have an index yet.
-    match OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(index) {
-        Ok(file) if file.metadata().is_ok_and(|m| m.is_file()) => {}
+    match OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(index).and_then(|f| f.metadata()) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => fail!("The Git index at {index:?} is not a regular file"),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        _ => return Err(blocked("read the Git index", index)),
+        Err(e) => return Err(failed("read the Git index", index, e)),
     }
     let name = format!(".herdr-pool-{}.lock", super::job_id()?);
-    for (dir, action) in [
-        (*objects, "write Git objects"),
-        (*pins, "save a Git snapshot"),
-        (*results, "return Git results"),
-    ] {
-        probe(dir, &name).map_err(|_| blocked(action, dir))?;
+    let writable = |dir: &Path, action: &str| probe(dir, &name).map_err(|e| failed(action, dir, e));
+    writable(objects, "write Git objects")?;
+    // Reftable keeps both refs in the common store. Its refs/heads is
+    // a file. Older Git doesn't recognize --show-ref-format and uses files.
+    if matches!(git::git(cwd, &["rev-parse", "--show-ref-format"]).as_deref(), Ok("reftable")) {
+        writable(&common.join("reftable"), "write Git references")?;
+    } else {
+        writable(&common.join("refs/herdr-pool"), "save a Git snapshot")?;
+        writable(&common.join("refs/heads/pool"), "return Git results")?;
     }
     // Empty directories cannot accidentally become part of a concurrent
     // snapshot of this checkout.
@@ -113,7 +129,7 @@ pub(super) fn checkout(cwd: &Path) -> Result<()> {
             .mode(0o700)
             .create(&scratch)
             .and_then(|_| fs::remove_dir(&scratch))
-            .map_err(|_| blocked("write files", dir))?;
+            .map_err(|e| failed("write files", dir, e))?;
     }
     Ok(())
 }
