@@ -6,8 +6,8 @@ use super::World;
 use crate::error::{Error, Result};
 use crate::hc::{terminal_address, Env, Hc};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 type Stop<'a> = Option<&'a (dyn Fn() -> bool + Sync)>;
 
@@ -25,6 +25,9 @@ pub(super) fn list(all: bool, stop: Stop<'_>) -> Result<Option<Value>> {
 /// Use only each core's OWN records, including finished jobs. No event
 /// stream survives this one-shot read. Never reuse that line for writes.
 pub(super) fn collect(world: &mut World, stop: Stop<'_>) -> Result<()> {
+    // Starting hc can be slow on a busy laptop. Only a verified remote
+    // snapshot starts the shorter deadline for still-silent peers.
+    let first_worker = &OnceLock::new();
     std::thread::scope(|s| {
         let probes: Vec<_> = world
             .machines
@@ -32,7 +35,10 @@ pub(super) fn collect(world: &mut World, stop: Stop<'_>) -> Result<()> {
             .filter(|m| m.reachable())
             .map(|m| {
                 s.spawn(move || {
-                    let found = target(m.on.as_deref(), &m.id, stop);
+                    let found = match m.on.as_deref() {
+                        Some(host) => target(host, &m.id, first_worker, stop),
+                        None => local(&m.id, stop),
+                    };
                     (m, found)
                 })
             })
@@ -84,10 +90,11 @@ pub(super) fn current(hc: &mut Hc, on: Option<&str>, core: &str, scoped: bool, a
     if let Some(host) = on {
         // The reservation's bounded line has already read the worker's
         // document. No need to open a second connection or repeat the read.
-        return remote(hc, host, core);
+        let session = session(hc, host, core)?;
+        return remote(hc, host, core, session);
     }
     // events.subscribe needs its own disposable line.
-    Ok((super::reservation::now(hc, None)?, target(None, core, None)?))
+    Ok((super::reservation::now(hc, None)?, local(core, None)?))
 }
 
 // machine.exec runs as a child of the target core, in its own session.
@@ -103,30 +110,46 @@ const REQUESTS: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"server.status","pa
 {"jsonrpc":"2.0","id":2,"method":"events.subscribe","params":{}}
 "#;
 
-fn target(on: Option<&str>, core: &str, stop: Stop<'_>) -> Result<Vec<Value>> {
-    // A small document read over an established link doesn't require a
-    // shell. Give the worker its longer snapshot budget only if it answers.
-    let first = std::time::Instant::now();
-    let pending = AtomicBool::new(on.is_some());
-    let cancel =
-        || stop.is_some_and(|f| f()) || (pending.load(Ordering::Relaxed) && first.elapsed() >= Duration::from_millis(350));
-    Hc::probe_until(Duration::from_millis(1500), Some(&cancel), |hc| {
-        if let Some(host) = on {
-            hc.doc_get(on, super::reservation::DOC)?;
-            pending.store(false, Ordering::Relaxed);
-            return remote(hc, host, core).map(|(_, rows)| rows);
-        }
+const SNAPSHOT_LIMIT: Duration = Duration::from_millis(1500);
+
+fn local(core: &str, stop: Stop<'_>) -> Result<Vec<Value>> {
+    Hc::probe_until(SNAPSHOT_LIMIT, stop, |hc| {
         let status = hc.call("server.status", json!({}))?;
         own_terminals(None, core, status, hc.call("events.subscribe", json!({}))?)
     })
     .ok_or("job check timed out")?
 }
 
-fn remote(hc: &mut Hc, host: &str, core: &str) -> Result<(u64, Vec<Value>)> {
+fn target(host: &str, core: &str, first_worker: &OnceLock<Instant>, stop: Stop<'_>) -> Result<Vec<Value>> {
+    let waiting_since = Mutex::new(None);
+    let cancel = || {
+        let late = |t: &Instant| t.elapsed() >= Duration::from_millis(350);
+        stop.is_some_and(|f| f())
+            || (first_worker.get().is_some_and(late) && waiting_since.lock().unwrap().as_ref().is_some_and(late))
+    };
+    let (_, rows) = Hc::probe_until(SNAPSHOT_LIMIT, Some(&cancel), |hc| {
+        // machine.list is local. Start measuring the link only once this
+        // particular hc process is ready, even if a faster one has replied.
+        let session = session(hc, host, core)?;
+        *waiting_since.lock().unwrap() = Some(Instant::now());
+        hc.doc_get(Some(host), super::reservation::DOC)?;
+        // Once the worker answers, allow the full budget for its snapshot.
+        *waiting_since.lock().unwrap() = None;
+        remote(hc, host, core, session)
+    })
+    .ok_or("job check timed out")??;
+    first_worker.get_or_init(Instant::now);
+    Ok(rows)
+}
+
+fn session(hc: &mut Hc, host: &str, core: &str) -> Result<String> {
     let machines = hc.call("machine.list", json!({}))?;
     let peer = connected(&machines, host, core)?;
-    let session = peer["session"].as_str().unwrap_or("default");
-    let args = ["sh".into(), "-c".into(), HERE.into(), "herdr-pool".into(), session.into()];
+    Ok(peer["session"].as_str().unwrap_or("default").into())
+}
+
+fn remote(hc: &mut Hc, host: &str, core: &str, session: String) -> Result<(u64, Vec<Value>)> {
+    let args = ["sh".into(), "-c".into(), HERE.into(), "herdr-pool".into(), session];
     let out = hc.exec(Some(host), &args, None, &Env::new(), Some(REQUESTS), 1.0)?;
     if !out.ok() || out.truncated {
         fail!("worker did not return a snapshot");

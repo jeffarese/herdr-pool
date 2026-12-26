@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cargo build --locked && python3 tests/sleeping.py [routes|busy|fallback|race|manual|identity|documents]
+"""cargo build --locked && python3 tests/sleeping.py [routes|latency|busy|fallback|race|manual|identity|documents]
 
 Only scratch hc cores, linked via env -i. Pause a verified worker, not its
 network connection. The timings cover one complete command at a time,
@@ -112,6 +112,44 @@ class Fleet(Pool):
         assert again.stdout.strip() == b"mini"
         print("ok  healthy baseline, one and two paused, pinned refusal, normal recovery", flush=True)
 
+    def latency(self):
+        # A busy caller can be slow to start every hc process. Leave local
+        # enabled so an incorrect fallback actually runs on the laptop.
+        self.config.write_text(CONFIG.replace("local = false", "local = true"))
+        start = self.base / "slow-hc"
+        script(start, f"#!{sys.executable}\n" + SLOW_START)
+        link = self.base / "slow-link"
+        script(link, f"#!{sys.executable}\n" + GUARD)
+        slow = {"HERDR_POOL_HC": str(start), "START_MS": "600"}
+        remote = {"HERDR_POOL_HC": str(link), "FAULT": "latency"}
+        for label, env in (("400 ms hc start", dict(slow, START_MS="400")), ("600 ms hc start", slow),
+                           ("400 ms round trip", remote)):
+            print(label, flush=True)
+            assert self.timed("exec", "--check", extra=env).stdout == b"mini\n"
+            rows = machines(self.snapshot("status", extra=env))
+            for host in ("mini", "studio"):
+                assert rows[host]["state"] == "connected" and rows[host]["jobs"] == 0, rows
+        # A single slow-to-start local process does not imply a slow link.
+        print("one hc process starts 600 ms behind its peers", flush=True)
+        skew = self.snapshot("status", extra=dict(remote, FAULT="stagger"))
+        assert (self.base / "laptop/staggered").exists()
+        assert all(m["state"] == "connected" for m in skew["machines"]), skew
+        with paused(self):
+            print("600 ms hc start with mini paused", flush=True)
+            assert self.timed("exec", "--check", extra=slow).stdout == b"studio\n"
+            state = self.snapshot("status", extra=slow)
+            self.verify_unknown(state)
+            assert machines(state)["studio"]["state"] == "connected"
+        # Every connection, including transfer and cleanup, pays this
+        # synthetic delay. Only the discovery checks above have a 5s limit.
+        body = 'echo once >> "$HOME/slow"; basename "$HOME"'
+        ran = self.run("herdr-pool", "exec", "--no-setup", "--", "sh", "-c", body, extra=slow)
+        assert ran.stdout == b"mini\n" and not ran.stderr, ran
+        assert (self.base / "mini/slow").read_text() == "once\n"
+        assert not (self.base / "laptop/slow").exists()
+        self.clean()
+        print("ok  slow caller and links still reach healthy workers, even beside a paused peer", flush=True)
+
     def busy(self):
         # A dropped launch reply leaves both a running job and a held claim.
         # Neither an expired claim nor a lost link releases its checkout.
@@ -167,15 +205,21 @@ class Fleet(Pool):
             blocked = self.timed("exec", "--check", code=1)
             assert all(f"{m} unresponsive".encode() in blocked.stderr for m in ("studio", "mini")), blocked
             body = 'echo once >> "$HOME/ran"; basename "$HOME"'
-            assert self.timed("exec", "--no-setup", "--", "sh", "-c", body).stdout == b"laptop\n"
+            ran = self.timed("exec", "--no-setup", "--", "sh", "-c", body)
+            assert ran.stdout == b"laptop\n" and b"did not answer. Running locally." in ran.stderr, ran
             with self.gates("laptop") as (ready, gate):
                 with self.process("exec", "--no-setup", "--", "sh", "-c", HOLD) as active:
                     assert event(ready) == b"ready"
                     denied = self.timed("exec", "--no-setup", "--", "sh", "-c", body, code=1)
-                    assert b"local jobs 1/1" in denied.stderr, denied
+                    assert b"local jobs 1/1" in denied.stderr and b"Running locally" not in denied.stderr, denied
                     os.write(gate, b"done\n")
                     assert active.wait(timeout=5) == 0
             assert (self.base / "laptop/ran").read_text() == "once\n" and not self.claims("laptop")
+            # A local-only request has no failed worker choice to explain.
+            with self.config.open("a") as config:
+                config.write('\n[machine.local]\ntags = ["docs"]\n')
+            local = self.timed("exec", "--needs", "docs", "--no-setup", "--", "sh", "-c", 'basename "$HOME"')
+            assert local.stdout == b"laptop\n" and not local.stderr, local
         print("ok  all workers paused, one local fallback and no bypass of the local cap", flush=True)
 
     def race(self):
@@ -315,9 +359,16 @@ class Fleet(Pool):
         print("ok  unconfirmed reads give no slots, incomplete writes stop launch and destructive cleanup", flush=True)
 
 
+SLOW_START = r"""
+import os, sys, time
+time.sleep(int(os.environ["START_MS"]) / 1000)
+os.execvp("hc", ["hc", *sys.argv[1:]])
+"""
+
+
 # Relay only synthetic core requests. Record mutations without retaining payloads.
 GUARD = r"""
-import base64, json, os, subprocess as sp, sys
+import base64, json, os, subprocess as sp, sys, time
 from pathlib import Path
 home = Path.home()
 fault = os.getenv("FAULT")
@@ -325,6 +376,18 @@ with sp.Popen(["hc", "connect"], stdin=sp.PIPE, stdout=sp.PIPE) as hc:
     for line in sys.stdin.buffer:
         req = json.loads(line)
         method, p = req["method"], req["params"]
+        if fault == "latency" and (method == "terminal.list" or p.get("on")):
+            time.sleep(0.4)
+        if fault == "stagger":
+            if method == "terminal.list":
+                time.sleep(0.4)
+            if req["id"] == 1 and method in ("doc.get", "machine.list"):
+                try:
+                    (home / "staggered").touch(exist_ok=False)
+                except FileExistsError:
+                    pass
+                else:
+                    time.sleep(0.6)
         if method == "doc.set" and fault == "no-advance":
             print(json.dumps({"id": req["id"], "result": {"version": p["version"]}}), flush=True)
             continue
@@ -375,7 +438,7 @@ with sp.Popen(["hc", "connect"], stdin=sp.PIPE, stdout=sp.PIPE) as hc:
 
 
 def main():
-    for name in sys.argv[1:] or ["routes", "busy", "fallback", "race", "manual", "identity", "documents"]:
+    for name in sys.argv[1:] or ["routes", "latency", "busy", "fallback", "race", "manual", "identity", "documents"]:
         with tempfile.TemporaryDirectory(prefix="hp9.", dir="/tmp") as work:
             extra = {"routes": ("workshop",), "manual": ("workshop",), "race": ("desk",)}.get(name, ())
             lab = Fleet(Path(work), extra)

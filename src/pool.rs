@@ -307,7 +307,11 @@ impl Machine {
     }
 
     pub fn eligible(&self, needs: &[String]) -> bool {
-        self.reachable() && !self.conf.disabled && needs.iter().all(|t| self.conf.tags.contains(t))
+        self.reachable() && self.enabled_for(needs)
+    }
+
+    pub(crate) fn enabled_for(&self, needs: &[String]) -> bool {
+        !self.conf.disabled && needs.iter().all(|t| self.conf.tags.contains(t))
     }
 
     pub fn cap(&self, kind: Kind, d: &Defaults) -> u32 {

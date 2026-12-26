@@ -344,6 +344,16 @@ fn place(world: &mut World, cfg: &Config, needs: &[String], git: bool, check: bo
     let local = world.find(pool::LOCAL)?;
     if !check && room(&world.machines[local], cfg, needs) {
         if let Some(slot) = world.machines[local].reserve(Kind::Job, &cfg.defaults) {
+            let silent = |m: &Machine| {
+                m.on.is_some() && m.state == "unresponsive" && m.enabled_for(needs) && m.cap(Kind::Job, &cfg.defaults) > 0
+            };
+            if git && platform.is_some() && world.machines.iter().any(silent) {
+                if ui::live() {
+                    ui::step(ui::Tone::Warn, "A worker did not answer. Check herdr-pool status.", &[]);
+                } else {
+                    notice("herdr-pool: a worker did not answer. Running locally.");
+                }
+            }
             return Ok((local, Some(slot)));
         }
     }
