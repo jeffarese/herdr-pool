@@ -70,7 +70,7 @@ impl Held {
 
 /// A repository key as the pool makes them (`owner-repo`, `folder-1a2b3c4`):
 /// nothing that could reach outside its folder.
-fn is_key(k: &str) -> bool {
+pub(crate) fn is_key(k: &str) -> bool {
     !k.is_empty()
         && !k.starts_with(['.', '-'])
         && !k.contains("..")
