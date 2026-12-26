@@ -209,7 +209,7 @@ fn matches_step(t: &Value, op: &str, step: u32) -> bool {
         }
 }
 
-fn exited(t: &Value) -> bool {
+pub(crate) fn exited(t: &Value) -> bool {
     match t["state"].as_str() {
         Some("exited" | "finished") => true,
         // hc can recover a kept terminal in place, including after a signal.
@@ -299,6 +299,17 @@ pub fn refresh(hc: &mut impl Monitor, m: &Machine) -> Result<Capacity> {
     })
 }
 
+/// During setup a separate installer can still own the tree even if
+/// the reserving agent CLI has gone away. A missing terminal isn't proof.
+pub(crate) fn protects(hc: &mut impl Monitor, m: &Machine, op: &str, parent: Option<&str>) -> Result<bool> {
+    edit(hc, m, |hc, _, records| {
+        let world = hc.world()?;
+        let rows = terminals(&world, m)?;
+        reconcile(hc, m, &world, &rows, records);
+        Ok(records.contains_key(op) || records.values().any(|r| parent == Some(r.parent.as_str())))
+    })
+}
+
 /// A single owner of one slot. Dropping this token cannot establish that a
 /// launch failed. Resolve it explicitly, or let a subsequent refresh recover.
 #[derive(Debug)]
@@ -381,6 +392,14 @@ impl From<Error> for SetupFailure {
 }
 
 impl Permit {
+    pub(crate) fn owns_step(&self, t: &Value) -> bool {
+        matches_step(t, &self.op, self.record.step)
+    }
+
+    pub(crate) fn held(&self) -> bool {
+        !self.released && self.record.phase == Phase::Held
+    }
+
     /// Only a cold agent install needs another slot. A command or test
     /// lane already holds its compute slot throughout preparation.
     pub fn setup(
@@ -422,7 +441,7 @@ impl Permit {
             }
             return Err(e.into());
         }
-        let (address, t) = slot.run_install(hc, m, argv, labels, install.env).map_err(SetupFailure::Uncertain)?;
+        let (address, t) = slot.run_install(hc, m, argv, labels, install.env)?;
         slot.finish(hc, m, Confirmed::Exited).map_err(SetupFailure::Exited)?;
         let _ = hc.call("terminal.rm", json!({"terminal":address}));
         if t["exit_code"] != 0 {
@@ -441,7 +460,7 @@ impl Permit {
         argv: Vec<String>,
         labels: Value,
         env: &Env,
-    ) -> Result<(String, Value)> {
+    ) -> std::result::Result<(String, Value), SetupFailure> {
         // A terminal leaves evidence of completion even if the caller dies.
         // The script still runs the installer with empty stdin and only the
         // destination's HOME and PATH. Never include its output in errors.
@@ -450,18 +469,29 @@ impl Permit {
         if let Some(on) = &m.on {
             params["on"] = on.as_str().into();
         }
-        let unknown = || Error::new(format!("dependency setup outcome unknown on {}. The slot stays reserved", m.name));
-        let reply = hc.call("terminal.run", params).ok();
-        let address = match reply.as_ref().and_then(|r| r["address"].as_str()).filter(|s| !s.is_empty()) {
-            Some(address) => address.to_string(),
-            None => self
-                .find(hc, m)
-                .map_err(|_| unknown())?
-                .and_then(|t| t["address"].as_str().map(str::to_owned))
-                .ok_or_else(unknown)?,
+        let unknown = || SetupFailure::Uncertain(Error::new(format!(
+            "dependency setup outcome unknown on {}. The slot stays reserved", m.name
+        )));
+        let reply = match hc.call("terminal.run", params) {
+            Ok(r) => r,
+            Err(e) if e.rejected() => {
+                self.finish(hc, m, Confirmed::NeverStarted).map_err(|_| unknown())?;
+                return Err(SetupFailure::NeverStarted(Error::new(format!("dependency setup was rejected on {}", m.name))));
+            }
+            Err(_) => Value::Null,
         };
-        let local = pool::split_address(&address).1;
-        if !valid_name(local) {
+        let address = match reply["address"].as_str().filter(|s| !s.is_empty()) {
+            Some(address) => address.to_string(),
+            None => {
+                hc.reconnect_if_closed().map_err(|_| unknown())?;
+                self.find(hc, m)
+                    .map_err(|_| unknown())?
+                    .and_then(|t| t["address"].as_str().map(str::to_owned))
+                    .ok_or_else(unknown)?
+            }
+        };
+        let (alias, local) = pool::split_address(&address);
+        if !valid_name(local) || (address.contains('/') && alias != m.name) {
             return Err(unknown());
         }
         let address = pool::address_on(m, local);
@@ -469,7 +499,10 @@ impl Permit {
         // terminal itself and never repeat terminal.run.
         let _ = self.started(hc, m, &address);
         let wait = hc.call("terminal.wait", json!({"terminal":address, "timeout":600.0}));
-        let get = |hc: &mut Hc| -> Result<Value> {
+        if wait.is_err() {
+            hc.reconnect_if_closed().map_err(|_| unknown())?;
+        }
+        let get = |hc: &mut Hc| -> std::result::Result<Value, SetupFailure> {
             let t = hc.call("terminal.get", json!({"terminal":address})).map_err(|_| unknown())?;
             if !matches_step(&t, &self.op, self.record.step) {
                 return Err(unknown());

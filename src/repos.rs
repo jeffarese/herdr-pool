@@ -502,6 +502,8 @@ fn mark(by: &str) -> Lease {
         job: format!("-repos-rm-{}", std::process::id()),
         kind: "cleanup".into(),
         terminal: None,
+        operation: None,
+        parent: None,
         base: String::new(),
         since: crate::state::now_ms(),
         by: by.into(),

@@ -9,13 +9,14 @@ use crate::error::{Error, Result};
 use crate::git::Repo;
 use crate::hc::{self, Env, Hc};
 use crate::out;
-use crate::pool::{self, Kind, World, BASE, JOB, KIND, RUN, TREE};
+use crate::placement::{Planner, Slot, Source};
+use crate::pool::{self, World, BASE, JOB, KIND, RUN, TREE};
 use crate::signal;
 use crate::state::now_ms;
 use crate::sync::{self, Lease};
 use crate::ui;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,7 +33,7 @@ exits 1 if any failed.
   --shards N       how many shards (default: one per machine with room)
   --each           the whole command once on every machine (an OS matrix)
   --on M,N         only these machines
-  --needs T        only machines tagged T
+  --needs T        only machines tagged T (repeatable)
   --timeout S      end a shard after S seconds
   --tail N         lines shown from a failed shard (default 30)
   --clean          snapshot HEAD only
@@ -56,51 +57,33 @@ pub fn test(argv: &[String]) -> Result<i32> {
         1 => a.rest[0].clone(),
         _ => out::shell_join(&a.rest),
     };
-    let mut hc = Hc::connect()?;
-    let mut world = World::discover(&mut hc, &cfg)?;
+    let world = World::discover(&mut Hc::connect_until(&crate::readiness::deadline())?, &cfg)?;
     let on = a.list("on");
-    for name in &on {
-        world.find(name)?;
-    }
-    if !on.is_empty() {
-        let me = world.me.name.clone();
-        for m in &mut world.machines {
-            m.conf.disabled = !(on.contains(&m.name) || (m.on.is_none() && on.contains(&me)));
-        }
-    }
     let needs = a.list("needs");
-    world.probe(|m| m.eligible(&needs));
     let each = a.flag("each");
-    let lanes: Vec<usize> = match each {
-        true => (0..world.machines.len())
-            .filter(|i| {
-                let m = &world.machines[*i];
-                m.eligible(&needs) && m.used(Kind::Job) < m.cap(Kind::Job, &cfg.defaults)
-            })
-            .collect(),
-        false => {
-            let machines = world.spread(Kind::Job, &needs, world.machines.len(), &cfg.defaults);
-            let distinct = machines.iter().collect::<std::collections::HashSet<_>>().len();
-            let total = a.num::<usize>("shards")?.unwrap_or(distinct).max(1);
-            world.spread(Kind::Job, &needs, total, &cfg.defaults)
-        }
-    };
-    if lanes.is_empty() {
-        return Err(Error::new(world.pick(Kind::Job, &needs, &cfg.defaults).err().map(|e| e.msg).unwrap_or_default()));
+    let count = if each { None } else { a.num::<usize>("shards")? };
+    let shard_timeout = a.num::<f64>("timeout")?;
+    if shard_timeout.is_some_and(|s| Duration::try_from_secs_f64(s).ok().and_then(|d| Instant::now().checked_add(d)).is_none()) {
+        return Err(Error::usage("--timeout needs a finite, nonnegative number of seconds"));
     }
-    let total = match each {
-        true => lanes.len(),
-        false => a.num::<usize>("shards")?.unwrap_or(lanes.len()).max(1),
-    };
+    let tail = a.num::<usize>("tail")?.unwrap_or(cfg.defaults.tail);
+    let source = Source { repo: Some(&repo), fresh: a.flag("fresh"), setup: !a.flag("no-setup") };
+    let mut planner = Planner::new(&cfg, None, &on, &needs, source, None);
+    let mut lanes = planner.select(&world, count, each, false)?;
+    let total = count.unwrap_or(lanes.len()).max(1);
     let command = match each {
         true => command,
         false => split(&command, total)?,
     };
 
     let snap = repo.snapshot(a.flag("clean"))?;
-    let run = format!("test-{}", base36(now_ms() % 60_466_176));
+    // Keep the short test-<alphanumeric> name even when two callers
+    // start in the same millisecond.
+    let run = run_id()?;
+    let mut hc = Hc::connect()?;
     repo.pin(&run, &snap.sha)?;
-    let mut machines: Vec<usize> = lanes.clone();
+    let mut machines: Vec<usize> = lanes.iter().map(|slot| slot.index).collect();
+    let operations: BTreeSet<_> = lanes.iter().filter_map(|s| s.operation().map(str::to_owned)).collect();
     machines.sort_unstable();
     machines.dedup();
     let names: Vec<&str> = machines.iter().map(|i| world.machines[*i].name.as_str()).collect();
@@ -139,6 +122,7 @@ pub fn test(argv: &[String]) -> Result<i32> {
             .collect();
         while !handles.iter().all(|(_, h)| h.is_finished()) {
             if signal::stopped() {
+                lanes.clear();
                 repo.unpin(&run);
                 stopped(&run);
                 std::process::exit(130);
@@ -162,11 +146,9 @@ pub fn test(argv: &[String]) -> Result<i32> {
     let queue: Mutex<VecDeque<usize>> = Mutex::new((1..=total).collect());
     let results: Mutex<Vec<Shard>> = Mutex::new(Vec::new());
     let started: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let held: Mutex<Vec<(usize, u32, String)>> = Mutex::new(Vec::new());
+    let retained = Mutex::new(BTreeSet::new());
     let lane_errors: Mutex<Vec<String>> = Mutex::new(problems);
     let running = AtomicUsize::new(0);
-    let shard_timeout = a.num::<f64>("timeout")?;
-    let tail = a.num::<usize>("tail")?.unwrap_or(cfg.defaults.tail);
     let view = Arc::new(Mutex::new(View { shards: vec![Line::Waiting; total], setups: Vec::new() }));
     let lane = Lane {
         world: &world,
@@ -183,7 +165,7 @@ pub fn test(argv: &[String]) -> Result<i32> {
         queue: &queue,
         results: &results,
         started: &started,
-        held: &held,
+        retained: &retained,
         view: &view,
     };
     let began = Instant::now();
@@ -192,21 +174,23 @@ pub fn test(argv: &[String]) -> Result<i32> {
         ui::board(move |frame| view.lock().map(|v| v.render(frame, began)).unwrap_or_default())
     };
     std::thread::scope(|s| {
-        for (n, &i) in lanes.iter().enumerate() {
+        for (n, mut place) in lanes.into_iter().enumerate() {
+            let i = place.index;
             let Some(env) = envs.get(&i).cloned() else { continue };
             running.fetch_add(1, Ordering::SeqCst);
             let (lane, running, lane_errors) = (&lane, &running, &lane_errors);
             s.spawn(move || {
-                if let Err(e) = lane.work(i, n + 1, &env) {
+                if let Err(e) = lane.work(&mut place, n + 1, &env) {
                     lane_errors.lock().unwrap().push(format!("{}: {}", lane.world.machines[i].name, e.msg));
                 }
+                drop(place);
                 running.fetch_sub(1, Ordering::SeqCst);
             });
         }
         // Ctrl-C: end every shard that runs or starts, and let the lanes give
         // their trees back on their way out. A lane can only notice between
         // shards, so a second Ctrl-C, or ten seconds, means leave now.
-        let (mut ended, mut stopping) = (0, None::<Instant>);
+        let mut stopping = None::<Instant>;
         while running.load(Ordering::SeqCst) > 0 {
             if signal::stopped() {
                 let since = *stopping.get_or_insert_with(|| {
@@ -217,23 +201,25 @@ pub fn test(argv: &[String]) -> Result<i32> {
                     }
                     Instant::now()
                 });
-                let now_started = started.lock().unwrap().clone();
-                if let Ok(mut hc) = Hc::connect() {
-                    for address in &now_started[ended..] {
-                        let _ = hc.call("terminal.kill", json!({"terminal": address}));
-                    }
-                }
-                ended = now_started.len();
+                // A setup may also own this slot. Match our run/operation
+                // labels before killing anything, even if hc reused an ID.
+                interrupt(&cfg, &run, &operations);
                 if signal::times() > 1 || since.elapsed() > Duration::from_secs(10) {
-                    leave(&world, &started, &held, &repo, &run);
+                    // A forced exit cannot establish that the work stopped.
+                    // Keep the leases and let reconciliation check their owners.
+                    stopped(&run);
+                    std::process::exit(130);
                 }
             }
             std::thread::sleep(Duration::from_millis(100));
         }
     });
     board.close();
-    repo.unpin(&run);
-    for &i in &machines {
+    let retained = retained.into_inner().unwrap();
+    if retained.is_empty() {
+        repo.unpin(&run);
+    }
+    for &i in machines.iter().filter(|i| !retained.contains(i)) {
         if let Some(env) = envs.get(&i) {
             // The run's ref in that mirror (its trees went back already).
             let _ = sync::drop_tree(&mut hc, &world.machines[i], &repo.key, 0, &run, false, env);
@@ -241,7 +227,11 @@ pub fn test(argv: &[String]) -> Result<i32> {
     }
     if signal::stopped() {
         for address in started.lock().unwrap().iter() {
-            let _ = hc.call("terminal.rm", json!({"terminal": address}));
+            if hc.call("terminal.get", json!({"terminal":address})).is_ok_and(|t| {
+                pool::label(&t, RUN) == Some(&run) && crate::capacity::exited(&t)
+            }) {
+                let _ = hc.call("terminal.rm", json!({"terminal":address}));
+            }
         }
         stopped(&run);
         return Ok(130);
@@ -249,7 +239,9 @@ pub fn test(argv: &[String]) -> Result<i32> {
 
     let mut results = results.into_inner().unwrap();
     results.sort_by_key(|r| r.shard);
-    let not_run: Vec<usize> = queue.into_inner().unwrap().into_iter().collect();
+    // Count results, not just what's left in the queue. A lost reply
+    // after a pop must never turn a partial suite green.
+    let not_run: Vec<_> = (1..=total).filter(|n| results.binary_search_by_key(n, |r| r.shard).is_err()).collect();
     let errors = lane_errors.into_inner().unwrap();
     let failed = results.iter().filter(|r| !r.passed).count() + not_run.len();
     if a.flag("json") {
@@ -300,7 +292,7 @@ struct Lane<'a> {
     queue: &'a Mutex<VecDeque<usize>>,
     results: &'a Mutex<Vec<Shard>>,
     started: &'a Mutex<Vec<String>>,
-    held: &'a Mutex<Vec<(usize, u32, String)>>,
+    retained: &'a Mutex<BTreeSet<usize>>,
     view: &'a Arc<Mutex<View>>,
 }
 
@@ -385,7 +377,7 @@ fn report(results: &[Shard], errors: &[String], not_run: &[usize], total: usize,
                 ui::pad(&r.machine, name_w),
                 ui::dim(ui::secs(r.ms)),
                 ui::bad(&r.what),
-                ui::dim(format!("hc read {}", r.address))
+                if r.address.is_empty() { String::new() } else { ui::dim(format!("hc read {}", r.address)) }
             ),
         }
     }
@@ -429,7 +421,8 @@ struct Shard {
 
 impl Lane<'_> {
     /// One tree on machine `i`: prepared once, then shards until none are left.
-    fn work(&self, i: usize, n: usize, env: &Env) -> Result<()> {
+    fn work(&self, place: &mut Slot, n: usize, env: &Env) -> Result<()> {
+        let i = place.index;
         let m = &self.world.machines[i];
         let mut hc = Hc::connect()?;
         let job = format!("{}-lane{n}", self.run);
@@ -437,6 +430,8 @@ impl Lane<'_> {
             job: job.clone(),
             kind: "shard".into(),
             terminal: None,
+            operation: place.operation().map(str::to_owned),
+            parent: place.parent().map(str::to_owned),
             base: self.sha.into(),
             since: now_ms(),
             by: self.world.me.id.clone(),
@@ -447,22 +442,25 @@ impl Lane<'_> {
             return Ok(());
         }
         let slot = sync::take(&mut hc, m, key, &lease)?;
-        self.held.lock().unwrap().push((i, slot, job.clone()));
-        let worked = self.shards(&mut hc, i, n, slot, &job, env);
-        let _ = sync::drop_tree(&mut hc, m, key, slot, &job, false, env);
-        let _ = sync::release(&mut hc, m, key, slot, &job);
+        let worked = self.shards(&mut hc, place, n, slot, &job, env);
+        if place.retain_tree {
+            self.retained.lock().unwrap().insert(i);
+        } else {
+            let _ = sync::drop_tree(&mut hc, m, key, slot, &job, false, env);
+            let _ = sync::release(&mut hc, m, key, slot, &job);
+        }
         worked
     }
 
-    fn shards(&self, hc: &mut Hc, i: usize, n: usize, slot: u32, job: &str, env: &Env) -> Result<()> {
-        let m = &self.world.machines[i];
+    fn shards(&self, hc: &mut Hc, place: &mut Slot, n: usize, slot: u32, job: &str, env: &Env) -> Result<()> {
+        let m = &self.world.machines[place.index];
         let key = &self.repo.key;
         let dir = sync::checkout(hc, m, key, slot, self.sha, None, self.fresh, job, env)?;
         if let Some((cmd, files)) = &self.setup {
             if let Ok(mut v) = self.view.lock() {
                 v.setups.push(m.name.clone());
             }
-            let set = sync::setup(hc, m, key, slot, cmd, files, env);
+            let set = place.setup(hc, m, &sync::Install { key, slot, cmd, files, env });
             if let Ok(mut v) = self.view.lock() {
                 if let Some(at) = v.setups.iter().position(|name| *name == m.name) {
                     v.setups.remove(at);
@@ -497,11 +495,15 @@ impl Lane<'_> {
             if let Some(caller) = hc::caller() {
                 p["caller"] = caller.into();
             }
-            let r = match hc.call("terminal.run", p) {
+            let r = match place.launch(hc, m, p, env, crate::capacity::AfterExit::Hold) {
                 Ok(r) => r,
                 Err(e) => {
-                    self.queue.lock().unwrap().push_back(shard); // another lane may manage
-                    return Err(e.into());
+                    if place.retain_tree {
+                        self.unconfirmed(shard, &m.name, "");
+                    } else {
+                        self.queue.lock().unwrap().push_back(shard);
+                    }
+                    return Err(e);
                 }
             };
             // hc answers with our name for it (`studio/t7`); the lease keeps
@@ -514,7 +516,13 @@ impl Lane<'_> {
                 v.shards[shard - 1] = Line::Running(m.name.clone(), Instant::now());
             }
             let _ = sync::update(hc, m, key, slot, job, |l| l.terminal = Some(there.to_string()));
-            let shard = self.watch(hc, shard, &m.name, &address)?;
+            let shard = match self.watch(hc, place, shard, &address) {
+                Ok(shard) => shard,
+                Err(e) => {
+                    self.unconfirmed(shard, &m.name, &address);
+                    return Err(e.context(&format!("shard {shard} on {} has no confirmed result", m.name)));
+                }
+            };
             if let Ok(mut v) = self.view.lock() {
                 let line = Line::Done { passed: shard.passed, machine: shard.machine.clone(), ms: shard.ms, what: shard.what.clone() };
                 v.shards[shard.shard - 1] = line;
@@ -531,13 +539,24 @@ impl Lane<'_> {
         }
     }
 
+    fn unconfirmed(&self, shard: usize, machine: &str, address: &str) {
+        self.results.lock().unwrap().push(Shard {
+            shard, machine: machine.into(), address: address.into(), passed: false,
+            what: "outcome unconfirmed".into(), ms: 0, tail: String::new(),
+        });
+    }
+
     /// Waits for the shard to exit (ending it at its timeout) and reads how it went.
-    fn watch(&self, hc: &mut Hc, shard: usize, machine: &str, address: &str) -> Result<Shard> {
+    fn watch(&self, hc: &mut Hc, place: &mut Slot, shard: usize, address: &str) -> Result<Shard> {
+        let m = &self.world.machines[place.index];
         let deadline = self.timeout.map(|s| Instant::now() + Duration::from_secs_f64(s));
         let mut timed_out = false;
         loop {
             let left = deadline.map(|d| d.saturating_duration_since(Instant::now()).as_secs_f64());
-            let r = hc.call("terminal.wait", json!({"terminal": address, "timeout": left.unwrap_or(600.0).clamp(1.0, 600.0)}))?;
+            let Ok(r) = hc.call("terminal.wait", json!({"terminal": address, "timeout": left.unwrap_or(600.0).clamp(0.01, 600.0)})) else {
+                hc.reconnect_if_closed()?;
+                break; // terminal.get below can still prove an exit
+            };
             if r["reason"] == "exit" {
                 break;
             }
@@ -556,6 +575,7 @@ impl Lane<'_> {
             }
         }
         let t = hc.call("terminal.get", json!({"terminal": address}))?;
+        place.exited(hc, m, &t)?;
         let code = t["exit_code"].as_i64();
         let passed = code == Some(0) && !timed_out;
         let ms = t["finished_ms"].as_u64().unwrap_or_else(now_ms).saturating_sub(t["created_ms"].as_u64().unwrap_or(0));
@@ -572,7 +592,7 @@ impl Lane<'_> {
                 .map(|r| out::tail(r["text"].as_str().unwrap_or_default(), self.tail))
                 .unwrap_or_default(),
         };
-        Ok(Shard { shard, machine: machine.into(), address: address.into(), passed, what, ms, tail })
+        Ok(Shard { shard, machine: m.name.clone(), address: address.into(), passed, what, ms, tail })
     }
 }
 
@@ -586,7 +606,9 @@ impl Shard {
         ];
         if !self.passed {
             row.push(self.what.clone());
-            row.push(format!("hc read {}", self.address));
+            if !self.address.is_empty() {
+                row.push(format!("hc read {}", self.address));
+            }
         }
         row
     }
@@ -599,21 +621,16 @@ impl Shard {
     }
 }
 
-/// Leaving at once (a second Ctrl-C, or lanes stuck in setup): end every
-/// shard, give the trees back, and go.
-fn leave(world: &World, started: &Mutex<Vec<String>>, held: &Mutex<Vec<(usize, u32, String)>>, repo: &Repo, run: &str) -> ! {
-    if let Ok(mut hc) = Hc::connect() {
-        for address in started.lock().unwrap().iter() {
-            let _ = hc.call("terminal.kill", json!({"terminal": address}));
-            let _ = hc.call("terminal.rm", json!({"terminal": address}));
-        }
-        for (i, slot, job) in held.lock().unwrap().iter() {
-            let _ = sync::release(&mut hc, &world.machines[*i], &repo.key, *slot, job);
+fn interrupt(cfg: &config::Config, run: &str, operations: &BTreeSet<String>) {
+    let Ok(mut hc) = Hc::connect_until(&crate::readiness::deadline()) else { return };
+    let Ok(world) = World::discover(&mut hc, cfg) else { return };
+    for t in world.terminals.iter().filter(|t| pool::is_live(t)) {
+        if pool::label(t, RUN) == Some(run) || pool::label(t, pool::OPERATION).is_some_and(|id| operations.contains(id)) {
+            if let Some(address) = t["address"].as_str() {
+                let _ = hc.call("terminal.kill", json!({"terminal":address}));
+            }
         }
     }
-    repo.unpin(run);
-    stopped(run);
-    std::process::exit(130);
 }
 
 /// The last word after a Ctrl-C. Spinners and boards stop first, and the
@@ -658,18 +675,8 @@ fn setup_for(cfg: &config::Config, repo: &Repo, sha: &str) -> Option<(String, Ve
     }
 }
 
-fn base36(mut n: u64) -> String {
-    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    let mut s = Vec::new();
-    loop {
-        s.push(digits[(n % 36) as usize]);
-        n /= 36;
-        if n == 0 {
-            break;
-        }
-    }
-    s.reverse();
-    String::from_utf8(s).expect("ascii")
+fn run_id() -> Result<String> {
+    Ok(format!("test-{}", &crate::context::new_id()?[..10]))
 }
 
 #[cfg(test)]
@@ -688,8 +695,9 @@ mod tests {
 
     #[test]
     fn run_ids_are_short() {
-        assert_eq!(base36(0), "0");
-        assert_eq!(base36(35), "z");
-        assert!(base36(60_466_175).len() <= 5);
+        let run = run_id().unwrap();
+        assert_ne!(run, run_id().unwrap());
+        assert!(run.strip_prefix("test-").unwrap().bytes().all(|b| b.is_ascii_alphanumeric()));
+        assert!(format!("{run}-lane{}", u32::MAX).len() <= 32);
     }
 }
