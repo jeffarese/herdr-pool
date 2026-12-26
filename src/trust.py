@@ -5,6 +5,7 @@ settings on stdin or stdout. Match the native helper's exit codes and lock.
 """
 import fcntl
 from decimal import Decimal
+import errno
 import json
 import os
 import stat
@@ -19,16 +20,48 @@ def unique(pairs):
     return obj
 
 
+def plain_access(fd):
+    # Match the native helper. An ACL can override even 0600 mode bits.
+    if sys.platform == "linux":
+        try:
+            return not os.listxattr(fd)
+        except (AttributeError, OSError, TypeError, NotImplementedError):
+            return False
+    if sys.platform != "darwin":
+        return False
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.acl_get_fd.argtypes = [ctypes.c_int]
+        libc.acl_get_fd.restype = ctypes.c_void_p
+        libc.acl_free.argtypes = [ctypes.c_void_p]
+        ctypes.set_errno(0)
+        acl = libc.acl_get_fd(fd)
+        if not acl:
+            return ctypes.get_errno() == errno.ENOENT
+        libc.acl_free(acl)
+    except (ImportError, AttributeError, OSError):
+        pass
+    return False
+
+
+def access(fd):
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError
+    owners = (info.st_uid, info.st_gid) if plain_access(fd) else None
+    return info, owners
+
+
 def read(path):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as f:
-        info = os.fstat(f.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise OSError
-        return (info.st_dev, info.st_ino, info.st_mode), f.read()
+        info, owners = access(f.fileno())
+        return (info.st_dev, info.st_ino, info.st_mode, owners), f.read()
 
 
 def update():
-    directory = os.path.realpath(os.environ.get("CLAUDE_CONFIG_DIR") or os.environ["HOME"])
+    selected = os.environ.get("CLAUDE_CONFIG_DIR") or os.environ["HOME"]
+    directory = os.path.realpath(selected)
     path = os.path.join(directory, ".claude.json")
     mirror = os.getcwd()
     identity, original = read(path)
@@ -51,7 +84,8 @@ def update():
         return 34
     project["hasTrustDialogAccepted"] = True
     changed = json.dumps(settings, indent=2, allow_nan=False).encode("ascii")
-    if not identity[2] & 0o222:
+    _, _, mode, owners = identity
+    if owners is None or not mode & 0o222:
         return 35
     lock = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -59,15 +93,25 @@ def update():
         fd, temp = tempfile.mkstemp(dir=directory, prefix=".herdr-pool-")
         try:
             with os.fdopen(fd, "wb") as out:
+                # Check for inherited grants and a different default group
+                # before the empty file receives any settings.
+                new, new_owners = access(fd)
+                if new.st_mode & 0o077 or new_owners != owners:
+                    return 35
                 out.write(changed)
                 out.flush()
-                os.fchmod(fd, stat.S_IMODE(identity[2]))
                 os.fsync(fd)
-            os.close(os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK))
-            if read(path) != (identity, original):
-                return 35
-            os.replace(temp, path)
-            temp = None
+                os.close(os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK))
+                if read(path) != (identity, original):
+                    return 35
+                os.fchmod(fd, stat.S_IMODE(mode))
+                new, new_owners = access(fd)
+                if new.st_mode != mode or new_owners != owners or not os.path.samestat(new, os.lstat(temp)):
+                    return 35
+                if os.path.realpath(selected) != directory or not os.path.samestat(os.fstat(lock), os.stat(selected)):
+                    return 35
+                os.replace(temp, path)
+                temp = None
         finally:
             if temp is not None:
                 os.unlink(temp)

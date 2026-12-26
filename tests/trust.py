@@ -5,6 +5,7 @@ Real scratch hc connections, fake Claude, no SSH. Inspect requests AND
 replies, including the bytes inside machine.exec's base64 fields.
 """
 import base64
+from contextlib import contextmanager
 import fcntl
 import importlib.util
 import json
@@ -141,6 +142,32 @@ def fallback_race(root):
         assert fallback.update() == 34 and path.read_text() == exact
     print("ok  concurrent edit and high-precision settings survive the Python writer", flush=True)
 
+    # The selected profile can itself be a link. Switch it atomically
+    # after reading A, leaving A's file and original inode unchanged.
+    other = root / "second"
+    other.mkdir()
+    selected = root / "selected"
+    selected.symlink_to(home)
+    replacement = root / "next"
+    replacement.symlink_to(other)
+    path.write_text(json.dumps(SETTINGS))
+    second = other / ".claude.json"
+    second.write_text(changed)
+    before = [(p.stat().st_ino, p.read_bytes()) for p in (path, second)]
+
+    def switch_after_read(file):
+        record = read(file)
+        if replacement.is_symlink():
+            replacement.replace(selected)
+        return record
+
+    with patch.dict(os.environ, HOME=str(home), CLAUDE_CONFIG_DIR=str(selected)), patch.object(fallback, "read", switch_after_read):
+        assert fallback.update() == 35
+        assert selected.resolve() == other.resolve()
+        assert [(p.stat().st_ino, p.read_bytes()) for p in (path, second)] == before
+        assert list(home.iterdir()) == [path] and list(other.iterdir()) == [second]
+    print("ok  changing the selected profile never writes to the stale or new target", flush=True)
+
 
 def exercise(lab):
     env = setup(lab)
@@ -209,12 +236,84 @@ def exercise(lab):
         assert alternate.read_text() == '{"projects":["PRIVATE_TRUST_DATA"]}'
         assert list(alternate.parent.iterdir()) == [alternate]
 
+    def permissions():
+        alternate.write_text(json.dumps(SETTINGS))
+        profile = alternate.parent
+
+        def snapshot():
+            info = alternate.stat()
+            return info.st_ino, info.st_uid, info.st_gid, info.st_mode, alternate.read_bytes()
+
+        def refuses():
+            before = snapshot()
+            run(35, "work", "could not be updated safely")
+            assert snapshot() == before and list(profile.iterdir()) == [alternate]
+
+        # A new file normally belongs to the parent's group. No settings
+        # may be written with access for that group instead of the original.
+        default_group = alternate.stat().st_gid
+        other = next((g for g in os.getgroups() if g != default_group), None)
+        if other is not None:
+            alternate.chmod(0o640)
+            os.chown(alternate, -1, other)
+            refuses()
+            # The scratch directory's default group needn't be one we can
+            # assign ourselves. Start the next case with a fresh file.
+            alternate.unlink()
+            alternate.write_text(json.dumps(SETTINGS))
+        if sys.platform != "darwin":
+            return
+
+        @contextmanager
+        def refusal_with_acl(where, entry):
+            sp.run(["/bin/chmod", "+a", entry, where], check=True)
+            try:
+                before = sp.check_output(["/bin/ls", "-lde", where]).splitlines()[1:]
+                assert before
+                refuses()
+                assert sp.check_output(["/bin/ls", "-lde", where]).splitlines()[1:] == before
+                yield
+            finally:
+                sp.run(["/bin/chmod", "-N", where], check=True)
+
+        alternate.chmod(0o644)
+        with refusal_with_acl(alternate, "user:nobody deny read"):
+            # A folder already approved by Claude needs no write and no
+            # manual prompt, even on a protected profile.
+            settings = json.loads(alternate.read_text())
+            settings["projects"][str(mirror)] = {"hasTrustDialogAccepted": True}
+            alternate.write_text(json.dumps(settings))
+            accepted = snapshot()
+            run(31, "work")
+            assert snapshot() == accepted
+            alternate.write_text(json.dumps(SETTINGS))
+
+        alternate.chmod(0o600)
+        with refusal_with_acl(profile, "user:nobody allow read,file_inherit"):
+            # Retain rejected replacements just for this check. Even
+            # transient access to the settings would be a leak.
+            deny = "everyone deny delete,file_inherit,only_inherit"
+            sp.run(["/bin/chmod", "+a", deny, profile], check=True)
+            try:
+                original = snapshot()
+                run(35, "work", "could not be updated safely")
+                held = list(profile.glob(".herdr-pool-*"))
+                assert held and all(p.stat().st_size == 0 for p in held)
+                assert snapshot() == original
+            finally:
+                for path in profile.glob(".herdr-pool-*"):
+                    sp.run(["/bin/chmod", "-N", path], check=True)
+                    path.unlink()
+
     refusal_checks()
+    permissions()
     # A worker with hc alone, and one with an older herdr-pool.
     pool = home / "bin/herdr-pool"
     pool.unlink()
     refusal_checks()
+    permissions()
     print("ok  both writers respect locks, read-only files and unexpected project data", flush=True)
+    print("ok  both writers refuse access changes and report only the manual remedy", flush=True)
     alternate.write_text(json.dumps(SETTINGS))
     alternate.chmod(0o640)
     run(30, "work")
