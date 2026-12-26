@@ -67,6 +67,11 @@ impl Args {
         self.values.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
 
+    /// Keep a comma-separated group attached to its own host.
+    pub fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.values.iter().filter(move |(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
     /// Every value given, commas splitting too: `--on a,b --on c`.
     pub fn list(&self, name: &str) -> Vec<String> {
         let all = self.values.iter().filter(|(n, _)| n == name);
