@@ -7,6 +7,7 @@ use crate::error::{Error, Result};
 use crate::hc::{self, Env, Hc};
 use crate::out::{self, plural};
 use crate::pool::{self, Kind, Machine, World, JOB};
+use crate::readiness::{self, AgentState};
 use crate::ui::{self, Tone};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -362,6 +363,7 @@ pub struct Health {
     pub tools: Vec<(String, String)>,
     pub has_identity: bool,
     pub hosts_agents: bool,
+    readiness: Option<readiness::Report>,
     pub disk_gb: Option<u64>,
     /// `uname -s` there: `Darwin`, `Linux`.
     pub os: String,
@@ -378,7 +380,7 @@ impl Health {
 }
 
 fn parse_health(text: &str) -> Health {
-    let mut h = Health { tools: Vec::new(), has_identity: false, hosts_agents: true, disk_gb: None, os: String::new() };
+    let mut h = Health { tools: Vec::new(), has_identity: false, hosts_agents: true, readiness: None, disk_gb: None, os: String::new() };
     for line in text.lines() {
         let Some((k, v)) = line.split_once('\t') else { continue };
         match k {
@@ -395,6 +397,17 @@ fn parse_health(text: &str) -> Health {
 /// Every machine in `ms` checked at once (`refresh`: its login PATH asked
 /// again first).
 pub fn health_of<'m>(ms: &[&'m Machine], cfg: &Config, refresh: bool) -> Vec<(&'m Machine, Result<Health>)> {
+    check_health(ms, cfg, refresh, None)
+}
+
+/// Doctor checks each host's installed agents while its connection is open.
+/// One stalled diagnostic must not use up another computer's login budget.
+fn check_health<'m>(
+    ms: &[&'m Machine],
+    cfg: &Config,
+    refresh: bool,
+    doctor: Option<&readiness::Deadline>,
+) -> Vec<(&'m Machine, Result<Health>)> {
     let mut programs = vec!["git".to_string()];
     programs.extend(cfg.defaults.agents.iter().cloned());
     std::thread::scope(|s| {
@@ -403,22 +416,37 @@ pub fn health_of<'m>(ms: &[&'m Machine], cfg: &Config, refresh: bool) -> Vec<(&'
             .map(|m| {
                 let programs = &programs;
                 (*m, s.spawn(move || -> Result<Health> {
-                    let mut hc = Hc::connect()?;
+                    let mut hc = match doctor {
+                        Some(limit) => Hc::connect_until(limit)?,
+                        None => Hc::connect()?,
+                    };
                     if refresh && m.on.is_some() {
                         pool::capture_path(&mut hc, m);
                     }
                     let env = pool::env_for(&mut hc, m);
                     let roles = crate::policy::Snapshot::read(&mut hc, m)?;
                     let hosts_agents = roles.policy().is_none_or(|p| !p.agents.is_empty());
-                    let args: Vec<&str> = programs.iter().map(String::as_str)
-                        .filter(|&p| p == "git" || hosts_agents).collect();
-                    let o = hc.sh(m.on.as_deref(), CHECK, &args, &env, 60.0)
+                    let args: Vec<&str> = programs.iter().map(String::as_str).filter(|&p| {
+                        p == "git" || match (doctor, roles.policy()) {
+                            (Some(_), Some(policy)) => policy.agents.contains(readiness::basename(p)),
+                            _ => hosts_agents,
+                        }
+                    }).collect();
+                    let timeout = doctor.map_or(60.0, |d| d.remaining().as_secs_f64());
+                    let o = hc.sh(m.on.as_deref(), CHECK, &args, &env, timeout)
                         .map_err(|_| Error::new("couldn't run the machine check"))?;
                     if !o.ok() || o.truncated {
                         fail!("machine check failed");
                     }
                     let mut health = parse_health(&o.text());
                     health.hosts_agents = hosts_agents;
+                    if let Some(limit) = doctor.filter(|_| hosts_agents) {
+                        let agents = health.agents().into_iter().map(|(name, _)| name).collect();
+                        let request = readiness::Request { agents, ..Default::default() };
+                        if !request.agents.is_empty() {
+                            health.readiness = readiness::fresh(&mut hc, m, &request, &env, limit).ok();
+                        }
+                    }
                     Ok(health)
                 }))
             })
@@ -453,6 +481,21 @@ struct Finding {
     fix: Option<String>,
 }
 
+/// Keep an agent's version and readiness together when a summary wraps.
+fn doctor_lines(summary: &str, room: usize) -> Vec<String> {
+    let sep = format!(" {} ", ui::sep());
+    let mut lines: Vec<String> = Vec::new();
+    for part in summary.split(&sep) {
+        if let Some(line) = lines.last_mut().filter(|l| ui::width(l) + ui::width(&sep) + ui::width(part) <= room) {
+            line.push_str(&sep);
+            line.push_str(part);
+        } else {
+            lines.extend(ui::wrap(part, room));
+        }
+    }
+    lines
+}
+
 pub fn doctor(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["refresh", "fix", "yes"], &["on", "needs"], false)?;
     if a.flag("help") {
@@ -478,12 +521,13 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
     let wanted = wanted(&world, &a)?;
     let reachable: Vec<&Machine> = wanted.iter().copied().filter(|m| m.reachable()).collect();
     let s = ui::spin(format!("Checking {}", plural(wanted.len(), "machine")));
-    let reports = health_of(&reachable, &cfg, a.flag("refresh"));
+    let reports = check_health(&reachable, &cfg, a.flag("refresh"), Some(&readiness::deadline()));
     s.clear();
     let skills = installed_skills();
     let stale_skill = skills.iter().any(|p| std::fs::read_to_string(p).is_ok_and(|s| s != SKILL));
     // Findings per machine, in the pool's order, then this machine's own.
     let mut found: Vec<(String, Vec<Finding>, String)> = Vec::new();
+    let mut agent_issues = 0;
     for m in &wanted {
         let mut f = Vec::new();
         if !m.reachable() {
@@ -512,7 +556,24 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
         if let Some(gb) = h.disk_gb {
             parts.push(format!("{gb} GB free"));
         }
-        parts.extend(h.agents().iter().map(|(t, v)| format!("{t} {v}")));
+        for (t, v) in h.agents() {
+            let state = h.readiness.as_ref().map_or(AgentState::Unavailable, |r| r.agent(&t));
+            parts.push(format!("{t} {v} ({})", state.label()));
+            let sign_in = "sign in on that computer, then run herdr-pool doctor --refresh";
+            let (what, fix) = match state {
+                AgentState::SignedOut => (format!("{t} is signed out"), sign_in),
+                AgentState::Expired => (format!("the {t} session expired"), sign_in),
+                AgentState::Unverified if readiness::has_login_check(&t) => {
+                    (format!("couldn't verify the {t} login"), "check that agent's login on that computer")
+                }
+                AgentState::Missing | AgentState::Unavailable => {
+                    (format!("couldn't check {t}"), "check its login PATH and run herdr-pool doctor --refresh")
+                }
+                _ => continue,
+            };
+            agent_issues += 1;
+            f.push(Finding { tone: Tone::Warn, what, fix: Some(fix.into()) });
+        }
         let summary = parts.join(&format!(" {} ", ui::sep()));
         if !h.has_git() {
             f.push(Finding { tone: Tone::Bad, what: "git is missing (or not on its login PATH)".into(), fix: Some("install git there".into()) });
@@ -597,9 +658,12 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
     println!();
     for (name, f, summary) in &found {
         let head = format!("  {} {}  ", mark(worst(f)), ui::pad(&ui::bold(name), name_w));
-        let summary = ui::fit(summary, cols.saturating_sub(ui::width(&head) + 1));
-        let summary = if reports.iter().any(|(m, r)| m.name == *name && r.is_ok()) { ui::dim(summary) } else { ui::bad(summary) };
-        println!("{head}{summary}");
+        let indent = " ".repeat(ui::width(&head));
+        let checked = reports.iter().any(|(m, r)| m.name == *name && r.is_ok());
+        for (i, line) in doctor_lines(summary, cols.saturating_sub(indent.len() + 1).max(12)).iter().enumerate() {
+            let lead = if i == 0 { &head } else { &indent };
+            println!("{lead}{}", if checked { ui::dim(line) } else { ui::bad(line) });
+        }
         f.iter().for_each(show);
     }
     // This machine's own part: the skill, the config.
@@ -613,12 +677,12 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
     local.iter().for_each(show);
     println!();
     match problems {
-        0 => println!("  {} {}", ui::good(g.ok), ui::good("All good: every machine is ready for agents and tests")),
+        0 => println!("  {} {}", ui::good(g.ok), ui::good("All checks passed")),
         n => println!(
             "  {} {}  {}",
             ui::bad(g.bad),
             ui::bad(plural(n, "problem")),
-            ui::dim(if a.flag("fix") { "the rest needs you (see above)" } else { "herdr-pool doctor --fix puts right what it can" })
+            ui::dim(if n == agent_issues || a.flag("fix") { "follow the steps above" } else { "herdr-pool doctor --fix puts right what it can" })
         ),
     }
     println!();
@@ -856,6 +920,13 @@ pub fn skill(argv: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_doctor_keeps_each_agent_with_its_readiness() {
+        let summary = format!("claude 1.2 (signed in) {} gemini 2.3 (unverified)", ui::sep());
+        assert_eq!(doctor_lines(&summary, 35), ["claude 1.2 (signed in)", "gemini 2.3 (unverified)"]);
+        assert_eq!(doctor_lines(&summary, 80), [summary]);
+    }
 
     #[test]
     fn versions_come_out_of_version_lines() {

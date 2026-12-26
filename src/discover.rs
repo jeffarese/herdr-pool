@@ -665,11 +665,12 @@ mod tests {
     fn this_machine_answers_the_probe() {
         let p = here();
         assert_eq!(p.os, if cfg!(target_os = "macos") { "Darwin" } else { "Linux" });
-        assert!(p.cpus > 0 && p.mem_gb > 0.0, "{p:?}");
-        assert!(!p.name.is_empty() && !p.arch.is_empty(), "{p:?}");
+        assert!(p.cpus > 0 && p.mem_gb > 0.0, "cpus={}, mem_gb={}", p.cpus, p.mem_gb);
+        assert!(!p.name.is_empty(), "missing machine name");
+        assert!(!p.arch.is_empty(), "missing architecture");
         // CI says whether a job runs under WSL.
         if let Ok(want) = std::env::var("HERDR_POOL_TEST_EXPECT_WSL") {
-            assert_eq!(p.wsl, want == "1", "{p:?}");
+            assert_eq!(p.wsl, want == "1");
             let os = if cfg!(target_os = "macos") { "macOS" } else if p.wsl { "WSL" } else { "Linux" };
             assert!(p.summary().starts_with(os), "{}", p.summary());
         }
