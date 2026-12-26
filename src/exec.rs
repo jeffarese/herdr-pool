@@ -1,0 +1,658 @@
+//! A foreground build or test. The agent stays on its signed-in host. A
+//! worker needs only hc, Git and the project's tools. No agent environment
+//! or credentials travel with the snapshot.
+
+use crate::args;
+use crate::config::{self, Config};
+use crate::error::{Error, Result};
+use crate::git::{self, Repo};
+use crate::hc::{self, Env, Hc};
+use crate::pool::{self, Kind, Machine, World, BASE, JOB, KIND, TREE};
+use crate::sync::{self, Lease, Outcome, Then};
+use crate::{out, signal, ui};
+use serde_json::json;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+const HELP: &str = "herdr-pool exec [--needs TAG] [--no-setup] -- <program> [args...]
+herdr-pool exec --check [--needs TAG]
+
+Run a build or test in the foreground on a compatible worker with room.
+Use this computer when no worker fits and local jobs are allowed.
+
+  --needs TAG    require a machine tag (repeatable)
+  --no-setup     skip the repository's dependency install
+  --check        print a suitable worker, or exit nonzero if none fits
+
+The worker sees this Git checkout, including uncommitted and untracked
+files, from the same relative directory. Ignored caches stay there.
+Output and exit status come back here. Changed files return unstaged.
+If you edited the same file, your version stays and a branch holds the
+worker's version. Use non-interactive commands that need no login or stdin.
+
+  herdr-pool exec -- cargo test --locked
+  herdr-pool exec --needs big -- npm run build";
+
+const ACTIVE: &str = "HERDR_POOL_EXEC_ACTIVE";
+const AGENT_SETUP: &str = "HERDR_POOL_AGENT_SETUP";
+
+/// `dir` is checkout's canonical path *there*. The receiving agent
+/// checks it again: the agent might have moved into a different repository.
+pub fn agent_env(env: &mut Env, repo: &Repo, dir: &str) {
+    // A Git URL's query or fragment is not a project name. It can contain
+    // private settings even when its host and user have been stripped.
+    let names: Vec<_> = repo.names.iter().filter(|n| !n.contains(['?', '#']) && !n.contains("://")).collect();
+    env.insert("HERDR_POOL_REPO".into(), json!([dir, repo.key, names]).to_string());
+}
+
+/// Launch-side companion to agent_env. True defers setup to the first
+/// exec, false carries an explicit run --no-setup. Absence is standalone.
+#[allow(dead_code)] // called by the agent launch integration
+pub fn agent_setup(env: &mut Env, job: &str, enabled: bool) {
+    env.insert(AGENT_SETUP.into(), json!([job, enabled]).to_string());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Setup {
+    Normal,
+    Deferred,
+    Skip,
+}
+
+/// Hints alone cannot opt a local directory into an install. Require a live
+/// agent in this checkout, on this core, holding this exact lease. A child
+/// repo or a different terminal that inherited the hints is independent.
+fn bound_setup(hc: &mut Hc, world: &World, repo: &mut Repo) -> Option<Setup> {
+    let hint = std::env::var("HERDR_POOL_REPO").ok()?;
+    let caller = hc::caller()?;
+    let (_, slot) = repo.pool_slot()?;
+    let t = world.terminals.iter().find(|t| t["address"] == caller && pool::is_live(t))?;
+    let job = pool::label(t, JOB)?;
+    if pool::label(t, KIND)? != "agent" || pool::label(t, TREE)? != format!("{}/{slot}", repo.key) {
+        return None;
+    }
+    let m = &world.machines[world.find(pool::LOCAL).ok()?];
+    let (doc, _) = sync::leases(hc, m).ok()?;
+    let lease = doc.held(&repo.key, slot)?;
+    if lease.job != job
+        || lease.kind != "agent"
+        || pool::label(t, BASE)? != lease.base
+        || lease.terminal.as_ref().is_some_and(|id| id != &caller)
+        || !repo.inherit(&hint)
+    {
+        return None;
+    }
+    let (owner, install) = serde_json::from_str::<(String, bool)>(&std::env::var(AGENT_SETUP).ok()?).ok()?;
+    (owner == job).then_some(if install { Setup::Deferred } else { Setup::Skip })
+}
+
+pub fn exec(argv: &[String]) -> Result<i32> {
+    let a = args::parse(argv, &["check", "no-setup"], &["needs"], true)?;
+    let check = a.flag("check");
+    if a.flag("help") || a.rest.is_empty() != check {
+        println!("{HELP}");
+        return Ok(if a.flag("help") { 0 } else { 2 });
+    }
+    // A build script may itself use exec. It already has a slot and tree.
+    if std::env::var(ACTIVE).as_deref() == Ok("1") {
+        if check {
+            fail!("already running inside an exec command");
+        }
+        return local(&a.rest);
+    }
+    let needs = a.list("needs");
+    if check {
+        // This is on the launch path of an agent. Bound discovery too, not
+        // just the individual machine.exec probes. No job or lease exists
+        // here; exiting closes the hc lines and cancels outstanding probes.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(choose(&needs, true).map(|p| p.world.machines[p.i].name.clone()));
+        });
+        let name = rx.recv_timeout(Duration::from_secs(5)).map_err(|_| Error::new("worker check timed out"))??;
+        println!("{name}");
+        return Ok(0);
+    }
+    let Choice { cfg, mut hc, world, i, fallback } = choose(&needs, false)?;
+    let cwd = std::env::current_dir()?;
+    let mut repo = Repo::find(&cwd);
+    let mut setup = repo.as_mut().and_then(|r| bound_setup(&mut hc, &world, r)).unwrap_or(Setup::Normal);
+    if a.flag("no-setup") {
+        setup = Setup::Skip;
+    }
+    let m = &world.machines[i];
+    if m.on.is_none() {
+        drop(hc);
+        return run_here(&a.rest, &cfg, repo.as_ref(), setup);
+    }
+    let mut repo = repo.ok_or("a worker needs a Git checkout")?;
+    let relative = cwd.strip_prefix(&repo.root).ok().and_then(|p| p.to_str()).ok_or("cannot map this directory to a worker")?;
+    // A pool mirror may point to a local path. Even a normal origin may
+    // carry credentials. Send only a Git bundle, never the origin URL.
+    repo.origin = None;
+    signal::install();
+    let started = Instant::now();
+    let snap = repo.snapshot(false)?;
+    let job = job_id()?;
+    let mut env = pool::env_for(&mut hc, m);
+    env.insert(ACTIVE.into(), "1".into());
+    let mut run = Run {
+        m,
+        repo: &repo,
+        env,
+        lease: Lease {
+            job,
+            kind: Kind::Job.label().into(),
+            terminal: None,
+            base: snap.sha.clone(),
+            since: crate::state::now_ms(),
+            by: world.me.id.clone(),
+            pulled: None,
+        },
+        slot: 0,
+    };
+    let prepare = run.begin(&mut hc, (setup != Setup::Skip).then_some(&cfg));
+    let paths = match prepare {
+        Ok(paths) => paths,
+        Err(_) if signal::stopped() => return Ok(130),
+        Err(e) if fallback => {
+            eprintln!("herdr-pool: {} could not prepare the checkout ({e}). Running locally.", m.name);
+            drop(hc);
+            signal::guard();
+            return run_here(&a.rest, &cfg, Some(&repo), setup);
+        }
+        Err(e) => return Err(e.context(&format!("preparing {}", m.name))),
+    };
+    if ui::live() {
+        let dirty = if snap.dirty { " with current edits" } else { "" };
+        ui::step(
+            ui::Tone::Accent,
+            &format!("Running on {}  {}", ui::bold(&m.name), ui::dim(format!("{}{}", out::short(&snap.sha), dirty))),
+            &[],
+        );
+    }
+    let result = run.start(&mut hc, paths, relative, &a.rest);
+    if signal::stopped() {
+        if let Err(e) = result {
+            eprintln!("herdr-pool: {e}");
+        }
+        eprintln!("herdr-pool: interrupted on {}", m.name);
+        return Ok(130);
+    }
+    let code = result?;
+    if ui::live() {
+        let elapsed = out::span(started.elapsed().as_millis() as u64);
+        let status = if code == 0 { ui::good("Finished") } else { ui::bad(format!("Exit {code}")) };
+        eprintln!("{status} on {}  {}", ui::bold(&m.name), ui::dim(elapsed));
+    }
+    Ok(code)
+}
+
+fn run_here(argv: &[String], cfg: &Config, repo: Option<&Repo>, setup: Setup) -> Result<i32> {
+    if ui::live() {
+        ui::step(ui::Tone::Accent, "Running locally", &[]);
+    }
+    if let Some(repo) = repo.filter(|_| setup == Setup::Deferred) {
+        let (root, slot) = repo.pool_slot().ok_or("the deferred checkout changed")?;
+        let root = root.to_str().ok_or("invalid checkout path")?;
+        // Two builds in the agent's own tree share its warm marker. Serialize
+        // the check and install only, never the builds that follow.
+        let lock = std::fs::File::open(&repo.root)?;
+        // SAFETY: lock owns this descriptor until the end of the block.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let snap = repo.snapshot(false)?;
+        if let Some(script) = sync::exec_setup(root, repo, slot, &snap.sha, cfg) {
+            install_here(&script)?;
+        }
+    }
+    local(argv)
+}
+
+/// Hold the directory lock until the installer has actually stopped. A
+/// signal directed at just the pool process must also stop its subprocesses.
+fn install_here(script: &str) -> Result<()> {
+    signal::install();
+    let mut child = Command::new("sh")
+        .args(["-c", script, "herdr-pool"])
+        .env(ACTIVE, "1")
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    let status = loop {
+        if signal::stopped() {
+            // SAFETY: this unreaped child leads a new process group of its
+            // own. No unrelated process can have reused its PID.
+            unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
+            child.wait()?;
+            return Err(Error::cancelled());
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    signal::guard();
+    if signal::stopped() {
+        return Err(Error::cancelled());
+    }
+    if !status.success() {
+        fail!("local setup failed");
+    }
+    Ok(())
+}
+
+fn local(argv: &[String]) -> Result<i32> {
+    // Keep cwd, stdio, the caller's environment and ordinary signal handling.
+    let e = Command::new(&argv[0]).args(&argv[1..]).env(ACTIVE, "1").exec();
+    Err(Error { code: if e.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 }, msg: format!("{}: {e}", argv[0]) })
+}
+
+struct Choice {
+    cfg: Config,
+    hc: Hc,
+    world: World,
+    i: usize,
+    fallback: bool,
+}
+
+fn choose(needs: &[String], check: bool) -> Result<Choice> {
+    let cfg = config::load()?;
+    let cwd = std::env::current_dir()?;
+    let can_ship = git::git(&cwd, &["rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"]).is_ok();
+    let mut hc = Hc::connect()?;
+    let mut world = World::discover(&mut hc, &cfg)?;
+    let here = world.find(pool::LOCAL)?;
+    let fallback = room(&world.machines[here], &cfg, needs);
+    let i = place(&mut world, &cfg, needs, can_ship, check)?;
+    Ok(Choice { cfg, hc, world, i, fallback })
+}
+
+fn room(m: &Machine, cfg: &Config, needs: &[String]) -> bool {
+    m.eligible(needs) && m.used(Kind::Job) < m.cap(Kind::Job, &cfg.defaults)
+}
+
+/// Keep the scheduler's ranking within the workers. Reserve local as a
+/// fallback, subject to the same tags, exclusions and job limit.
+fn place(world: &mut World, cfg: &Config, needs: &[String], git: bool, check: bool) -> Result<usize> {
+    let platform = Command::new("uname").arg("-sm").output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
+    let worker = |m: &Machine| git && m.on.is_some() && room(m, cfg, needs) && platform.is_some();
+    let checks = std::thread::scope(|s| {
+        let handles: Vec<_> = world
+            .machines
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| worker(m))
+            .map(|(i, m)| {
+                let on = m.on.clone();
+                (
+                    i,
+                    s.spawn(move || {
+                        let mut hc = Hc::connect().ok()?;
+                        let out = hc.exec(on.as_deref(), &["uname".into(), "-sm".into()], None, &Env::new(), None, 3.0).ok()?;
+                        out.ok().then_some(out.stdout)
+                    }),
+                )
+            })
+            .collect();
+        world.probe(worker);
+        handles.into_iter().map(|(i, h)| (i, h.join().ok().flatten())).collect::<Vec<_>>()
+    });
+    let mut reasons = Vec::new();
+    for (i, found) in checks {
+        let m = &mut world.machines[i];
+        if found != platform || m.load.is_none() {
+            let why = if found.is_some() && found != platform { "different OS or architecture" } else { "probe failed" };
+            reasons.push(format!("{} {why}", m.name));
+            m.conf.disabled = true;
+        }
+    }
+    let local = world.find(pool::LOCAL)?;
+    let available = world.machines.iter().any(worker);
+    if !available {
+        for m in world.machines.iter_mut().filter(|m| m.on.is_some()) {
+            if room(m, cfg, needs) {
+                m.conf.disabled = true;
+            }
+        }
+        if !git {
+            reasons.push("a worker needs a Git checkout with at least one commit".into());
+        } else if platform.is_none() {
+            reasons.push("could not identify the local OS and architecture".into());
+        }
+    }
+    if check && !available {
+        let detail = if reasons.is_empty() { String::new() } else { format!(" ({})", reasons.join(", ")) };
+        fail!("no compatible worker has room{detail}");
+    }
+    if available {
+        world.machines[local].conf.disabled = true;
+    }
+    if let Some(i) = world.spread(Kind::Job, needs, 1, &cfg.defaults).first() {
+        return Ok(*i);
+    }
+    world.pick(Kind::Job, needs, &cfg.defaults).map_err(|why| if reasons.is_empty() { why } else { why.context(&reasons.join(", ")) })
+}
+
+/// Cross-core job names must also be safe Git ref and file components.
+fn job_id() -> Result<String> {
+    let mut bytes = [0; 10];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("exec-{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+}
+
+struct Run<'a> {
+    m: &'a Machine,
+    repo: &'a Repo,
+    env: Env,
+    lease: Lease,
+    slot: u32,
+}
+
+// Keep setup under the same supervisor. Redirect before it starts so a
+// failed setup is also visible. The final exec preserves signals and argv.
+const LAUNCH: &str = r#"set -e
+logs=$1 dir=$2
+shift 2
+exec </dev/null >"$logs/out" 2>"$logs/err"
+setup=${HERDR_POOL_EXEC_SETUP:-}
+unset HERDR_POOL_EXEC_SETUP
+if [ -n "$setup" ]; then
+  sh -c "$setup" herdr-pool >"$logs/setup" || { echo 'herdr-pool: setup failed' >&2; exit 1; }
+fi
+# Git omits empty directories and directories containing only ignored files.
+[ -d "$dir" ] || mkdir -p "$dir"
+cd "$dir"
+exec "$@"
+"#;
+
+impl Run<'_> {
+    /// Only this phase may fall back to local: neither setup nor the user's
+    /// command has been submitted to the worker yet.
+    fn begin(&mut self, hc: &mut Hc, setup: Option<&Config>) -> Result<(String, String)> {
+        let job = &self.lease.job;
+        self.repo.pin(job, &self.lease.base)?;
+        self.slot = sync::take(hc, self.m, &self.repo.key, &self.lease).inspect_err(|_| self.repo.unpin(job))?;
+        self.prepare(hc, setup).inspect_err(|_| {
+            if let Err(e) = self.release(hc) {
+                self.repo.unpin(&self.lease.job);
+                eprintln!("herdr-pool: couldn't release {} on {} ({e}). Check herdr-pool ls --all", self.lease.job, self.m.name);
+            }
+        })
+    }
+
+    fn start(&mut self, hc: &mut Hc, (dir, logs): (String, String), relative: &str, argv: &[String]) -> Result<i32> {
+        if signal::stopped() {
+            self.release(hc)?;
+            return Ok(130);
+        }
+        let mut command =
+            vec!["/bin/sh".into(), "-c".into(), LAUNCH.into(), "herdr-pool".into(), logs.clone(), format!("{dir}/{relative}")];
+        command.extend_from_slice(argv);
+        let mut params = json!({
+            "on": self.m.on, "argv": command, "env": self.env, "cwd": dir,
+            "name": self.lease.job, "no_notify": true,
+            "labels": {JOB: self.lease.job, KIND: self.lease.kind, TREE: format!("{}/{}", self.repo.key, self.slot), BASE: self.lease.base},
+        });
+        self.env.remove("HERDR_POOL_EXEC_SETUP");
+        if let Some(caller) = hc::caller() {
+            params["caller"] = caller.into();
+        }
+        // From here on a closed line can mean that the worker *did* start.
+        // Leave its lease, terminal and pinned base for ls/pull/rm. Never
+        // try another machine (including local) after terminal.run.
+        let launched = match hc.call("terminal.run", params) {
+            Ok(t) => t,
+            Err(e) if matches!(e.kind.as_str(), "invalid_params" | "spawn_failed" | "conflict" | "not_found") => {
+                self.release(hc)?;
+                return Err(e.into());
+            }
+            Err(e) => return Err(self.recover(&logs, e.into())),
+        };
+        let address = launched["address"].as_str().ok_or_else(|| self.recover(&logs, "hc returned no terminal address".into()))?;
+        let terminal = pool::split_address(address).1.to_string();
+        self.lease.terminal = Some(terminal.clone());
+        if let Err(e) = sync::update(hc, self.m, &self.repo.key, self.slot, &self.lease.job, |l| l.terminal = Some(terminal.clone())) {
+            eprintln!("herdr-pool: {} started but could not record its terminal: {e}", self.lease.job);
+        }
+        // hc can reuse a terminal id after removal. Address this job by
+        // its unique name for the rest of its lifetime.
+        let address = pool::address_on(self.m, &self.lease.job);
+        let code = self.follow(hc, &address, &logs).map_err(|e| self.recover(&logs, e))?;
+        // Once the exit status is known, a retryable transfer or cleanup
+        // problem must never change it and trigger another build.
+        if let Err(e) = self.collect(hc) {
+            eprintln!("herdr-pool: {}", self.recover(&logs, e.context(&format!("command exited {code}"))));
+        } else if let Err(e) = self.release(hc) {
+            eprintln!("herdr-pool: could not finish cleaning up {} ({e}). Check herdr-pool ls --all", self.lease.job);
+        }
+        Ok(code)
+    }
+
+    fn prepare(&mut self, hc: &mut Hc, setup: Option<&Config>) -> Result<(String, String)> {
+        let (job, base) = (&self.lease.job, &self.lease.base);
+        if signal::stopped() {
+            return Err(Error::cancelled());
+        }
+        sync::ship(hc, self.m, self.repo, job, base, &self.env)?;
+        if signal::stopped() {
+            return Err(Error::cancelled());
+        }
+        let dir = sync::checkout(hc, self.m, &self.repo.key, self.slot, base, None, false, job, &self.env)?;
+        let logs = sync::exec_logs(hc, self.m, job, &self.env)?;
+        agent_env(&mut self.env, self.repo, &dir);
+        if let Some(script) = setup.and_then(|cfg| sync::exec_setup(self.m.root(), self.repo, self.slot, base, cfg)) {
+            self.env.insert("HERDR_POOL_EXEC_SETUP".into(), script);
+        }
+        Ok((dir, logs))
+    }
+
+    fn recover(&self, logs: &str, cause: Error) -> Error {
+        let job = &self.lease.job;
+        let stdout = out::quote(&format!("{logs}/out"));
+        let stderr = out::quote(&format!("{logs}/err"));
+        Error::new(format!(
+            "{cause}\n{job} on {} was not retried. When connected, check herdr-pool ls --all, then run\n  herdr-pool wait {job}\n  herdr-pool cat {job} {stdout}\n  herdr-pool cat {job} {stderr}\n  herdr-pool pull {job}\n  herdr-pool rm {job}",
+            self.m.name,
+        ))
+    }
+
+    fn follow(&self, hc: &mut Hc, address: &str, logs: &str) -> Result<i32> {
+        let mut output = Output::default();
+        let mut timeout = 0.15;
+        loop {
+            if signal::stopped() {
+                let t = hc.call("terminal.get", json!({"terminal": address}))?;
+                if !pool::belongs(&t, &self.lease.job) {
+                    fail!("{} no longer owns {address}", self.lease.job);
+                }
+                if pool::is_live(&t) {
+                    hc.call("terminal.kill", json!({"terminal": address}))?;
+                }
+                return Ok(130);
+            }
+            let r = hc.call("terminal.wait", json!({"terminal": address, "timeout": timeout}))?;
+            let end = match r["reason"].as_str() {
+                Some("timeout") => None,
+                Some("exit") => Some(exit_code(&r)?),
+                _ => fail!("lost contact with {address}: {}", r["reason"]),
+            };
+            let wrote = output.drain(hc, self.m, logs)?;
+            if let Some(code) = end {
+                return Ok(code);
+            }
+            timeout = if wrote { 0.15 } else { (timeout * 2.0_f64).min(1.0) };
+        }
+    }
+
+    fn collect(&self, hc: &mut Hc) -> Result<()> {
+        let (job, base) = (&self.lease.job, &self.lease.base);
+        let (doc, _) = sync::leases(hc, self.m)?;
+        if !doc.held(&self.repo.key, self.slot).is_some_and(|l| l.job == *job && l.base == *base) {
+            fail!("{job} no longer owns its work tree");
+        }
+        let branch = format!("pool/{job}");
+        let dst = format!("refs/heads/{branch}");
+        let outcome = sync::bring_back(hc, self.m, Some(self.repo), &self.repo.key, self.slot, job, base, &dst, false, &self.env)?;
+        let Outcome::Fetched(result) = outcome else { return Ok(()) };
+        if !signal::stopped() {
+            match self.repo.return_files(base, &result) {
+                Ok(files) => {
+                    if files.applied > 0 && ui::live() {
+                        ui::done(&format!("Returned {} to this checkout, unstaged", out::plural(files.applied, "file")));
+                    }
+                    if files.conflicts.is_empty() {
+                        git::git(&self.repo.root, &["update-ref", "-d", &dst, &result])?;
+                        return Ok(());
+                    }
+                    eprintln!("herdr-pool: kept your concurrent edits to");
+                    for p in files.conflicts {
+                        eprintln!("  {p:?}");
+                    }
+                }
+                Err(e) => eprintln!("herdr-pool: couldn't safely apply the worker's changes: {e}"),
+            }
+        }
+        eprintln!(
+            "herdr-pool: worker changes saved on {branch}. Review with\n  git diff {base}..{branch}\nTo take a worker file after review, run\n  git restore --source={branch} --worktree -- <path>"
+        );
+        Ok(())
+    }
+
+    fn release(&self, hc: &mut Hc) -> Result<()> {
+        let (key, job) = (&self.repo.key, &self.lease.job);
+        let cleaner = sync::cleaner(&self.lease, &self.lease.by);
+        if sync::swap(hc, self.m, key, self.slot, Some(job), Then::Held(cleaner.clone()))? {
+            if self.lease.terminal.is_some() {
+                let address = pool::address_on(self.m, job);
+                if let Err(e) = hc.call("terminal.rm", json!({"terminal": address})) {
+                    if e.kind != "not_found" {
+                        eprintln!("herdr-pool: could not remove {address}: {}", e.message);
+                    }
+                }
+            }
+            let dropped = sync::drop_tree(hc, self.m, key, self.slot, job, false, &self.env);
+            sync::release(hc, self.m, key, self.slot, &cleaner.job)?;
+            dropped?;
+        }
+        self.repo.unpin(job);
+        Ok(())
+    }
+}
+
+fn exit_code(r: &serde_json::Value) -> Result<i32> {
+    r["exit_code"]
+        .as_i64()
+        .or_else(|| r["signal"].as_i64().map(|s| 128 + s))
+        .map(|code| code as i32)
+        .ok_or_else(|| Error::new("hc did not report an exit status"))
+}
+
+// terminal.read is a screen (wrapping, escapes and bounded scrollback).
+// Use the terminal for supervision and small machine.exec calls for the
+// bytes. Return *both* streams over its 8 MB stdout; stderr only keeps 1 MB.
+// Count first so output appended mid-read belongs to the next chunk.
+const READ: &str = r#"set -e
+cd "$1"
+count() {
+  size=$(wc -c < "$1")
+  n=$((size - $2))
+  [ "$n" -ge 0 ] || exit 1
+  if [ "$n" -gt "$3" ]; then n=$3; fi
+  echo "$n"
+}
+o=$(count out "$2" "$4")
+e=$(count err "$3" "$4")
+echo "$o $e"
+if [ "$o" -gt 0 ]; then tail -c "+$(($2+1))" out | head -c "$o"; fi
+if [ "$e" -gt 0 ]; then tail -c "+$(($3+1))" err | head -c "$e"; fi
+"#;
+
+const CHUNK: usize = 3 << 20;
+
+#[derive(Default)]
+struct Output {
+    stdout: u64,
+    stderr: u64,
+}
+
+impl Output {
+    fn drain(&mut self, hc: &mut Hc, m: &Machine, logs: &str) -> Result<bool> {
+        let mut wrote = false;
+        loop {
+            let args = [logs, &self.stdout.to_string(), &self.stderr.to_string(), &CHUNK.to_string()];
+            let r = hc.sh(m.on.as_deref(), READ, &args, &Env::new(), 15.0)?;
+            if !r.ok() || r.truncated {
+                fail!("reading output from {}: {}", m.name, r.why());
+            }
+            let (out, err) = split_output(&r.stdout).ok_or("short or malformed command output from hc")?;
+            if !out.is_empty() {
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(out)?;
+                stdout.flush()?;
+            }
+            std::io::stderr().write_all(err)?;
+            self.stdout += out.len() as u64;
+            self.stderr += err.len() as u64;
+            wrote |= !out.is_empty() || !err.is_empty();
+            if signal::stopped() || (out.len() < CHUNK && err.len() < CHUNK) {
+                return Ok(wrote);
+            }
+        }
+    }
+}
+
+fn split_output(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let newline = bytes.iter().position(|b| *b == b'\n')?;
+    let (a, b) = std::str::from_utf8(&bytes[..newline]).ok()?.split_once(' ')?;
+    let (a, b) = (a.parse::<usize>().ok()?, b.parse::<usize>().ok()?);
+    let payload = &bytes[newline + 1..];
+    if a > CHUNK || b > CHUNK || payload.len() != a + b {
+        return None;
+    }
+    Some(payload.split_at(a))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_streams_have_exact_checked_lengths() {
+        assert_eq!(split_output(b"3 2\n\x00\n\xff\r\n"), Some((&b"\x00\n\xff"[..], &b"\r\n"[..])));
+        assert_eq!(split_output(b"0 0\n"), Some((&[][..], &[][..])));
+        for malformed in ["no header", "0 1\n", "1 0\nxx", "1 -1\nx", "18446744073709551615 1\n"] {
+            assert!(split_output(malformed.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn exit_status_includes_signals_and_never_guesses_success() {
+        assert_eq!(exit_code(&json!({"exit_code": 37})).unwrap(), 37);
+        assert_eq!(exit_code(&json!({"signal": 15})).unwrap(), 143);
+        assert!(exit_code(&json!({})).is_err());
+    }
+
+    #[test]
+    fn agent_handoff_contains_only_the_checkout_and_setup_choice() {
+        let repo = Repo {
+            root: "/laptop/shop".into(),
+            key: "team-shop".into(),
+            names: vec!["Team/shop".into(), "shop".into()],
+            origin: Some("https://example.invalid/Team/shop".into()),
+        };
+        let mut env = Env::new();
+        agent_env(&mut env, &repo, "/host/trees/team-shop/1");
+        agent_setup(&mut env, "checkout", true);
+        assert_eq!(env.len(), 2);
+        assert_eq!(env["HERDR_POOL_REPO"], r#"["/host/trees/team-shop/1","team-shop",["Team/shop","shop"]]"#);
+        assert_eq!(env[AGENT_SETUP], r#"["checkout",true]"#);
+        agent_setup(&mut env, "checkout", false);
+        assert_eq!(env[AGENT_SETUP], r#"["checkout",false]"#);
+    }
+}

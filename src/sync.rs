@@ -385,6 +385,14 @@ if [ -n "$job" ]; then
   git -C "$mirror" branch -q -D "pool/$job" 2>/dev/null || :
   git -C "$mirror" update-ref -d "refs/herdr-pool/$job" 2>/dev/null || :
   git -C "$mirror" update-ref -d "refs/herdr-pool/result/$job" 2>/dev/null || :
+  case "$job" in
+    *[!a-z0-9_.-]*) ;;
+    exec-*)
+      logs="$root/tmp/$job.exec"
+      rm -f "$logs/out" "$logs/err" "$logs/setup" "$root/tmp/$job.bundle" "$root/tmp/$job.result.bundle"
+      rmdir "$logs" 2>/dev/null || :
+      ;;
+  esac
 fi
 if [ "$purge" = 1 ]; then
   git -C "$mirror" worktree remove --force "$tree" 2>/dev/null || rm -rf "$tree"
@@ -574,6 +582,36 @@ pub fn setup(hc: &mut Hc, m: &Machine, key: &str, slot: u32, cmd: &str, files: &
     args.extend(files.iter().map(String::as_str));
     let out = run(hc, m, SETUP, &args, env, 600.0).map_err(|e| e.context(&format!("setup ({cmd}) on {}", m.name)))?;
     Ok(if out.trim() == "warm" { Setup::Warm } else { Setup::Ran })
+}
+
+/// Keep raw command output out of the checkout and its Git result. A job
+/// that lost its connection can still be cleaned up with ordinary rm/gc.
+pub fn exec_logs(hc: &mut Hc, m: &Machine, job: &str, env: &Env) -> Result<String> {
+    let make = r#"umask 077
+mkdir -p "$root/tmp"
+mkdir "$root/tmp/$2.exec"
+cd "$root/tmp/$2.exec"
+: > out
+: > err
+pwd -P
+"#;
+    Ok(run(hc, m, make, &[m.root(), job], env, 15.0)?.trim_end().to_string())
+}
+
+/// Run the same setup *inside* the supervised terminal. An interrupted or
+/// long dependency install then has the same lifetime as the command.
+pub fn exec_setup(root: &str, repo: &Repo, slot: u32, sha: &str, cfg: &crate::config::Config) -> Option<String> {
+    let conf = cfg.repo(&repo.names, &repo.root);
+    let files = crate::git::git(&repo.root, &["ls-tree", "--name-only", sha]).unwrap_or_default();
+    let default = default_setup(&files.lines().map(String::from).collect::<Vec<_>>());
+    let (cmd, when) = match conf.setup {
+        Some(cmd) if cmd.trim().is_empty() => return None,
+        Some(cmd) => (cmd, conf.setup_when.unwrap_or_else(|| default.map(|d| d.1).unwrap_or_default())),
+        None => default?,
+    };
+    let mut args = vec![root.to_string(), repo.key.clone(), slot.to_string(), cmd];
+    args.extend(when);
+    Some(format!("set -- {}\n{}", crate::out::shell_join(&args), script(SETUP)))
 }
 
 /// The dependency install a tree needs, from the lockfile at its root.

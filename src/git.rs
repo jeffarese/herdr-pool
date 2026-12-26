@@ -3,7 +3,11 @@
 //! bundles of just the objects another machine lacks, and work brought back.
 
 use crate::error::{Error, Result};
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -22,6 +26,11 @@ pub struct Snap {
     pub dirty: bool,
 }
 
+pub struct Returned {
+    pub applied: usize,
+    pub conflicts: Vec<PathBuf>,
+}
+
 /// Snapshots and results are internal commits; they must not depend on (or
 /// borrow) the user's identity.
 const IDENTITY: [(&str, &str); 4] = [
@@ -36,6 +45,11 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn git_env(dir: &Path, args: &[&str], env: &[(&str, &str)], input: Option<&[u8]>) -> Result<String> {
+    let bytes = git_bytes(dir, args, env, input)?;
+    Ok(String::from_utf8_lossy(&bytes).trim_end().to_string())
+}
+
+fn git_bytes(dir: &Path, args: &[&str], env: &[(&str, &str)], input: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args).envs(env.iter().copied());
     cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
@@ -49,7 +63,7 @@ fn git_env(dir: &Path, args: &[&str], env: &[(&str, &str)], input: Option<&[u8]>
         let err = String::from_utf8_lossy(&out.stderr);
         fail!("git {}: {}", args.first().unwrap_or(&""), err.trim());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    Ok(out.stdout)
 }
 
 impl Repo {
@@ -58,13 +72,14 @@ impl Repo {
         let root = PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"]).ok()?);
         let origin = git(&root, &["remote", "get-url", "origin"]).ok().filter(|o| !o.is_empty());
         let folder = root.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "repo".into());
-        let mut names = Vec::new();
-        let key = match origin.as_deref().and_then(origin_path) {
-            Some(path) => {
-                names.push(path.clone());
-                slug(&path.replace('/', "-"))
-            }
-            None => {
+        let project = origin.as_deref().and_then(origin_path);
+        // Even a manually opened pool tree has a stable key. Its folder is
+        // a slot number and its origin may be a path on the previous host.
+        // A mirror with no origin needs no walk over the entire history.
+        let key = match (pool_key(&root), &project) {
+            (Some(key), _) => key,
+            (None, Some(path)) => slug(&path.replace('/', "-")),
+            (None, None) => {
                 // No origin: the folder name, kept apart from same-named
                 // folders by the repository's first commit.
                 let first = git(&root, &["rev-list", "--max-parents=0", "HEAD"]).unwrap_or_default();
@@ -72,8 +87,55 @@ impl Repo {
                 format!("{}-{first}", slug(&folder))
             }
         };
-        names.push(folder);
+        let names = project.into_iter().chain([folder]).collect();
         Some(Repo { root, key, names, origin })
+    }
+
+    /// An agent can change directories or open a second repository. Only the
+    /// original checkout may use the identity its parent gave it.
+    pub fn inherit(&mut self, hint: &str) -> bool {
+        let Ok((dir, key, names)) = serde_json::from_str::<(PathBuf, String, Vec<String>)>(hint) else { return false };
+        if dir.is_absolute()
+            && self.root.canonicalize().as_ref().ok() == Some(&dir)
+            && valid_key(&key)
+            && self.key == key
+            && (1..=2).contains(&names.len())
+            && names.iter().all(|s| !s.is_empty() && !s.contains(char::is_control))
+        {
+            self.names = names;
+            return true;
+        }
+        false
+    }
+
+    /// The actual checkout root can differ from this machine's own config:
+    /// the computer that launched the agent chose where to put it.
+    pub fn pool_slot(&self) -> Option<(&Path, u32)> {
+        if pool_key(&self.root)? != self.key {
+            return None;
+        }
+        let slot = self.root.file_name()?.to_str()?.parse().ok()?;
+        Some((self.root.parent()?.parent()?.parent()?, slot))
+    }
+
+    /// Stage exactly what is on disk in a private copy. Keeping the caller's
+    /// stat cache makes this cheap even for a big checkout.
+    fn with_work_index<T>(&self, f: impl FnOnce(&[(&str, &str)]) -> Result<T>) -> Result<T> {
+        let index = PathBuf::from(git(&self.root, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?);
+        let dir = std::env::temp_dir().join(format!("herdr-pool-index-{}-{}", std::process::id(), crate::state::now_ms()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let scratch = dir.join("index");
+        let result = (|| {
+            match std::fs::copy(&index, &scratch) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+            let env = [("GIT_INDEX_FILE", scratch.to_str().ok_or("non-UTF-8 temporary directory")?)];
+            git_env(&self.root, &["add", "-A"], &env, None)?;
+            f(&env)
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        result
     }
 
     /// A commit of the work tree as it is now, untracked files included and
@@ -85,16 +147,7 @@ impl Repo {
         if clean {
             return Ok(Snap { sha: head, dirty: false });
         }
-        let index = PathBuf::from(git(&self.root, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?);
-        let scratch = std::env::temp_dir().join(format!("herdr-pool-index-{}-{}", std::process::id(), crate::state::now_ms()));
-        // Starting from a copy of the index keeps `add` fast: it only hashes what changed.
-        let _ = std::fs::copy(&index, &scratch);
-        let scratch_s = scratch.to_string_lossy().into_owned();
-        let env = [("GIT_INDEX_FILE", scratch_s.as_str())];
-        let tree = git_env(&self.root, &["add", "-A"], &env, None)
-            .and_then(|_| git_env(&self.root, &["write-tree"], &env, None));
-        let _ = std::fs::remove_file(&scratch);
-        let tree = tree?;
+        let tree = self.with_work_index(|env| git_env(&self.root, &["write-tree"], env, None))?;
         if tree == git(&self.root, &["rev-parse", "HEAD^{tree}"])? {
             return Ok(Snap { sha: head, dirty: false });
         }
@@ -149,7 +202,7 @@ impl Repo {
     /// Without `force`, an existing `dst` only moves forward.
     pub fn fetch(&self, from: &str, src: &str, dst: &str, force: bool) -> Result<()> {
         let spec = format!("{}{src}:{dst}", if force { "+" } else { "" });
-        git(&self.root, &["fetch", "-q", "--no-tags", from, &spec]).map(|_| ())
+        git(&self.root, &["fetch", "-q", "--no-tags", "--no-write-fetch-head", from, &spec]).map(|_| ())
     }
 
     pub fn fetch_bundle(&self, bytes: &[u8], src: &str, dst: &str, force: bool) -> Result<()> {
@@ -165,6 +218,45 @@ impl Repo {
         let commits = git(&self.root, &["rev-list", "--count", &format!("{base}..{result}")]).unwrap_or_default();
         let stat = git(&self.root, &["diff", "--shortstat", base, result]).unwrap_or_default();
         format!("{} commit(s); {}", commits.trim(), stat.trim())
+    }
+
+    /// A foreground command may change files while the agent is editing.
+    /// Compare whole paths (including deletions, modes and untracked files),
+    /// not patch context: even a disjoint edit in one file is a conflict.
+    /// Apply with --index against our *scratch* index so Git checks the
+    /// work tree again, without staging anything for the caller.
+    pub fn return_files(&self, base: &str, result: &str) -> Result<Returned> {
+        self.with_work_index(|env| {
+            let names = |a, b| git_bytes(&self.root, &["diff", "--name-only", "--no-renames", "-z", a, b], env, None);
+            fn paths(bytes: &[u8]) -> impl Iterator<Item = &Path> {
+                bytes.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| Path::new(OsStr::from_bytes(p)))
+            }
+            let here = names("--cached", base)?;
+            let local: HashSet<_> = paths(&here).collect();
+            // A file replacing a directory (or vice versa) would also
+            // affect the paths below it. A literal Git path can name both.
+            let parents: HashSet<_> = local.iter().flat_map(|p| p.ancestors().skip(1)).collect();
+            let there = names(base, result)?;
+            let (conflicts, safe): (Vec<_>, Vec<_>) = paths(&there)
+                .partition(|p| parents.contains(p) || p.ancestors().any(|a| local.contains(a)));
+            let applied = safe.len();
+            if applied > 0 {
+                let mut diff = Command::new("git");
+                diff.arg("-C").arg(&self.root).args([
+                    "--literal-pathspecs", "diff", "--binary", "--no-color", "--no-renames",
+                    "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", base, result, "--",
+                ]);
+                if !conflicts.is_empty() {
+                    diff.args(safe);
+                }
+                let patch = diff.output()?;
+                if !patch.status.success() || patch.stdout.is_empty() {
+                    fail!("cannot prepare the changes: {}", String::from_utf8_lossy(&patch.stderr).trim());
+                }
+                git_env(&self.root, &["apply", "--index", "--whitespace=nowarn"], env, Some(&patch.stdout))?;
+            }
+            Ok(Returned { applied, conflicts: conflicts.into_iter().map(PathBuf::from).collect() })
+        })
     }
 
     /// The job's changes (`base..result`) onto your work tree. A clean apply
@@ -189,6 +281,25 @@ impl Repo {
     }
 }
 
+fn valid_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 56 // a 48-byte slug plus a dash and the first commit's short id
+        && !key.starts_with(['.', '-'])
+        && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
+}
+
+fn pool_key(root: &Path) -> Option<String> {
+    root.file_name()?.to_str()?.parse::<u32>().ok()?;
+    let key = root.parent()?.file_name()?.to_str()?;
+    let trees = root.parent()?.parent()?;
+    if !valid_key(key) || trees.file_name()? != "trees" {
+        return None;
+    }
+    let mirror = trees.parent()?.join("repos").join(format!("{key}.git"));
+    let common = git(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok()?;
+    (mirror.canonicalize().ok()? == Path::new(&common).canonicalize().ok()?).then(|| key.to_string())
+}
+
 /// A temp file for one bundle. Its own even when threads bundle the same job
 /// at once, as a test run does shipping to every machine together: git
 /// refuses a bundle whose `.lock` another one holds.
@@ -201,6 +312,9 @@ fn temp_bundle(what: &str) -> PathBuf {
 /// `git@github.com:Acme/web.git`, `https://github.com/Acme/web` ->
 /// `Acme/web`.
 pub fn origin_path(url: &str) -> Option<String> {
+    // URL queries and fragments aren't part of the project name and may
+    // include private options. Do not copy them into keys, labels or hints.
+    let url = if url.contains("://") { url.split(['?', '#']).next()? } else { url };
     let url = url.trim().trim_end_matches('/');
     let url = url.strip_suffix(".git").unwrap_or(url);
     let rest = match url.split_once("://") {
@@ -240,9 +354,62 @@ mod tests {
     fn origins_become_org_and_repo() {
         assert_eq!(origin_path("git@github.com:Acme/web.git").as_deref(), Some("Acme/web"));
         assert_eq!(origin_path("https://github.com/acme/tools").as_deref(), Some("acme/tools"));
+        assert_eq!(origin_path("https://user@host/acme/tools.git?option=private").as_deref(), Some("acme/tools"));
         assert_eq!(origin_path("ssh://git@host:2222/a/b/c.git").as_deref(), Some("b/c"));
         assert_eq!(slug("Acme-Web"), "acme-web");
         assert_eq!(slug("a//b  c"), "a-b-c");
+    }
+
+    #[test]
+    fn exec_returns_only_unchanged_paths_and_never_touches_the_real_index() {
+        let dir = std::env::temp_dir().join(format!("herdr-pool-return-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let sh = |script: &str| {
+            let ok = Command::new("sh")
+                .args(["-ec", script])
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .envs(IDENTITY)
+                .status()
+                .unwrap();
+            assert!(ok.success(), "{script}");
+        };
+        sh("git init -q -b main; mkdir dir; echo first > dir/child; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n' > both; echo old > kept; echo remove > old; \
+            echo original > gone; git add -A; git commit -qm first; echo staged > kept; git add kept; \
+            echo dirty >> kept; echo new > 'new *'");
+        let repo = Repo::find(&dir).unwrap();
+        let base = repo.snapshot(false).unwrap().sha;
+        sh("rm dir/child && rmdir dir && echo worker > dir; printf 'one\\n2\\n3\\n4\\n5\\n6\\n7\\n' > both; echo worker >> kept; echo worker > added; \
+            echo worker > gone; rm old; echo worker >> 'new *'; printf 'a\\000b' > binary; chmod +x binary");
+        let result = repo.snapshot(false).unwrap().sha;
+        sh("rm dir; mkdir dir; echo caller > dir/child; git restore --worktree both old; echo caller >> both; echo caller > added; rm gone binary; \
+            printf 'staged\\ndirty\\n' > kept; echo new > 'new *'; echo unrelated > local");
+        let index = || std::fs::read(dir.join(".git/index")).unwrap();
+        let before = index();
+        let returned = repo.return_files(&base, &result).unwrap();
+        assert_eq!(returned.applied, 4);
+        assert_eq!(returned.conflicts, ["added", "both", "dir", "dir/child", "gone"].map(PathBuf::from));
+        assert_eq!(index(), before);
+        sh("test ! -e old && test ! -e gone && test -x binary; grep -qx caller both; grep -qx caller added; grep -qx caller dir/child; \
+            grep -qx worker 'new *'; grep -qx worker kept; grep -qx unrelated local");
+        assert_eq!(std::fs::read(dir.join("binary")).unwrap(), b"a\0b");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pool_identity_only_belongs_to_the_checkout_that_received_it() {
+        let dir = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let mut repo = Repo { root: dir.clone(), key: "shop-cart".into(), names: vec!["folder".into()], origin: None };
+        for key in ["", "..", "-other", "../oops", "bad/thing", ".hidden", "a\nb"] {
+            repo.inherit(&serde_json::json!([dir, key, ["Shop/cart"]]).to_string());
+        }
+        repo.inherit("not a hint");
+        repo.inherit(&serde_json::json!([dir.join("nested"), "shop-cart", ["Shop/cart"]]).to_string());
+        repo.inherit(&serde_json::json!([dir, "other-repo", ["Shop/cart"]]).to_string());
+        assert_eq!(repo.names, ["folder"]);
+        repo.inherit(&serde_json::json!([dir, "shop-cart", ["Shop/cart", "checkout"]]).to_string());
+        assert_eq!(repo.key, "shop-cart");
+        assert_eq!(repo.names, ["Shop/cart", "checkout"]);
     }
 
     /// The whole loop on real repositories: snapshot a dirty tree without
