@@ -345,6 +345,7 @@ for line in sys.stdin:
     result = {}
     if method == "terminal.list":
         result["terminals"] = []
+        result["machines"] = []
         if os.getenv("DROP_PATH"):
             result["machines"] = [{"name":"studio","id":"uncached","state":"connected"}]
     elif method == "machine.exec":
@@ -356,8 +357,10 @@ for line in sys.stdin:
             (home / "stuck-pid").write_text(str(os.getpid()))
             sys.stdin.read()
             sys.exit(1)
-    elif method == "doc.get" and params["name"] == "herdr-pool-slots" and doc.exists():
-        result = json.loads(doc.read_text())
+    elif method == "doc.get":
+        result = {"version": 0, "value": None}
+        if params["name"] == "herdr-pool-slots" and doc.exists():
+            result = json.loads(doc.read_text())
     elif method == "doc.set":
         result = {"version":params["version"] + 1, "value":params["value"]}
         doc.write_text(json.dumps(result))

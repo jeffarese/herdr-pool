@@ -411,6 +411,7 @@ impl Launch<'_> {
                 since: now_ms(),
                 by: world.me.id.clone(),
                 claim: Some(claim.id().into()),
+                collector: None,
                 pulled: None,
             };
             let slot = sync::take(&claim, m, &repo.key, &lease).inspect_err(|_| repo.unpin(self.job, &snap.sha))?;
@@ -779,12 +780,27 @@ fn unique(wanted: &str, taken: &HashSet<String>) -> String {
 /// jobs that still hold a tree anywhere.
 fn taken_names(world: &World, claim: &Slot) -> HashSet<String> {
     let mut taken = HashSet::new();
-    for t in &world.terminals {
+    let mut remember = |t: &Value| {
         if let Some(n) = t["name"].as_str().filter(|_| pool::is_live(t)) {
             taken.insert(n.to_string());
         }
         if let Some(j) = pool::label(t, JOB) {
             taken.insert(j.to_string());
+        }
+    };
+    for t in &world.terminals {
+        remember(t);
+    }
+    // hc can still remember a job on a sleeping computer. A stale record
+    // may protect its name, never establish availability or permit cleanup.
+    if unconfirmed(world).is_some() {
+        if let Some(Ok(cached)) = Hc::probe(Duration::from_millis(350), |hc| hc.call("events.subscribe", json!({}))) {
+            for t in cached["terminals"].as_array().into_iter().flatten() {
+                let host = t["address"].as_str().and_then(|a| world.machine_of(a));
+                if host.is_some_and(|m| !m.reachable()) {
+                    remember(t);
+                }
+            }
         }
     }
     std::thread::scope(|s| {
@@ -837,9 +853,34 @@ impl JobRef {
 }
 
 /// The terminal `local` on `m`, if it is still `job`'s (hc reuses ids).
-fn terminal_of(hc: &mut Hc, m: &pool::Machine, local: &str, job: &str) -> Option<Value> {
-    let t = hc.call("terminal.get", json!({"terminal": pool::address_on(m, local)})).ok()?;
-    pool::belongs(&t, job).then_some(t)
+fn terminal_of(m: &pool::Machine, lease: &Lease) -> Result<Option<Value>> {
+    let Some(local) = &lease.terminal else { return Ok(None) };
+    sync::bounded(|hc| match hc.terminal_at(&pool::address_on(m, local)) {
+        Ok(t) => Ok(pool::belongs(&t, &lease.job).then_some(t)),
+        Err(e) if e.kind == "not_found" => Ok(None),
+        Err(e) => Err(e.into()),
+    })
+}
+
+/// A timeout gives us no evidence that a name is unused or a terminal
+/// has gone. This stays true if hc has already begun reconnecting. A
+/// fully qualified address still identifies a healthy target.
+fn unconfirmed(world: &World) -> Option<&str> {
+    world.machines.iter().find(|m| !m.reachable()).map(|m| m.name.as_str())
+}
+
+/// A link can stop answering after discovery. Check the remaining hosts
+/// in parallel and keep read failures distinct from empty documents.
+fn lease_documents(world: &World, skip: Option<usize>) -> Vec<(usize, Result<sync::Doc>)> {
+    std::thread::scope(|s| {
+        let readers: Vec<_> = world.machines.iter().enumerate()
+            .filter(|(i, m)| Some(*i) != skip && m.reachable())
+            .map(|(i, m)| (i, s.spawn(move || sync::bounded(|hc| sync::leases(hc, m).map(|(doc, _)| doc)))))
+            .collect();
+        readers.into_iter().map(|(i, reader)| {
+            (i, reader.join().unwrap_or_else(|_| Err(Error::new("could not check jobs"))))
+        }).collect()
+    })
 }
 
 /// Finds `name` (a job name or a terminal address) on any machine.
@@ -854,7 +895,8 @@ pub fn find(hc: &mut Hc, world: &World, name: &str) -> Result<JobRef> {
     if let Some(t) = by_address.or_else(by_job) {
         let job = pool::label(t, JOB).unwrap_or(name).to_string();
         let address = t["address"].as_str().unwrap_or_default();
-        let machine = world.machine_of(address).and_then(|m| world.find(&m.name).ok()).unwrap_or(0);
+        let host = pool::split_address(address).0;
+        let machine = world.machines.iter().position(|m| m.name == host).ok_or("unknown terminal host")?;
         let labelled = pool::label(t, TREE).and_then(|v| v.rsplit_once('/')).and_then(|(key, slot)| Some((key.to_string(), slot.parse().ok()?)));
         let mut tree = None;
         if let Some((key, slot)) = &labelled {
@@ -870,18 +912,26 @@ pub fn find(hc: &mut Hc, world: &World, name: &str) -> Result<JobRef> {
         let gave_back = labelled.is_some() && tree.is_none();
         return Ok(JobRef { job, machine, terminal: Some(t.clone()), tree, gave_back });
     }
-    for (i, m) in world.machines.iter().enumerate().filter(|(_, m)| m.reachable()) {
-        let Ok((doc, _)) = sync::leases(hc, m) else { continue };
+    let mut missing = unconfirmed(world);
+    for (i, result) in lease_documents(world, None) {
+        let m = &world.machines[i];
+        let Ok(doc) = result else {
+            missing = Some(&m.name);
+            continue;
+        };
         for (key, slots) in &doc.trees {
             for (slot, lease) in slots {
                 if let Some(l) = lease.as_ref().filter(|l| l.job == name) {
                     // hc's list leaves out a machine that answers slowly: ask it.
-                    let terminal = l.terminal.as_ref().and_then(|t| terminal_of(hc, m, t, &l.job));
+                    let terminal = terminal_of(m, l)?;
                     let tree = TreeRef { key: key.clone(), slot: slot.parse().unwrap_or(0), base: l.base.clone(), lease: l.clone() };
                     return Ok(JobRef { job: name.into(), machine: i, terminal, tree: Some(tree), gave_back: false });
                 }
             }
         }
+    }
+    if let Some(host) = missing {
+        fail!("cannot rule out {name:?} on {host}. Check its connection and herdr-pool ls --all before retrying");
     }
     Err(Error::new(format!("no job {name:?} (herdr-pool ls lists them)")))
 }
@@ -896,16 +946,22 @@ pub fn ls(argv: &[String]) -> Result<i32> {
     let mut hc = Hc::connect()?;
     let world = World::discover(&mut hc, &cfg)?;
     let mut held: Vec<(usize, String, String, Lease)> = Vec::new();
-    for (i, m) in world.machines.iter().enumerate().filter(|(_, m)| m.reachable()) {
-        if let Ok((doc, _)) = sync::leases(&mut hc, m) {
-            for (key, slots) in doc.trees {
-                for (slot, lease) in slots {
-                    if let Some(l) = lease.filter(|l| l.kind != "cleanup") {
-                        held.push((i, key.clone(), slot, l));
-                    }
+    let mut missing = world.machines.iter().filter(|m| !m.reachable()).map(|m| m.name.as_str()).collect::<Vec<_>>();
+    for (i, result) in lease_documents(&world, None) {
+        let Ok(doc) = result else {
+            missing.push(&world.machines[i].name);
+            continue;
+        };
+        for (key, slots) in doc.trees {
+            for (slot, lease) in slots {
+                if let Some(l) = lease.filter(|l| l.kind != "cleanup") {
+                    held.push((i, key.clone(), slot, l));
                 }
             }
         }
+    }
+    if !missing.is_empty() {
+        eprintln!("herdr-pool: could not check all jobs on {}. Only confirmed jobs are shown.", missing.join(", "));
     }
     let mut rows = vec![["JOB", "ADDRESS", "MACHINE", "KIND", "STATE", "AGE", "TREE"].map(String::from).to_vec()];
     let mut json_rows = Vec::new();
@@ -932,22 +988,25 @@ pub fn ls(argv: &[String]) -> Result<i32> {
         if shown_jobs.contains(&(m.name.clone(), l.job.clone())) || address.is_some_and(|a| shown.contains(&a)) {
             continue;
         }
-        if let Some(t) = l.terminal.as_ref().and_then(|t| terminal_of(&mut hc, m, t, &l.job)) {
-            let (row, json) = terminal_row(&world, &t, Some(l));
-            rows.push(row);
-            json_rows.push(json);
-            continue;
-        }
-        let state = match l.terminal {
-            None if now_ms().saturating_sub(l.since) < 3_600_000 => "starting",
-            _ => "gone",
+        let state = match terminal_of(m, l) {
+            Ok(Some(t)) => {
+                let (row, json) = terminal_row(&world, &t, Some(l));
+                rows.push(row);
+                json_rows.push(json);
+                continue;
+            }
+            Ok(None) if l.terminal.is_some() => "gone",
+            Ok(None) if now_ms().saturating_sub(l.since) < 3_600_000 => "starting",
+            _ => "unconfirmed",
         };
         let tree = describe_tree(Some(&format!("{key}/{slot}")), Some(&l.base), Some(l));
-        json_rows.push(json!({"job": l.job, "address": null, "machine": m.name, "kind": l.kind, "state": state, "tree": tree}));
-        rows.push(vec![l.job.clone(), "-".into(), m.name.clone(), l.kind.clone(), state.into(), out::ago(l.since), tree]);
+        json_rows.push(json!({"job": l.job, "address": null, "machine": m.name, "kind": l.terminal_kind(), "state": state, "tree": tree}));
+        rows.push(vec![l.job.clone(), "-".into(), m.name.clone(), l.terminal_kind().into(), state.into(), out::ago(l.since), tree]);
     }
     if a.flag("json") {
         println!("{}", Value::Array(json_rows));
+    } else if rows.len() == 1 && !missing.is_empty() {
+        println!("no jobs confirmed on responding computers");
     } else if ui::pretty() {
         ls_pretty(&json_rows, &rows, a.flag("all"));
     } else if rows.len() == 1 {
@@ -1044,6 +1103,9 @@ pub fn wait(argv: &[String]) -> Result<i32> {
     let world = World::discover(&mut hc, &cfg)?;
     let mut targets: Vec<(String, String)> = Vec::new();
     if a.rest.is_empty() {
+        if let Some(host) = unconfirmed(&world) {
+            fail!("{host} did not answer. Name a job or terminal address to wait on a responding computer.");
+        }
         for t in world.terminals.iter().filter(|t| pool::is_live(t) && pool::label(t, JOB).is_some()) {
             if pool::label(t, KIND) != Some("shard") && pool::label(t, PROBE_LABEL).is_none() {
                 targets.push((pool::label(t, JOB).unwrap_or_default().into(), t["address"].as_str().unwrap_or_default().into()));
@@ -1189,6 +1251,10 @@ pub fn pull(argv: &[String]) -> Result<i32> {
     let world = World::discover(&mut hc, &cfg)?;
     let j = find(&mut hc, &world, &a.rest[0])?;
     let tree = j.tree()?;
+    // A concurrent pull would replace and delete exec's result bundle.
+    if let Some(reason) = tree.lease.collection_hold(&world.me.id) {
+        fail!("Kept {}. {reason}", j.job);
+    }
     if tree.key != repo.key {
         fail!("{} worked on {}, not this repository ({})", j.job, tree.key, repo.key);
     }
@@ -1301,7 +1367,7 @@ pub fn rm(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["force", "purge"], &[], false)?;
     if a.flag("help") || a.rest.is_empty() {
         println!(
-            "herdr-pool rm <job...> [--force] [--purge]\n\nEnds the job and gives its tree back (kept warm for the next job; --purge\ndeletes it). Refuses while the tree has work you haven't pulled, unless --force."
+            "herdr-pool rm <job...> [--force] [--purge]\n\nEnds the job and gives its tree back (kept warm for the next job; --purge\ndeletes it). Refuses while the tree has work you haven't pulled, unless --force.\nTo cancel a foreground command, use Ctrl-C where you started exec."
         );
         return Ok(if a.flag("help") { 0 } else { 2 });
     }
@@ -1340,6 +1406,9 @@ fn remove(hc: &mut Hc, world: &World, here: Option<&Repo>, name: &str, force: bo
         return Ok(format!("removed {} ({})", j.job, m.name));
     };
     let lease = &tree.lease;
+    if let Some(reason) = lease.collection_hold(&world.me.id) {
+        fail!("Kept {} on {}. {reason}", j.job, m.name);
+    }
     if starting(m, lease, j.terminal.as_ref()) {
         fail!(
             "{} on {} is still starting or unconfirmed. Cancel setup with Ctrl-C where you started it, or check herdr-pool ls --all.",
@@ -1353,7 +1422,7 @@ fn remove(hc: &mut Hc, world: &World, here: Option<&Repo>, name: &str, force: bo
     } else if let Some(id) = &lease.terminal {
         // A missing entry in terminal.list can mean an incomplete read.
         // Require an explicit not_found before releasing a detached tree.
-        match hc.call("terminal.get", json!({"terminal": pool::address_on(m, id)})) {
+        match hc.terminal_at(&pool::address_on(m, id)) {
             Err(e) if e.kind == "not_found" => {}
             _ => fail!("cannot confirm {}'s terminal is gone on {}. Check herdr-pool ls --all", j.job, m.name),
         }
@@ -1370,19 +1439,14 @@ fn remove(hc: &mut Hc, world: &World, here: Option<&Repo>, name: &str, force: bo
     // The tree is ours alone from here: no other rm or gc cleans it, and no
     // new job checks out into it until it is given back.
     let me = sync::cleaner(&tree.lease, &world.me.id);
-    if !sync::swap(hc, m, &tree.key, tree.slot, Some(&tree.lease), Then::Held(me.clone()))? {
+    if !sync::swap(hc, m, &tree.key, tree.slot, Some(&tree.lease), Then::Held(&me))? {
         fail!("{}'s tree changed hands just now (another rm or gc?): herdr-pool ls", j.job);
     }
     if let Err(e) = end(hc, &terminals) {
-        let _ = sync::swap(hc, m, &tree.key, tree.slot, Some(&me), Then::Held(tree.lease.clone()));
+        let _ = sync::swap(hc, m, &tree.key, tree.slot, Some(&me), Then::Held(&tree.lease));
         return Err(e);
     }
-    let dropped = sync::drop_tree(hc, m, &tree.key, tree.slot, &j.job, purge, &env);
-    let then = if purge && dropped.is_ok() { Then::Gone } else { Then::Free };
-    if !sync::swap(hc, m, &tree.key, tree.slot, Some(&me), then)? {
-        fail!("{}'s tree changed hands during cleanup", j.job);
-    }
-    dropped?;
+    sync::drop_tree(hc, m, &tree.key, tree.slot, &me, purge, &env)?;
     if let Some(repo) = here.filter(|r| r.key == tree.key) {
         repo.unpin(&j.job, &tree.lease.base);
     }
@@ -1394,6 +1458,9 @@ fn remove(hc: &mut Hc, world: &World, here: Option<&Repo>, name: &str, force: bo
 fn removal_targets(world: &World, j: &JobRef, name: &str) -> Result<Vec<Value>> {
     if j.address() == Some(name) {
         return Ok(j.terminal.iter().cloned().collect());
+    }
+    if let Some(host) = unconfirmed(world) {
+        fail!("cannot check {name} on {host}. Use a terminal address from herdr-pool ls --all or wake {host}");
     }
     let mut matches: Vec<_> = world.terminals.iter()
         .filter(|t| pool::label(t, JOB) == Some(name) && pool::label(t, PROBE_LABEL).is_none())
@@ -1408,12 +1475,9 @@ fn removal_targets(world: &World, j: &JobRef, name: &str) -> Result<Vec<Value>> 
         fail!("{name} matches several jobs. Choose an address from herdr-pool ls --all ({addresses})");
     }
     // A second job may have only a tree left, with no listed terminal.
-    for (i, m) in world.machines.iter().enumerate().filter(|(_, m)| m.reachable()) {
-        if i == j.machine && j.tree.is_some() {
-            continue;
-        }
-        let (doc, _) = sync::bounded(|line| sync::leases(line, m))
-            .map_err(|e| e.context(&format!("cannot check {name} on {}. Use a terminal address", m.name)))?;
+    for (i, result) in lease_documents(world, j.tree.is_some().then_some(j.machine)) {
+        let m = &world.machines[i];
+        let doc = result.map_err(|e| e.context(&format!("cannot check {name} on {}. Use a terminal address", m.name)))?;
         if doc.trees.values().flat_map(|slots| slots.values()).flatten().any(|l| l.job == name) {
             fail!("{name} also holds a tree on {}. Choose a terminal address from herdr-pool ls --all", m.name);
         }
@@ -1447,9 +1511,9 @@ fn end(hc: &mut Hc, terminals: &[Value]) -> Result<()> {
 }
 
 /// hc can reuse a short address after removal. Never act on its new owner.
-fn still_there(hc: &mut Hc, expected: &Value) -> Result<bool> {
+pub(crate) fn still_there(hc: &mut Hc, expected: &Value) -> Result<bool> {
     let address = expected["address"].as_str().ok_or("missing terminal address")?;
-    let t = match hc.call("terminal.get", json!({"terminal": address})) {
+    let t = match hc.terminal_at(address) {
         Ok(t) => t,
         Err(e) if e.kind == "not_found" => return Ok(false),
         Err(e) => return Err(e.into()),
@@ -1466,7 +1530,7 @@ pub fn gc(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["force", "purge"], &[], false)?;
     if a.flag("help") {
         println!(
-            "herdr-pool gc [--force] [--purge]\n\nGives back trees of jobs that ended and whose work is pulled or empty, and\nremoves finished pool terminals. --force also drops unpulled work; --purge\nalso deletes free trees (their dependencies with them) to free disk. The\nrepositories' mirrors stay: herdr-pool repos rm deletes those."
+            "herdr-pool gc [--force] [--purge]\n\nGives back trees of jobs that ended and whose work is pulled or empty, and\nremoves finished pool terminals. --force also drops unpulled work; --purge\nalso deletes free trees (their dependencies with them) to free disk. The\nrepositories' mirrors stay: herdr-pool repos rm deletes those.\nEven with --force, results stay while exec may still be collecting them."
         );
         return Ok(0);
     }
@@ -1478,6 +1542,7 @@ pub fn gc(argv: &[String]) -> Result<i32> {
     let s = ui::spin("Cleaning up finished work");
     let (mut freed, mut purged) = (0, 0);
     let (mut kept, mut unsure, mut keep) = (Vec::new(), Vec::new(), HashSet::new());
+    let mut collecting = std::collections::BTreeMap::<_, Vec<_>>::new();
     let mut checked = HashSet::new();
     for m in world.machines.iter().filter(|m| m.reachable()) {
         let Ok((doc, _)) = sync::leases(&mut hc, m) else { continue };
@@ -1498,6 +1563,10 @@ pub fn gc(argv: &[String]) -> Result<i32> {
                         continue;
                     }
                     GaveBack::Busy(job) => job,
+                    GaveBack::Protected(job, reason) => {
+                        collecting.entry(reason).or_default().push(format!("{job} ({})", m.name));
+                        job
+                    }
                     GaveBack::Kept(job) => {
                         kept.push(format!("{job} ({})", m.name));
                         job
@@ -1532,9 +1601,16 @@ pub fn gc(argv: &[String]) -> Result<i32> {
     if purged > 0 {
         msg += &format!(", deleted {purged} free tree(s)");
     }
+    let hold = || {
+        for (reason, jobs) in &collecting {
+            let label = if ui::pretty() { ui::warn("Kept") } else { "kept".into() };
+            println!("{label} {}\n{reason}", jobs.join(", "));
+        }
+    };
     if !ui::pretty() {
         s.clear();
         println!("{msg}");
+        hold();
         if !kept.is_empty() {
             println!("kept, with unpulled work: {} (herdr-pool pull <job>, or gc --force)", kept.join(", "));
         }
@@ -1550,6 +1626,7 @@ pub fn gc(argv: &[String]) -> Result<i32> {
         parts.push(format!("deleted {}", count(purged, "free tree")));
     }
     println!("{} {}", ui::good(g.ok), capitalised(&parts.join(&format!(" {} ", g.sep))));
+    hold();
     if !kept.is_empty() {
         println!("{} Kept, with work you haven't pulled: {}", ui::warn(g.warn), kept.join(", "));
         println!("  {} {}  {}", ui::accent(g.arrow), ui::accent("herdr-pool pull <job>"), ui::dim("or gc --force to drop it"));
@@ -1590,7 +1667,7 @@ fn active(hc: &mut Hc, world: &World, m: &pool::Machine, l: &Lease) -> bool {
         return true;
     }
     match &l.terminal {
-        Some(t) => match hc.call("terminal.get", json!({"terminal": pool::address_on(m, t)})) {
+        Some(t) => match hc.terminal_at(&pool::address_on(m, t)) {
             Ok(t) => pool::belongs(&t, &l.job) && (t["state"] != "finished" || !l.matches(&t)),
             Err(e) => e.kind != "not_found",
         },
@@ -1605,6 +1682,8 @@ pub enum GaveBack {
     Freed(String),
     /// The job still runs, or someone else is cleaning its tree up.
     Busy(String),
+    /// Delivery or cleanup could not be verified. Force cannot override it.
+    Protected(String, String),
     /// The job ended with work you haven't pulled.
     Kept(String),
     /// The job ended; whether you pulled its work couldn't be told.
@@ -1632,6 +1711,9 @@ pub fn give_back(
         _ => l.job.as_str(),
     }
     .to_string();
+    if let Some(reason) = l.collection_hold(&world.me.id) {
+        return GaveBack::Protected(job, reason);
+    }
     if active(hc, world, m, l) {
         return GaveBack::Busy(job);
     }
@@ -1644,13 +1726,11 @@ pub fn give_back(
         }
     }
     let me = sync::cleaner(l, &world.me.id);
-    if !matches!(sync::swap(hc, m, key, slot, Some(l), Then::Held(me.clone())), Ok(true)) {
+    if !matches!(sync::swap(hc, m, key, slot, Some(l), Then::Held(&me)), Ok(true)) {
         return GaveBack::Busy(job); // someone else is at it
     }
-    let dropped = sync::drop_tree(hc, m, key, slot, &job, purge, env);
-    let then = if purge && dropped.is_ok() { Then::Gone } else { Then::Free };
-    if !matches!(sync::swap(hc, m, key, slot, Some(&me), then), Ok(true)) {
-        return GaveBack::Busy(job);
+    if let Err(e) = sync::drop_tree(hc, m, key, slot, &me, purge, env) {
+        return GaveBack::Protected(job, e.msg);
     }
     if let Some(repo) = here.filter(|r| r.key == key) {
         repo.unpin(&job, &l.base);
@@ -1663,16 +1743,17 @@ pub fn give_back(
 fn purge_free(hc: &mut Hc, world: &World, m: &pool::Machine, key: &str, slot: u32, env: &hc::Env) -> bool {
     let free = Lease {
         job: String::new(), kind: String::new(), terminal: None, base: String::new(),
-        since: 0, by: String::new(), claim: None, pulled: None,
+        since: 0, by: String::new(), claim: None, collector: None, pulled: None,
     };
     let me = sync::cleaner(&free, &world.me.id); // job `-`: no job's refs to drop
-    if !matches!(sync::swap(hc, m, key, slot, None, Then::Held(me.clone())), Ok(true)) {
+    if !matches!(sync::swap(hc, m, key, slot, None, Then::Held(&me)), Ok(true)) {
         return false;
     }
-    let dropped = sync::drop_tree(hc, m, key, slot, "", true, env).is_ok();
-    let then = if dropped { Then::Gone } else { Then::Free };
-    let _ = sync::swap(hc, m, key, slot, Some(&me), then);
-    dropped
+    if let Err(e) = sync::drop_tree(hc, m, key, slot, &me, true, env) {
+        eprintln!("herdr-pool: {} {key}/{slot}: {e}", m.name);
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]

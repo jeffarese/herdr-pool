@@ -27,6 +27,7 @@ pub fn status(argv: &[String]) -> Result<i32> {
     s.clear();
     let d = &cfg.defaults;
     let live_jobs = world.terminals.iter().filter(|t| pool::is_live(t) && pool::label(t, JOB).is_some()).count();
+    let complete = world.machines.iter().all(Machine::reachable);
     if a.flag("json") {
         let machines: Vec<Value> = world
             .machines
@@ -38,11 +39,12 @@ pub fn status(argv: &[String]) -> Result<i32> {
                     "disabled": m.conf.disabled, "tags": m.conf.tags,
                     "cpus": l.map(|l| l.ncpu), "load": l.map(|l| l.load1), "mem_free": l.map(|l| l.mem_free),
                     "mem_gb": l.map(|l| l.mem_gb), "model": l.map(|l| l.model.clone()),
-                    "agents": m.agents, "max_agents": m.cap(Kind::Agent, d), "jobs": m.jobs, "max_jobs": m.cap(Kind::Job, d),
+                    "agents": m.reachable().then_some(m.agents), "max_agents": m.cap(Kind::Agent, d),
+                    "jobs": m.reachable().then_some(m.jobs), "max_jobs": m.cap(Kind::Job, d),
                 })
             })
             .collect();
-        println!("{}", json!({"machines": machines, "live_jobs": live_jobs}));
+        println!("{}", json!({"machines": machines, "live_jobs": live_jobs, "live_jobs_complete": complete}));
         return Ok(0);
     }
     if ui::pretty() {
@@ -68,8 +70,8 @@ pub fn status(argv: &[String]) -> Result<i32> {
             state,
             cpu,
             mem,
-            format!("{}/{}", m.agents, m.cap(Kind::Agent, d)),
-            format!("{}/{}", m.jobs, m.cap(Kind::Job, d)),
+            slots(m, Kind::Agent, d),
+            slots(m, Kind::Job, d),
             tags,
         ]);
     }
@@ -80,8 +82,14 @@ pub fn status(argv: &[String]) -> Result<i32> {
     if world.machines.len() == 1 {
         println!("only this machine so far: herdr-pool init (or herdr-pool add <ssh-host>)");
     }
-    println!("{live_jobs} pool job(s) running · herdr-pool ls");
+    let scope = if complete { "" } else { " on responding computers" };
+    println!("{live_jobs} pool job(s) running{scope} · herdr-pool ls");
     Ok(0)
+}
+
+fn slots(m: &Machine, kind: Kind, d: &config::Defaults) -> String {
+    let used = if m.reachable() { m.used(kind).to_string() } else { "?".into() };
+    format!("{used}/{}", m.cap(kind, d))
 }
 
 /// What the pool calls a machine: `local` for this one.
@@ -132,7 +140,7 @@ fn status_cards(world: &World, d: &config::Defaults, live_jobs: usize) {
         } else {
             what.push(ui::bad(&state));
         }
-        if m.conf.disabled {
+        if m.conf.disabled && m.reachable() {
             what.push(ui::dim(&state));
         }
         let tags = m.conf.tags.iter().map(ui::accent).collect::<Vec<_>>().join(" ");
@@ -144,6 +152,8 @@ fn status_cards(world: &World, d: &config::Defaults, live_jobs: usize) {
         }
         let lead = " ".repeat(4 + name_w + 2);
         if !m.reachable() {
+            let counts = format!("{} agents {} {} jobs", slots(m, Kind::Agent, d), g.sep, slots(m, Kind::Job, d));
+            println!("{lead}{}", ui::dim(counts));
             let why = m.why.clone().unwrap_or_default();
             if !why.is_empty() {
                 println!("{lead}{}", ui::fit(&ui::dim(&why), cols.saturating_sub(lead.len() + 1)));
@@ -205,7 +215,8 @@ fn status_cards(world: &World, d: &config::Defaults, live_jobs: usize) {
     if mem > 0.0 {
         foot.push(format!("{mem:.0} GB"));
     }
-    foot.push(format!("{} running", plural(live_jobs, "job")));
+    let confirmed = if world.machines.iter().all(Machine::reachable) { "" } else { " confirmed" };
+    foot.push(format!("{}{confirmed} running", plural(live_jobs, "job")));
     println!("  {}", ui::dim(foot.join(&format!(" {} ", g.sep))));
     if world.machines.len() == 1 {
         println!("  {} add your other machines: {}", ui::accent(g.arrow), ui::bold("herdr-pool init"));
@@ -218,6 +229,8 @@ fn status_cards(world: &World, d: &config::Defaults, live_jobs: usize) {
 /// What to do about a machine the pool can't use, and a note on it.
 pub fn remedy(m: &Machine) -> (String, Option<String>) {
     match (m.state.as_str(), &m.ssh) {
+        ("unresponsive", _) => ("Wake it or check the network, then try again.".into(), None),
+        ("usage_unknown", _) => ("Check the connection and retry herdr-pool status.".into(), None),
         ("needs_login", _) => (format!("hc machine login {}", m.name), Some("ssh needs you once: a password, a code or its host key".into())),
         ("connecting", _) => ("it is connecting: try again in a moment".into(), None),
         (_, Some(target)) => ("is it on and online? The pool reconnects once it answers".into(), Some(format!("check with ssh {target}"))),

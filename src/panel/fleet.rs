@@ -12,9 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const TOOLS: [&str; 2] = ["codex", "claude"];
-// hc itself waits up to three seconds for a sleeping peer in terminal.list.
-// Allow that partial result to arrive before giving up on the local core.
-const DISCOVERY_LIMIT: Duration = Duration::from_secs(8);
+const DISCOVERY_LIMIT: Duration = Duration::from_secs(3);
 const FIRST_REPLY_LIMIT: Duration = Duration::from_secs(3);
 
 #[derive(Default, Clone)]
@@ -30,6 +28,8 @@ pub struct Facts {
 
 pub enum Update {
     Discovered(World),
+    Capacity(usize, u32, u32),
+    UnknownUsage(usize),
     NoReply(usize),
     Machine(usize, Facts),
     Done,
@@ -52,7 +52,7 @@ impl Scan {
             let mut started = false;
             let found = Hc::probe_until(DISCOVERY_LIMIT, Some(&cancelled), |hc| {
                 started = true;
-                World::discover(hc, &Config::default()).ok()
+                World::discover_until(hc, &Config::default(), Some(&cancelled)).ok()
             });
             let Some(Some(mut world)) = found else {
                 // A failed spawn never entered the check. A returned error
@@ -62,7 +62,7 @@ impl Scan {
             };
             // Only the counts are needed. Never print terminal contents or
             // use host/SSH details, account identifiers or hc diagnostics.
-            world.terminals.clear();
+            let terminals = std::mem::take(&mut world.terminals);
             let machines = world.machines.clone();
             if tx.send(Update::Discovered(world)).is_err() {
                 return;
@@ -73,7 +73,7 @@ impl Scan {
                 let worker = || {
                     while !cancelled() && Instant::now() < deadline {
                         let Some((i, m)) = queue.lock().unwrap().next() else { break };
-                        probe_machine(i, m, deadline, &cancelled, &tx);
+                        probe_machine(i, m.clone(), &terminals, deadline, &cancelled, &tx);
                     }
                 };
                 for _ in 0..machines.len().min(8) {
@@ -97,7 +97,8 @@ impl Drop for Scan {
 
 fn probe_machine(
     i: usize,
-    m: &Machine,
+    mut m: Machine,
+    terminals: &[serde_json::Value],
     deadline: Instant,
     cancelled: &(dyn Fn() -> bool + Sync),
     tx: &mpsc::Sender<Update>,
@@ -106,15 +107,24 @@ fn probe_machine(
     // load command extra transport time, reserving the longer login budget
     // for a peer that answers. Reuse the same cancellable connection.
     let first = Instant::now() + FIRST_REPLY_LIMIT;
-    let pending = AtomicBool::new(m.on.is_some());
+    let pending = AtomicBool::new(true);
     let stop = || cancelled() || (pending.load(Ordering::Relaxed) && Instant::now() >= first);
     Hc::probe_until(deadline.saturating_duration_since(Instant::now()), Some(&stop), |hc| {
         let load = pool::load(hc, m.on.as_deref(), 1.0);
-        if stop() && load.is_none() {
+        if stop() {
+            return;
+        }
+        let capacity = m.read_capacity(hc, terminals);
+        if stop() {
             return;
         }
         pending.store(false, Ordering::Relaxed);
-        inspect(hc, m, deadline, load, |facts| {
+        if capacity.is_err() {
+            let _ = tx.send(Update::UnknownUsage(i));
+            return;
+        }
+        let _ = tx.send(Update::Capacity(i, m.agents, m.jobs));
+        inspect(hc, &m, deadline, load, |facts| {
             let _ = tx.send(Update::Machine(i, facts.clone()));
         });
     });
@@ -222,10 +232,21 @@ impl Fleet {
         match update {
             Update::Discovered(world) => {
                 self.machines = world.machines;
+                // A connected link alone says nothing about free slots.
+                for m in self.machines.iter_mut().filter(|m| m.reachable()) {
+                    m.state = "checking".into();
+                }
                 self.facts.clear();
                 self.stage = Stage::Checking;
                 self.include_config(cfg);
             }
+            Update::Capacity(i, agents, jobs) => {
+                let m = &mut self.machines[i];
+                m.state = "connected".into();
+                m.agents = agents;
+                m.jobs = jobs;
+            }
+            Update::UnknownUsage(i) => self.machines[i].state = "usage_unknown".into(),
             Update::Machine(i, mut facts) => {
                 self.machines[i].load = facts.load.take();
                 self.facts[i] = facts;
@@ -233,7 +254,10 @@ impl Fleet {
             Update::NoReply(i) => self.machines[i].state = "unresponsive".into(),
             Update::Done => {
                 self.stage = Stage::Ready;
-                for (m, f) in self.machines.iter().zip(&mut self.facts) {
+                for (m, f) in self.machines.iter_mut().zip(&mut self.facts) {
+                    if m.state == "checking" {
+                        m.state = "unresponsive".into();
+                    }
                     if m.reachable() {
                         for login in &mut f.login {
                             login.get_or_insert(Readiness::Unavailable);

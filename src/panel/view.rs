@@ -205,7 +205,7 @@ impl Panel {
             };
             let line = if matches!(self.fleet.stage, Stage::NoCore | Stage::TimedOut) {
                 format!("{name}  {}", dim("Unknown"))
-            } else if self.fleet.stage == Stage::Starting {
+            } else if self.fleet.stage == Stage::Starting || m.state == "checking" {
                 format!("{name}  {}", dim("Checking"))
             } else if !m.reachable() {
                 let label = match report::state(m) {
@@ -213,6 +213,7 @@ impl Panel {
                     "unlinked" => "Unlinked",
                     "connecting" => "Connecting",
                     "unresponsive" => "No reply",
+                    "usage_unknown" => "Slots unknown",
                     _ => "Offline",
                 };
                 let help = if w >= 69 { format!("  {}", dim(report::connection(m))) } else { String::new() };
@@ -399,7 +400,9 @@ impl Panel {
             rows.push(format!("{}  {}{}{}", bold(field.title()), left, accent("_"), clean(&right)));
         } else if narrow {
             rows.push(dim(field.source(&self.draft, name)));
-        } else if let Some(m) = name.and_then(|n| self.fleet.machines.iter().find(|m| m.name == n && m.reachable())) {
+        } else if let Some(m) = name.and_then(|n| self.fleet.machines.iter().find(|m| {
+            self.fleet.stage.has_snapshot() && m.name == n && m.reachable()
+        })) {
             if matches!(field, Field::Agents | Field::Jobs) {
                 let (kind, label) = if field == Field::Agents { (Kind::Agent, "agent") } else { (Kind::Job, "job") };
                 let active = crate::out::plural(m.used(kind) as usize, label);

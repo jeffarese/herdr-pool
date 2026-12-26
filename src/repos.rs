@@ -353,7 +353,7 @@ fn rm(argv: &[String]) -> Result<i32> {
         // Every repository's copy went: the pool's folder there goes too.
         if all && whole {
             let env = pool::env_for(&mut hc, m);
-            match sync::sweep(&mut hc, m, logs, &env) {
+            match sync::sweep(&mut hc, m, logs, &env, &mark(&world.me.id)) {
                 Ok(d) => {
                     left.extend(d.logs.iter().map(|p| (m.name.clone(), None, p.clone())));
                     if !d.logs_deleted.is_empty() {
@@ -506,6 +506,7 @@ fn mark(by: &str) -> Lease {
         since: crate::state::now_ms(),
         by: by.into(),
         claim: None,
+        collector: None,
         pulled: None,
     }
 }
@@ -537,6 +538,7 @@ fn delete_on(hc: &mut Hc, world: &World, m: &Machine, key: &str, force: bool, lo
         let (Ok(slot), Some(l)) = (slot.parse::<u32>(), lease) else { continue };
         match jobs::give_back(hc, world, m, key, slot, l, force, false, &env, here) {
             GaveBack::Freed(job) => freed.push(job),
+            GaveBack::Protected(job, reason) => holds.push(format!("{job}. {reason}")),
             GaveBack::Busy(job) => holds.push(format!("{job} is still at work there (herdr-pool rm {job} ends it)")),
             GaveBack::Kept(job) => holds.push(format!("{job} has work you haven't pulled (herdr-pool pull {job}, or --force drops it)")),
             GaveBack::Unsure(job, why) => holds.push(format!("{job}: couldn't tell whether its work was pulled ({why}); --force drops it")),
@@ -546,21 +548,23 @@ fn delete_on(hc: &mut Hc, world: &World, m: &Machine, key: &str, force: bool, lo
         let _ = sync::reopen(hc, m, key, &mark);
         return Done::Kept(holds);
     }
-    match sync::delete_copy(hc, m, key, logs, &env) {
+    match sync::delete_copy(hc, m, key, logs, &env, &mark) {
         Ok(d) => {
             let _ = sync::forget_copy(hc, m, key, &mark);
             crate::trust::forget(m, key);
             // Their finished terminals go too, as gc takes them.
             for t in world.terminals.iter().filter(|t| !pool::is_live(t)) {
                 let on_m = world.machine_of(t["address"].as_str().unwrap_or_default()).is_some_and(|x| x.name == m.name);
-                if on_m && pool::label(t, JOB).is_some_and(|j| freed.iter().any(|f| f == j)) {
+                if on_m && pool::label(t, JOB).is_some_and(|j| freed.iter().any(|f| f == j))
+                    && matches!(jobs::still_there(hc, t), Ok(true))
+                {
                     let _ = hc.call("terminal.rm", json!({"terminal": t["address"]}));
                 }
             }
             Done::Deleted(d)
         }
         Err(e) => {
-            let _ = sync::reopen(hc, m, key, &mark);
+            let _ = sync::bounded(|line| sync::reopen(line, m, key, &mark));
             Done::Failed(e.msg)
         }
     }

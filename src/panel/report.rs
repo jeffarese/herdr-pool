@@ -24,6 +24,8 @@ pub fn memory(l: &Load) -> f64 {
 pub fn state(m: &Machine) -> &'static str {
     match m.state.as_str() {
         "connected" => "connected",
+        "checking" => "checking",
+        "usage_unknown" => "usage_unknown",
         "connecting" => "connecting",
         "needs_login" => "needs_login",
         "unlinked" => "unlinked",
@@ -35,6 +37,8 @@ pub fn state(m: &Machine) -> &'static str {
 pub fn connection(m: &Machine) -> String {
     let name = out::quote(&clean(&m.name));
     match state(m) {
+        "checking" => "Checking running jobs and reservations.".into(),
+        "usage_unknown" => "Could not check slot reservations. Refresh to retry.".into(),
         "needs_login" => format!("Run hc machine login {name}"),
         "unlinked" => "Not linked. Run herdr-pool add <ssh-host>.".into(),
         "connecting" => "Connecting to hc. Refresh to check again.".into(),

@@ -101,14 +101,14 @@ def script(path, body):
 
 
 class Lab:
-    def __init__(self, base):
+    def __init__(self, base, extra=()):
         self.base = base
         self.repo = base / "laptop/shop"
         self.repo.mkdir(parents=True)
         self.config = base / "laptop/.config/herdr-pool/config.toml"
         self.worker = base / "mini/.herdr-pool"
         self.env = {}
-        for m in ("laptop", "studio", "mini"):
+        for m in ("laptop", *extra, "studio", "mini"):
             home = base / m
             (home / "bin").mkdir(parents=True)
             (home / ".config/herdr-pool").mkdir(parents=True)
