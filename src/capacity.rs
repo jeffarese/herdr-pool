@@ -20,7 +20,7 @@ pub use crate::sync::{Install, Setup};
 
 /// Successive terminals in a lane share a slot. An earlier shard finishing
 /// must never resolve a later shard's uncertain start.
-const STEP: &str = "herdr-pool.step";
+pub(crate) const STEP: &str = "herdr-pool.step";
 const ATTEMPTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

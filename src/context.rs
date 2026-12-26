@@ -263,7 +263,8 @@ impl JobContext {
     }
 
     pub fn forget(hc: &mut Hc, host: &Machine, operation: &str) -> Result<()> {
-        if let Some((_, version)) = Self::stored(hc, host, operation)? {
+        if let Some((job, version)) = Self::stored(hc, host, operation)? {
+            crate::activity::forget(hc, host, &job);
             let name = format!("herdr-pool-job-{operation}");
             hc.doc_set(host.on.as_deref(), &name, &serde_json::Value::Null, version)
                 .map_err(|_| Error::new("couldn't clear the private job context"))?;

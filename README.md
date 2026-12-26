@@ -6,7 +6,7 @@ Your machines as one pool for coding agents and test runs, built on
 [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`).
 
 ```sh
-herdr-pool run claude "Fix the flaky test in src/auth.ts"   # on whichever machine has room
+herdr-pool run --name fix-the-flaky claude "Fix the flaky test in src/auth.ts"
 herdr-pool test -- npx vitest run                           # one suite, split across machines
 herdr-pool pull fix-the-flaky --apply                       # the agent's work, into your tree
 ```
@@ -236,9 +236,9 @@ there: their session logs (`~/.claude/projects/<tree>`) stay unless you add
 
 | | |
 |---|---|
-| `status` | Machines: state, CPU, free memory, agents and jobs against their caps |
+| `status` | Machine roles, CPU, free memory, live and reserved slots, and current work |
 | `run <prog> [task]` | Start an agent, template or command where there is room (`--on`, `--needs`, `--count N`, `--here`, `--wait-slot`) |
-| `ls` | Jobs on every machine, with state and tree |
+| `ls` | Jobs, trees and addresses, with [activity under each shared agent](docs/sharing.md#following-a-job) |
 | `wait [job...]` | Until they stop working (`--any`, `--tail N`). Inside hc, `hc wait --children` does this |
 | `diff <job>` / `cat <job> <path>` | Its changes so far, or a file from its tree |
 | `pull <job>` | Its work as branch `pool/<job>`; `--apply` puts it in your work tree |
@@ -263,7 +263,7 @@ to it. Every job is an hc terminal, and the ADDRESS column of `ls` (`t3`, or
 its own.
 
 ```sh
-herdr-pool run claude "Fix the flaky test"   # prints its address, e.g. t3
+herdr-pool run --name fix-the-flaky claude "Fix the flaky test"
 hc attach t3                                 # watch or take over; ctrl+\ detaches
 hc send t3 "now add a test for it"           # a prompt, without attaching
 herdr-pool pull fix-the-flaky                # its work, as branch pool/fix-the-flaky

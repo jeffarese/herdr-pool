@@ -60,6 +60,10 @@ impl Slot {
         self.shared.as_ref().map(|s| s.job.operation_id.as_str())
     }
 
+    pub fn context(&self) -> Option<&JobContext> {
+        self.shared.as_ref().map(|s| &s.job)
+    }
+
     pub(super) fn publish(&self, hc: &mut Hc) -> Result<()> {
         if let Some(s) = &self.shared {
             s.job.publish(hc, &s.host)?;
