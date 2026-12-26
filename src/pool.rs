@@ -20,6 +20,7 @@ pub const BASE: &str = "herdr-pool.base";
 pub const RUN: &str = "herdr-pool.run";
 pub const OPERATION: &str = "herdr-pool.operation";
 pub const PARENT: &str = "herdr-pool.parent";
+pub const HOST: &str = "herdr-pool.host";
 /// The short-lived terminal `reply_address` starts to learn a machine's name for us.
 pub const PROBE_LABEL: &str = "herdr-pool.probe";
 
@@ -29,6 +30,7 @@ pub struct Me {
     pub version: String,
 }
 
+#[derive(Clone)]
 pub struct Machine {
     /// `local`, or what hc calls it (`studio` in `studio/t7`).
     pub name: String,
@@ -308,7 +310,7 @@ impl Machine {
         self.pressure(kind, self.load.as_ref(), self.used(kind).saturating_add(extra), self.cap(kind, d))
     }
 
-    fn pressure(&self, kind: Kind, load: Option<&Load>, used: u32, cap: u32) -> f64 {
+    pub(crate) fn pressure(&self, kind: Kind, load: Option<&Load>, used: u32, cap: u32) -> f64 {
         let cpu = load
             .filter(|l| l.ncpu > 0 && l.load1.is_finite() && l.load1 >= 0.0)
             .map_or(0.5, |l| l.load1 / f64::from(l.ncpu));

@@ -1,0 +1,35 @@
+//! Run real CLI processes against one versioned, isolated hc fixture.
+fn exercise(scenario: &str) {
+    let result = std::process::Command::new("python3")
+        .args(["-I", "-S", "tests/placement.py", env!("CARGO_BIN_EXE_herdr-pool"), scenario])
+        .status();
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => eprintln!("placement fixture needs Python 3"),
+        other => assert!(other.unwrap().success()),
+    }
+}
+
+#[test]
+fn routes_and_pins() {
+    exercise("routing");
+}
+
+#[test]
+fn reservations_and_tree_ownership() {
+    exercise("sharing");
+}
+
+#[test]
+fn shard_results_and_recovery() {
+    exercise("lanes");
+}
+
+#[test]
+fn competing_processes_and_cancellation() {
+    exercise("races");
+}
+
+#[test]
+fn agents_and_stalled_peer() {
+    exercise("compatibility");
+}

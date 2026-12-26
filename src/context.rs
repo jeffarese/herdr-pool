@@ -5,6 +5,7 @@
 use crate::config::{Config, Defaults, RepoConf};
 use crate::error::{Error, Result};
 use crate::git::Repo;
+use crate::hc::Hc;
 use crate::policy::{valid_name, Limits, Policy};
 use crate::pool::Machine;
 use serde::{Deserialize, Serialize};
@@ -138,7 +139,7 @@ pub struct JobContext {
 }
 
 /// Operation IDs must also be unique across processes, cores and restarts.
-fn new_id() -> Result<String> {
+pub(crate) fn new_id() -> Result<String> {
     let mut bytes = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
@@ -222,6 +223,52 @@ impl JobContext {
         let job: Self = serde_json::from_slice(bytes).map_err(|_| Error::new("invalid job context"))?;
         job.validate()?;
         Ok(job)
+    }
+
+    /// One private document per operation on its host. The terminal carries
+    /// only stable IDs, never the serialized context or the setup command.
+    pub fn publish(&self, hc: &mut Hc, host: &Machine) -> Result<()> {
+        self.validate()?;
+        if self.host_id != host.id {
+            fail!("job context belongs to a different core");
+        }
+        let value = serde_json::to_value(self).map_err(|_| Error::new("cannot encode job context"))?;
+        let name = format!("herdr-pool-job-{}", self.operation_id);
+        match hc.doc_set(host.on.as_deref(), &name, &value, 0) {
+            Ok(version) if version > 0 => Ok(()),
+            _ => fail!("couldn't save the private job context on {}", host.name),
+        }
+    }
+
+    pub fn read(hc: &mut Hc, host: &Machine, operation: &str) -> Result<Option<Self>> {
+        Ok(Self::stored(hc, host, operation)?.map(|(job, _)| job))
+    }
+
+    fn stored(hc: &mut Hc, host: &Machine, operation: &str) -> Result<Option<(Self, u64)>> {
+        if !is_id(operation) {
+            fail!("invalid job operation ID");
+        }
+        let name = format!("herdr-pool-job-{operation}");
+        let (value, version) = hc.doc_get(host.on.as_deref(), &name)
+            .map_err(|_| Error::new("couldn't read the private job context"))?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        let job: Self = serde_json::from_value(value).map_err(|_| Error::new("invalid job context"))?;
+        job.validate()?;
+        if version == 0 || job.host_id != host.id || job.operation_id != operation {
+            fail!("unexpected job context on {}", host.name);
+        }
+        Ok(Some((job, version)))
+    }
+
+    pub fn forget(hc: &mut Hc, host: &Machine, operation: &str) -> Result<()> {
+        if let Some((_, version)) = Self::stored(hc, host, operation)? {
+            let name = format!("herdr-pool-job-{operation}");
+            hc.doc_set(host.on.as_deref(), &name, &serde_json::Value::Null, version)
+                .map_err(|_| Error::new("couldn't clear the private job context"))?;
+        }
+        Ok(())
     }
 }
 

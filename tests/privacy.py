@@ -247,6 +247,11 @@ esac""")
     doctor = cli("doctor", "--refresh", "--on", "studio", expected=1)
     assert "claude 1.2.3 (signed out)" in doctor and "sign in on that computer" in doctor
     (studio / "out").unlink()
+    # These compatibility checks exercise manual, legacy launches, including
+    # a host without a working Python login check. Shared runs are covered
+    # separately by the placement fixture with versioned capacity documents.
+    for home in [local, studio, mini]:
+        (home / "legacy").touch()
     cfg.write_text("[defaults]\ntrust = false\n")
     cli("run", "--on", "studio", "--name", "manual", "reviewer", "Review changes")
     assert profile.read_text() == initial and not (root / "edits").exists()
