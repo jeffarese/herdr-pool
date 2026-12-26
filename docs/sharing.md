@@ -223,6 +223,42 @@ Use `r` to recheck logins immediately, especially after signing in.
   their readiness alongside the tasks and their activity. `NO_COLOR=1`
   keeps keyboard controls in a terminal and turns off color.
 
+### Edit one computer
+
+Select a computer and press **e**. The saved settings belong to that
+computer and apply to everyone sending it work. **Caller** shows the
+limit from this caller's `config.toml`, including any machine override.
+**Effective** shows the stricter of the draft and caller limits. Another
+caller can have tighter limits. Saving leaves every TOML file alone.
+
+* **Pause new work** stops new starts. Existing work and reservations can
+  finish, even if you also lower the slot limit below current use.
+* **Host agents** picks programs from `defaults.agents`. Use Space to
+  change a selection and Enter to apply it to the draft. A new host also
+  lends compute by default. A saved compute opt-out stays in effect.
+* **Lend compute** allows installs, checks and direct pool commands.
+  Leave it off on a laptop that should host agents in ready trees while
+  other computers handle checks. A cold install needs compute on the host.
+* **Trusted helpers** controls where this host can send checks. To add
+  `mini` for `studio`, turn on lending on `mini`, then edit `studio` and
+  select `mini` under **Trusted helpers**. The host needs a direct hc link.
+
+Use the arrows or **j** and **k** to move. Type a number to replace a
+limit, then press Enter. Esc cancels an input. Esc from the main form
+discards the draft. **r** refreshes live data without changing your draft.
+
+Press **s** to review. First enrollment, new roles and additional trusted
+helpers require the same disclosure as setup. Read it, using Page Down if
+needed. Type **y** to agree and save. Enter defaults to No. For other
+edits, such as a pause, press Enter to save the reviewed changes.
+
+If someone else changes the policy, the panel keeps your draft and shows
+the latest saved values. Press **l** on the form to discard your draft
+and load them. If a save loses its reply, the panel checks the target
+again. When it cannot confirm the result, reconnect, press **r** and
+check the saved values before retrying. Quitting during a save cannot
+undo a write that reached the target.
+
 ## Preparing a helper
 
 For a shared agent with a pool worktree and an approved helper, `run`

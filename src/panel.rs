@@ -1,6 +1,7 @@
-//! Live, read-only view of the pool. Terminal I/O stays on the main thread.
+//! Live view of the pool. Terminal I/O stays on the main thread.
 //! Each batch publishes discovery and individual peer readings as they arrive.
 mod computer;
+mod editor;
 mod refresh;
 mod render;
 mod screen;
@@ -27,7 +28,10 @@ See computers, agent logins, load, limits and work across the pool.
   Up/Down or k/j    select a computer
   Enter or Tab      open details, then use Up/Down or PgUp/PgDn to scroll
   Left/Right        change computer in details
-  Esc               return to the overview
+  e                 edit one computer for all callers
+  s                 review changes, then explicitly save or go back
+  l in editor       reload saved settings and discard the draft
+  Esc               cancel an input, discard a draft or leave details
   r                 refresh now, including agent logins
   ?                 show controls and recovery commands
   q or Ctrl-C       quit
@@ -67,6 +71,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
     let mut terminal = screen::Terminal::enter()?;
     terminal.draw(&mut panel)?;
     let mut batch: Option<Batch> = None;
+    let mut writer: Option<editor::Writer> = None;
     let mut caches = BTreeMap::new();
     let mut next = Instant::now();
     let mut repaint = next;
@@ -75,12 +80,18 @@ pub fn run(argv: &[String]) -> Result<i32> {
         if crate::signal::stopped() {
             return Ok(130);
         }
-        if batch.is_none() && Instant::now() >= next {
+        let mut changed = false;
+        if writer.as_ref().is_some_and(editor::Writer::finished) {
+            panel.saved(writer.take().expect("active save").finish());
+            changed = true;
+            force = true;
+            next = Instant::now();
+        }
+        if writer.is_none() && batch.is_none() && Instant::now() >= next {
             next = Instant::now() + INTERVAL;
             batch = Some(Batch::start(panel.cfg.clone(), std::mem::take(&mut caches), force)?);
             force = false;
         }
-        let mut changed = false;
         if let Some(active) = &batch {
             for update in active.receiver.try_iter() {
                 panel.apply(update);
@@ -107,6 +118,13 @@ pub fn run(argv: &[String]) -> Result<i32> {
             let key = ui::event_key(crossterm::event::read()?);
             match panel.key(key) {
                 Action::Quit(code) => return Ok(code),
+                Action::Save => {
+                    // A reading started before this edit must never appear
+                    // as its result. Restart discovery once writing ends.
+                    drop(batch.take());
+                    caches.clear();
+                    writer = panel.start_save();
+                }
                 Action::Refresh => {
                     // A burst of refresh keys can request only one successor.
                     if let Some(active) = &batch {
@@ -134,6 +152,7 @@ enum Focus {
 #[derive(Debug, Eq, PartialEq)]
 enum Action {
     Quit(i32),
+    Save,
     Refresh,
     Draw,
     Ignore,
@@ -154,6 +173,9 @@ struct Panel {
     scroll: usize,
     max_scroll: usize,
     page: usize,
+    editor: Option<editor::Editor>,
+    notice: Option<editor::Notice>,
+    review_visible: bool,
 }
 
 impl Panel {
@@ -213,17 +235,22 @@ impl Panel {
     }
 
     fn move_to(&mut self, index: usize) {
+        self.notice = None;
         self.selected = index.min(self.order.len().saturating_sub(1));
         self.scroll = 0;
     }
 
     fn key(&mut self, key: Key) -> Action {
+        if self.editor.is_some() {
+            return self.editor_key(key);
+        }
         let overview = self.focus == Focus::Overview;
         let step = self.page.saturating_sub(1).max(1);
         match key {
             Key::Quit => return Action::Quit(130),
             Key::Char('q' | 'Q') => return Action::Quit(0),
             Key::Char('r' | 'R') => return Action::Refresh,
+            Key::Char('e' | 'E') if self.focus != Focus::Help => self.open_editor(),
             Key::Esc if overview => return Action::Quit(0),
             Key::Esc | Key::Enter | Key::Tab | Key::Char('?') => {
                 self.focus = match (self.focus, key) {

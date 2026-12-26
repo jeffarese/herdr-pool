@@ -10,11 +10,11 @@ use serde_json::json;
 use std::io::{self, Write};
 use unicode_width::UnicodeWidthChar;
 
-fn rule(width: usize) -> String {
+pub(super) fn rule(width: usize) -> String {
     ui::dim(if ui::g().pipe == "|" { "-" } else { "─" }.repeat(width))
 }
 
-fn sides(left: &str, right: &str, width: usize) -> String {
+pub(super) fn sides(left: &str, right: &str, width: usize) -> String {
     let n = width.saturating_sub(ui::width(right));
     if n < 8 {
         return ui::fit(left, width);
@@ -191,7 +191,7 @@ fn slots(row: &Computer<'_>, agents: bool) -> String {
     text
 }
 
-fn wrap(lines: &mut Vec<String>, text: &str, width: usize, indent: usize) {
+pub(super) fn wrap(lines: &mut Vec<String>, text: &str, width: usize, indent: usize) {
     let width = width.saturating_sub(indent).max(1);
     if ui::width(text) <= width {
         lines.push(format!("{:indent$}{text}", ""));
@@ -302,7 +302,7 @@ fn resources(row: &Computer<'_>, width: usize, expanded: bool) -> Vec<String> {
         );
     }
     if row.info.paused {
-        wrap(&mut lines, &ui::warn("Paused. Current work can finish. No new starts."), width, 0);
+        wrap(&mut lines, &ui::warn("Paused. Current work can finish."), width, 0);
     } else if row.machine.conf.disabled {
         wrap(&mut lines, &ui::warn(format!("Manual placement only. Use --on {}.", row.name)), width, 0);
     } else if row.info.role == "coordinator" {
@@ -458,6 +458,22 @@ fn details(rows: &[Computer<'_>], index: usize, width: usize, full: bool) -> Vec
         }
         wrap(&mut about, &format!("Checks from  {}", sources.join(", ")), left, 0);
     }
+    if !row.lost && row.info.capacity_known && !row.info.paused {
+        let other_host = rows.iter().find(|h| h.machine.id != row.machine.id && !h.info.hosts.is_empty());
+        if row.info.lends_compute && sources.is_empty() && rows.iter().all(|r| r.info.capacity_known) {
+            if let Some(host) = other_host {
+                wrap(&mut about, &format!("For agent checks, edit {} and add {} to Trusted helpers.", host.name, row.name), left, 0);
+            }
+        }
+        if !row.info.lends_compute && !sources.is_empty() {
+            wrap(&mut about, &format!("{} trusts this computer. Turn on Lend compute for checks.", sources[0]), left, 0);
+        }
+        if let Some(policy) = row.capacity.and_then(|c| c.policy.as_ref()) {
+            for h in rows.iter().filter(|h| policy.helpers.contains(&h.machine.id) && h.info.capacity_known && !h.info.lends_compute) {
+                wrap(&mut about, &format!("To use {}, edit it and turn on Lend compute.", h.name), left, 0);
+            }
+        }
+    }
     let agents = logins(row, left, expanded);
     if !agents.is_empty() {
         if split || full {
@@ -488,6 +504,10 @@ fn help(width: usize) -> Vec<String> {
         "PgUp / PgDn           Move a page at a time",
         "Home / End            Jump to the start or end",
         "r                     Refresh now and recheck logins",
+        "e                     Edit hosting, compute, helpers, pause and limits",
+        "s in editor           Review changes before saving to the selected computer",
+        "l in editor           Load saved settings and discard the draft",
+        "Esc in editor         Cancel an input or discard the draft",
         "Esc                   Back to overview, then quit",
         "q / Ctrl-C            Quit",
     ] {
@@ -511,9 +531,9 @@ fn help(width: usize) -> Vec<String> {
 fn footer(focus: Focus, width: usize) -> String {
     let short = width < 68;
     let text = match focus {
-        Focus::Overview if !short => "Up/Down select    Enter details    r refresh    ? help    q quit",
-        Focus::Overview => "j/k move  Enter details  ? help  q quit",
-        Focus::Details if !short => "Up/Down scroll    Left/Right computer    Esc back    r refresh    q quit",
+        Focus::Overview if !short => "Up/Down select   Enter details   e edit   r refresh   ? help   q quit",
+        Focus::Overview => "j/k move  e edit  Enter details  ? help  q quit",
+        Focus::Details if !short => "Up/Down scroll   Left/Right computer   e edit   Esc back   r refresh   q quit",
         Focus::Details | Focus::Help => "j/k scroll  Esc back  q quit",
     };
     if width < 30 {
@@ -525,13 +545,24 @@ fn footer(focus: Focus, width: usize) -> String {
 
 pub(super) fn frame(p: &mut Panel, width: usize, height: usize) -> Vec<String> {
     if width < 10 || height < 3 {
+        p.review_visible = false;
         return vec![if width < ui::width(ui::g().more) { String::new() } else { ui::fit("q quit", width) }];
     }
     let rows = p.computers();
     let mut lines = vec![heading(p, &rows, width)];
+    if let Some(editor) = &p.editor {
+        let frame = editor.frame(p, &rows, lines, width, height);
+        p.scroll = frame.scroll;
+        p.page = frame.page;
+        p.max_scroll = frame.max;
+        p.review_visible = frame.review_visible;
+        return frame.lines;
+    }
     let body = height.saturating_sub(3);
     let (mut scroll, mut page, mut max) = (0, 1, 0);
-    if height >= 27 {
+    if let Some(note) = &p.notice {
+        lines.push(note.line(p, width));
+    } else if height >= 27 {
         lines.push(String::new());
     }
     if p.focus == Focus::Help || (p.focus == Focus::Details && !rows.is_empty()) {
@@ -549,7 +580,7 @@ pub(super) fn frame(p: &mut Panel, width: usize, height: usize) -> Vec<String> {
             lines.push(ui::dim("Reading computers and work..."));
         }
     } else {
-        if (19..27).contains(&height) {
+        if p.notice.is_none() && (19..27).contains(&height) {
             lines.push(String::new());
         }
         let max_rows = if height >= 18 { (height / 3).clamp(4, 10) } else { body.max(2) };

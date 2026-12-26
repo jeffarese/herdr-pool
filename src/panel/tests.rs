@@ -27,7 +27,7 @@ fn machine(name: &str) -> Machine {
     }
 }
 
-fn world() -> World {
+pub(super) fn world() -> World {
     let machines = ["local", "studio", "mini"].map(machine).into();
     let agent = json!({"address":"studio/t1","state":"live","labels":{
         JOB:"parser", KIND:"agent", AGENT:"codex", HOST:"studio-id", PARENT:PARENT_ID, OPERATION:AGENT_ID
@@ -59,13 +59,13 @@ fn report(id: &str) -> Report {
     }
 }
 
-fn discover(p: &mut Panel, w: World) {
+pub(super) fn discover(p: &mut Panel, w: World) {
     let order = refresh::computers(&w);
     p.apply(Update::Discovery(Arc::new(w), order));
     p.rebuild();
 }
 
-fn fixture() -> Panel {
+pub(super) fn fixture() -> Panel {
     let mut p = Panel::default();
     discover(&mut p, world());
     for id in ["local-id", "studio-id", "mini-id"] {
@@ -87,7 +87,7 @@ fn fixture() -> Panel {
     p
 }
 
-fn frame(p: &mut Panel, cols: usize, rows: usize) -> String {
+pub(super) fn frame(p: &mut Panel, cols: usize, rows: usize) -> String {
     let lines = render::frame(p, cols.saturating_sub(1), rows);
     assert!(lines.len() <= rows);
     for line in &lines {

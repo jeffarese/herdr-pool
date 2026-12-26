@@ -229,13 +229,19 @@ impl Snapshot {
 
     /// Passing None opts out while retaining any live reservations.
     pub fn save_policy(&self, hc: &mut impl Documents, m: &Machine, policy: Option<Policy>) -> Result<()> {
-        if let Some(p) = &policy {
-            p.validate()?;
-        }
-        if !self.save(hc, m, Document { policy, ..self.doc.clone() })? {
+        if !self.try_save_policy(hc, m, policy)? {
             fail!("capacity changed on {}. Reload before saving again", m.name);
         }
         Ok(())
+    }
+
+    /// False is a confirmed conflict. A transport error may mean a lost
+    /// acknowledgment, so a caller must check before offering to retry.
+    pub(crate) fn try_save_policy(&self, hc: &mut impl Documents, m: &Machine, policy: Option<Policy>) -> Result<bool> {
+        if let Some(p) = &policy {
+            p.validate()?;
+        }
+        self.save(hc, m, Document { policy, ..self.doc.clone() })
     }
 
     /// On conflict, re-read and re-evaluate policy and occupancy.
