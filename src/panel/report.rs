@@ -9,6 +9,7 @@ use crate::pool::{Kind, Load, Machine, LOCAL};
 use serde_json::{json, Value};
 
 pub const CORE_HELP: &str = "Cannot reach herdr-core. Run herdr-pool init, then refresh.";
+pub const SLOW_HELP: &str = "Discovery timed out. A computer may be asleep. Refresh to try again.";
 pub const FIRST: &str = "Add a computer with herdr-pool init or herdr-pool add <ssh-host>.";
 
 pub fn cpu(l: &Load) -> f64 {
@@ -25,6 +26,7 @@ pub fn state(m: &Machine) -> &'static str {
         "connecting" => "connecting",
         "needs_login" => "needs_login",
         "unlinked" => "unlinked",
+        "unresponsive" => "unresponsive",
         _ => "offline",
     }
 }
@@ -35,6 +37,7 @@ pub fn connection(m: &Machine) -> String {
         "needs_login" => format!("Run hc machine login {name}"),
         "unlinked" => "Not linked. Run herdr-pool add <ssh-host>.".into(),
         "connecting" => "Connecting to hc. Refresh to check again.".into(),
+        "unresponsive" => "Wake it or check the network, then refresh.".into(),
         _ => "Check the network. Run herdr-pool doctor.".into(),
     }
 }
@@ -87,9 +90,12 @@ impl Panel {
     pub fn report(&self, as_json: bool) {
         let cfg = &self.draft.current;
         let d = &cfg.defaults;
-        let core = self.fleet.stage != Stage::NoCore;
+        let core = self.fleet.stage.has_snapshot();
+        let timed_out = self.fleet.stage == Stage::TimedOut;
         let picks = self.fleet.preview(cfg);
-        let hint = if !core {
+        let hint = if timed_out {
+            SLOW_HELP
+        } else if !core {
             CORE_HELP
         } else if self.fleet.machines.len() == 1 {
             FIRST
@@ -115,7 +121,8 @@ impl Panel {
             println!(
                 "{}",
                 json!({
-                    "core_available":core, "hint":hint, "defaults":{"max_agents":d.max_agents, "max_jobs":d.max_jobs, "local":d.local},
+                    "core_available":(!timed_out).then_some(core), "discovery_timed_out":timed_out,
+                    "hint":hint, "defaults":{"max_agents":d.max_agents, "max_jobs":d.max_jobs, "local":d.local},
                     "machines":machines,
                     "preview":{"codex":choice(&picks[0]), "claude":choice(&picks[1]), "build_from_here":choice(&picks[2]),
                         "remote_agent_worker":null}

@@ -63,10 +63,18 @@ def fake_hc():
         if method == "server.status":
             result = {"core": {"id": "laptop", "name": "PRIVATE_CORE_CANARY"}}
         elif method == "terminal.list":
+            if scenario == "sleeping-peer":
+                # hc waits three seconds for a linked computer that fell asleep.
+                # Its connection still says connected in the aggregate reply.
+                time.sleep(3)
+            if scenario == "stuck-list":
+                signal.pause()
             result = {"machines": machines, "terminals": terminals}
         elif method == "machine.exec":
             argv = p["argv"]
             code, text = 0, ""
+            if scenario == "sleeping-peer" and on == "mini":
+                signal.pause()
             if scenario == "hung" and on == "studio":
                 with open(Path.home() / "hung", "w") as pipe:
                     print(os.getpid(), file=pipe)
@@ -79,6 +87,8 @@ def fake_hc():
             elif "__HERDR_POOL_PATH__" in argv[2]:
                 text = "__HERDR_POOL_PATH__/usr/bin:/bin__\n"
             elif argv[-1] == "login":
+                if scenario == "stuck-login" and on == "local" and argv[-2] == "claude":
+                    signal.pause()
                 code = {"local": [20, 10], "studio": [20, 20], "mini": [10, 11]}[on][["codex", "claude"].index(argv[-2])]
                 if scenario == "billing" and on == "mini":
                     code = 21
@@ -108,7 +118,7 @@ def fixture(root):
 
 def run(env, *args, status=0):
     result = sp.run([POOL, "config", *args], cwd=env["HOME"], env=env, stdin=sp.DEVNULL,
-                    capture_output=True, timeout=9)
+                    capture_output=True, timeout=16)
     assert result.returncode == status, (result.returncode, result.stdout, result.stderr)
     for stream in [result.stdout, result.stderr]:
         assert b"PRIVATE_" not in stream and b"\033" not in stream, stream
@@ -194,8 +204,73 @@ class Terminal:
             os.close(self.slave)
 
 
+def slow_checks(env):
+    sleepy = dict(env, SCENARIO="sleeping-peer")
+    snapshot = json.loads(run(sleepy, "--json"))
+    assert snapshot["core_available"] is True
+    assert [m["state"] for m in snapshot["machines"]] == ["connected", "connected", "unresponsive", "offline"]
+    assert snapshot["machines"][2]["jobs"] is None
+    assert snapshot["preview"]["build_from_here"]["machine"] == "studio"
+    with Terminal(sleepy) as term:
+        term.frame("Finding computers", timeout=1)
+        term.frame("Edit local", b"\r", timeout=1)
+        term.frame("2 of 4 connected", timeout=9)
+        term.close()
+    timed = json.loads(run(dict(env, SCENARIO="stuck-login"), "--json"))
+    local = timed["machines"][0]
+    assert local["codex"]["verified"]
+    assert "timed out" in local["claude"]["status"] and "connection" not in local["claude"]["remedy"]
+    assert timed["preview"]["claude"]["machine"] == "studio"
+    stuck = json.loads(run(dict(env, SCENARIO="stuck-list"), "--json", status=1))
+    assert stuck["core_available"] is None and "timed out" in stuck["hint"] and "init" not in stuck["hint"]
+    assert stuck["preview"]["codex"]["machine"] is None
+    missing = json.loads(run(dict(env, HERDR_POOL_HC="/nonexistent/hc"), "--json", status=1))
+    assert missing["core_available"] is False and "init" in missing["hint"]
+    print("ok  3s sleeping peer, responsive discovery, hung list vs missing core, login timeout")
+
+
+def editing_checks(env, config):
+    with Terminal(dict(env, NO_COLOR="1"), 200, 60) as term:
+        screen = term.frame("3 of 4 connected")
+        row = next(line for line in screen.splitlines() if "> local" in line)
+        assert row.index("24%") < 50, row
+        term.frame("Edit studio", b"j\r")
+        term.frame("Unsaved changes", b" ")
+        restored = term.frame("3 of 4 connected", b" ")
+        assert "Automatic" in restored and "Unsaved changes" not in restored
+        term.close()
+    assert config.read_text() == CONFIG
+    for settings in ["", "local = false # global\n", "local = true\n[machine.local]\ndisabled = true # local\n",
+                     "local = false\n[machine.local]\ndisabled = true\n"]:
+        before = "[defaults]\n" + settings
+        config.write_text(before)
+        with Terminal(env) as term:
+            term.frame("3 of 4 connected")
+            term.frame("Edit local", b"\r")
+            term.frame("Unsaved changes", b" ")
+            term.frame("3 of 4 connected", b" ")
+            term.close()
+        assert config.read_text() == before
+    config.write_text(CONFIG)
+    config.chmod(0o400)
+    try:
+        with Terminal(env) as term:
+            term.frame("3 of 4 connected")
+            term.frame("Unsaved changes", b"d+")
+            failure = term.frame("Settings not saved.", b"s")
+            assert "read-only" in failure and "Unsaved changes" in failure and "was 4" in failure
+            term.frame("Discard unsaved changes?", b"q")
+            term.close(b"y")
+        assert config.read_text() == CONFIG and config.stat().st_mode & 0o777 == 0o400
+    finally:
+        config.chmod(0o600)
+    print("ok  200 columns, double toggle honours original placement, read-only save keeps draft")
+
+
 def exercise(root):
     env, config = fixture(root)
+    slow_checks(env)
+    editing_checks(env, config)
     assert run(env) == run(env, "--plain")
     result = json.loads(run(env, "--json"))
     assert [m["name"] for m in result["machines"]] == ["local", "studio", "mini", "office"]
@@ -281,7 +356,7 @@ def exercise(root):
         term.frame("3 of 4 connected")
         term.frame("Manual only", b"\r ")
         config.write_text("# external edit\n")
-        term.frame("changed on disk", b"s")
+        assert "Settings not saved." in term.frame("changed on disk", b"s")
         term.close(b"\x03", 130)
     assert config.read_text() == "# external edit\n"
     config.write_text("invalid PRIVATE_FILE_CANARY")
@@ -331,6 +406,39 @@ def exercise(root):
     print("ok  immediate navigation and SIGTERM during hung probe, reaped only own child")
 
 
+def sleeping_worker(lab):
+    """Freeze only the disposable worker just created by this Lab."""
+    lab.config.write_text("")
+    env = lab.env["mini"]
+    home = lab.base / "mini"
+    identity = lab.run("hc", "exec", "--", "sh", "-c", 'echo "$HOME:$HC_SESSION"', host="mini")
+    if identity.stdout.decode().strip() != f"{home}:{env['HC_SESSION']}":
+        raise RuntimeError("expected the disposable mini's home and session")
+    request = b'{"jsonrpc":"2.0","id":1,"method":"server.status","params":{}}\n'
+    replies = sp.run(["hc", "connect"], cwd=home, env=env, input=request, timeout=5,
+                     check=True, capture_output=True).stdout.splitlines()
+    status = next(r["result"] for r in map(json.loads, replies) if r.get("id") == 1)
+    linked = json.loads(lab.run("hc", "machine", "ls").stdout)["machines"]
+    if not any(m["name"] == "mini" and m["id"] == status["core"]["id"] for m in linked):
+        raise RuntimeError("mini does not match the linked test core")
+    pid = status["pid"]
+    if not isinstance(pid, int) or pid <= 1:
+        raise RuntimeError("invalid test core PID")
+    try:
+        os.kill(pid, signal.SIGSTOP)
+        start = time.monotonic()
+        snapshot = json.loads(lab.run("herdr-pool", "config", "--json").stdout)
+        elapsed = time.monotonic() - start
+        assert elapsed < 16 and snapshot["core_available"] is True, snapshot
+        assert {m["name"] for m in snapshot["machines"]} == {"local", "studio", "mini"}
+        mini = next(m for m in snapshot["machines"] if m["name"] == "mini")
+        assert mini["state"] in ("unresponsive", "offline") and mini["jobs"] is None, mini
+        assert snapshot["preview"]["build_from_here"]["machine"] == "studio", snapshot
+        print(f"ok  frozen scratch mini kept local and studio visible, build on studio ({elapsed:.1f}s)")
+    finally:
+        os.kill(pid, signal.SIGCONT)
+
+
 def live_preview():
     """Compare two directions against the real scheduler on disposable hc cores."""
     from exec import Lab, script
@@ -369,6 +477,7 @@ echo "agent $(basename "$HOME")"
                 lab.clean()
                 signed_in.unlink()
                 print(f"ok  preview matched run on {host} and exec on mini with local job slots free")
+            sleeping_worker(lab)
         finally:
             lab.stop()
 

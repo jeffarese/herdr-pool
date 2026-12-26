@@ -61,7 +61,7 @@ pub fn config(argv: &[String]) -> Result<i32> {
             return Ok(130);
         }
         panel.report(json);
-        return Ok(i32::from(panel.fleet.stage == Stage::NoCore));
+        return Ok(i32::from(!panel.fleet.stage.has_snapshot()));
     }
     panel.run()
 }
@@ -161,7 +161,7 @@ impl Panel {
             }
             Key::Char('s') => {
                 if self.draft.dirty() {
-                    self.draft.save()?;
+                    self.draft.save().map_err(|e| Error::new(format!("Settings not saved. {}", e.msg)))?;
                     self.notice = ui::good("Settings saved");
                 } else {
                     self.notice = ui::dim("No pending changes");

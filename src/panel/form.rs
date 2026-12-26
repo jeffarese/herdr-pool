@@ -137,15 +137,24 @@ impl Field {
     }
 
     fn toggle(self, draft: &mut Draft, name: Option<&str>) -> Result<()> {
-        let manual = manual(&draft.current, name);
+        let next_manual = !manual(&draft.current, name);
+        if next_manual == manual(&draft.saved, name) {
+            if name == Some(LOCAL) {
+                draft.restore(None, "local")?;
+            }
+            return draft.restore(name, "disabled");
+        }
         if name == Some(LOCAL) {
-            draft.set(None, "local", Some(manual.into()))?;
-            if manual {
-                draft.set(name, "disabled", None)?;
+            let automatic = !next_manual;
+            if draft.current.defaults.local != automatic {
+                draft.set(None, "local", Some(automatic.into()))?;
+            }
+            if automatic && draft.current.machine(LOCAL).disabled {
+                draft.set(name, "disabled", Some(false.into()))?;
             }
             Ok(())
         } else {
-            draft.set(name, "disabled", Some((!manual).into()))
+            draft.set(name, "disabled", Some(next_manual.into()))
         }
     }
 

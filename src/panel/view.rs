@@ -3,7 +3,7 @@
 
 use super::fleet::{Stage, TOOLS};
 use super::form::{Field, Form};
-use super::report::{self, login, CORE_HELP, FIRST};
+use super::report::{self, login, CORE_HELP, FIRST, SLOW_HELP};
 use super::{clean, Panel};
 use crate::pool::agent::{Method, Readiness};
 use crate::pool::{Kind, Load, Machine, LOCAL};
@@ -75,6 +75,7 @@ impl Panel {
             Stage::Starting => dim("Finding computers"),
             Stage::Checking => dim("Checking logins"),
             Stage::NoCore => warn("hc unavailable"),
+            Stage::TimedOut => warn("Discovery timed out"),
             Stage::Ready => {
                 let online = self.fleet.machines.iter().filter(|m| m.reachable()).count();
                 dim(format!("{online} of {} connected", self.fleet.machines.len()))
@@ -167,7 +168,7 @@ impl Panel {
         let narrow = w < 69;
         let reading_w = if w >= 95 { 14 } else { 5 };
         let tags = w >= 108;
-        let name_w = w.saturating_sub(47 + 2 * reading_w + if tags { 15 } else { 0 });
+        let name_w = w.saturating_sub(47 + 2 * reading_w + if tags { 15 } else { 0 }).min(30);
         if !narrow && room >= 4 {
             rows.push(dim(format!(
                 "{}  {}  {}  Agents   Jobs  {}  {}{}",
@@ -202,7 +203,7 @@ impl Panel {
                     text
                 }
             };
-            let line = if self.fleet.stage == Stage::NoCore {
+            let line = if matches!(self.fleet.stage, Stage::NoCore | Stage::TimedOut) {
                 format!("{name}  {}", dim("Unknown"))
             } else if self.fleet.stage == Stage::Starting {
                 format!("{name}  {}", dim("Checking"))
@@ -211,6 +212,7 @@ impl Panel {
                     "needs_login" => "hc login",
                     "unlinked" => "Unlinked",
                     "connecting" => "Connecting",
+                    "unresponsive" => "No reply",
                     _ => "Offline",
                 };
                 let help = if w >= 69 { format!("  {}", dim(report::connection(m))) } else { String::new() };
@@ -244,8 +246,9 @@ impl Panel {
     fn details(&self, i: usize, m: &Machine, w: usize, big: bool, narrow: bool) -> Vec<String> {
         let mut info = Vec::new();
         match self.fleet.stage {
-            Stage::NoCore => {
-                info.extend(ui::wrap(CORE_HELP, w).into_iter().map(warn));
+            Stage::NoCore | Stage::TimedOut => {
+                let help = if self.fleet.stage == Stage::TimedOut { SLOW_HELP } else { CORE_HELP };
+                info.extend(ui::wrap(help, w).into_iter().map(warn));
                 info.push(dim("You can still edit settings."));
                 return info;
             }
@@ -395,7 +398,7 @@ impl Panel {
     }
 
     fn placement(&self, w: usize, big: bool) -> Vec<String> {
-        if self.fleet.stage == Stage::NoCore || self.fleet.stage == Stage::Starting {
+        if !self.fleet.stage.has_snapshot() {
             return Vec::new();
         }
         let picks = self.fleet.preview(&self.draft.current);

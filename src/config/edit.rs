@@ -56,13 +56,7 @@ impl Source {
     fn replace(&self, path: &Path, text: String) -> Result<Self> {
         let dir = self.target.parent().ok_or("config needs a file name")?;
         fs::create_dir_all(dir)?;
-        // Serialize the short compare-and-rename between our writers. Lock
-        // the directory, since the inode of the file itself will change.
-        let lock = File::open(dir)?;
-        // SAFETY: the live directory descriptor is released at scope exit.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            fail!("cannot lock the config directory to save, try again");
-        }
+        let _lock = SaveLock::take(dir)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let temp = dir.join(format!(".herdr-pool-{}-{id}.tmp", std::process::id()));
@@ -76,13 +70,50 @@ impl Source {
         if !Self::read(path).is_ok_and(|s| s == *self) {
             fail!("config changed on disk, reopen before saving");
         }
-        if self.identity.is_none() {
+        if let Some((_, _, mode)) = self.identity {
+            // Directory write permission alone allows rename over a read-only
+            // file. Respect both an explicit read-only mode and the actual
+            // user's write access (including ACLs), without truncating it.
+            if mode & 0o222 == 0 {
+                fail!("The config file is read-only.");
+            }
+            OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&self.target)?;
+            fs::rename(&temp.0, &self.target)?;
+        } else {
             // Publish a complete new file only if no other writer got there first.
             fs::hard_link(&temp.0, &self.target)?;
-        } else {
-            fs::rename(&temp.0, &self.target)?;
         }
         Ok(Self { target: self.target.clone(), identity: Some((m.dev(), m.ino(), m.mode())), text })
+    }
+}
+
+// Lock the directory since the file's inode changes on publication.
+struct SaveLock(File);
+
+impl SaveLock {
+    fn take(dir: &Path) -> Result<Self> {
+        let file = File::open(dir)?;
+        loop {
+            // SAFETY: file owns the descriptor for the whole call.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(Self(file));
+            }
+            let e = std::io::Error::last_os_error();
+            match e.kind() {
+                ErrorKind::Interrupted => continue,
+                ErrorKind::WouldBlock => fail!("Config directory busy. Try saving again."),
+                _ => return Err(e.into()),
+            }
+        }
+    }
+}
+
+impl Drop for SaveLock {
+    fn drop(&mut self) {
+        // A probe spawned concurrently can still hold a copy of the
+        // descriptor until exec. Release explicitly before the next save.
+        // SAFETY: the descriptor belongs to this guard and is still open.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -139,12 +170,23 @@ impl Draft {
         self.dirty
     }
 
-    pub fn has(&self, name: Option<&str>, key: &str) -> bool {
+    fn get<'a>(doc: &'a DocumentMut, name: Option<&str>, key: &str) -> Option<&'a Value> {
         let group = match name {
-            Some(m) => self.doc.get("machine").and_then(|ms| ms.get(m)),
-            None => self.doc.get("defaults"),
-        };
-        group.and_then(|t| t.get(key)).is_some()
+            Some(m) => doc.get("machine")?.get(m),
+            None => doc.get("defaults"),
+        }?;
+        group.get(key)?.as_value()
+    }
+
+    pub fn has(&self, name: Option<&str>, key: &str) -> bool {
+        Self::get(&self.doc, name, key).is_some()
+    }
+
+    /// Toggling back should restore an inherited setting as well as an
+    /// explicit one. Only the affected key changes in the current draft.
+    pub fn restore(&mut self, name: Option<&str>, key: &str) -> Result<()> {
+        let value = Self::get(&document(&self.source.text)?, name, key).cloned();
+        self.set(name, key, value)
     }
 
     /// Missing values mean "inherit". Check a separate copy before changing
@@ -206,7 +248,11 @@ impl Draft {
 
     pub fn save(&mut self) -> Result<()> {
         if self.dirty() {
-            let text = self.doc.to_string();
+            let mut text = self.doc.to_string();
+            // toml_edit emits LF even when every input line used CRLF.
+            if self.source.text.contains("\r\n") && !self.source.text.replace("\r\n", "").contains('\n') {
+                text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+            }
             let saved = parse(&text)?;
             self.source = self.source.replace(&self.path, text)?;
             self.dirty = false;
@@ -313,6 +359,47 @@ mod tests {
     }
 
     #[test]
+    fn read_only_target_is_preserved_through_a_link_in_a_writable_folder() {
+        let tmp = Scratch::new();
+        let path = tmp.0.join("config.toml");
+        let target = tmp.0.join("policy");
+        let before = "# managed\n[defaults]\nmax_jobs = 3\n";
+        fs::write(&target, before).unwrap();
+        fs::set_permissions(&target, Permissions::from_mode(0o400)).unwrap();
+        symlink("policy", &path).unwrap();
+        let inode = fs::metadata(&target).unwrap().ino();
+        let mut d = Draft::open(path.clone()).unwrap();
+        d.set(None, "max_jobs", Some(1i64.into())).unwrap();
+        assert!(d.save().unwrap_err().msg.contains("read-only"));
+        assert!(d.dirty());
+        assert_eq!(d.current.defaults.max_jobs, 1);
+        assert_eq!(d.saved.defaults.max_jobs, 3);
+        assert!(Draft::open(path.clone()).unwrap().add("worker", None, None, &[]).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(fs::read_link(path).unwrap(), Path::new("policy"));
+        assert_eq!(fs::metadata(target).unwrap().ino(), inode);
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn crlf_survives_repeated_saves_and_adding_a_machine() {
+        let tmp = Scratch::new();
+        let path = tmp.0.join("config.toml");
+        let before = "# config\r\n[defaults]\r\nmax_jobs = 3  # slots\r\n\r\n[repo.'team/web']\r\nsetup = 'npm ci'\r\n";
+        fs::write(&path, before).unwrap();
+        let mut d = Draft::open(path.clone()).unwrap();
+        for n in [2i64, 4] {
+            d.set(None, "max_jobs", Some(n.into())).unwrap();
+            d.save().unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), before.replace("= 3", &format!("= {n}")));
+        }
+        assert!(d.add("mini", Some(2), None, &[]).unwrap());
+        let after = fs::read_to_string(path).unwrap();
+        assert!(after.contains("[machine.mini]\r\nmax_agents = 2\r\n"));
+        assert!(!after.replace("\r\n", "").contains(['\r', '\n']));
+    }
+
+    #[test]
     fn cancelling_never_creates_anything_and_add_uses_the_same_private_writer() {
         let tmp = Scratch::new();
         let path = tmp.0.join("new/config.toml");
@@ -381,6 +468,17 @@ mod tests {
             assert!(after.contains(note), "{after}");
         }
         assert!(parse(&after).unwrap().machine("worker").tags.is_empty());
+    }
+
+    #[test]
+    fn successive_saves_do_not_depend_on_closing_the_last_descriptor_copy() {
+        let tmp = Scratch::new();
+        let lock = SaveLock::take(&tmp.0).unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(SaveLock::take(&tmp.0).is_err());
+        drop(lock);
+        let _next = SaveLock::take(&tmp.0).unwrap();
+        drop(inherited);
     }
 
     #[test]

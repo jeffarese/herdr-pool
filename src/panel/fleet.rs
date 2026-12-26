@@ -11,6 +11,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const TOOLS: [&str; 2] = ["codex", "claude"];
+// hc itself waits up to three seconds for a sleeping peer in terminal.list.
+// Allow that partial result to arrive before giving up on the local core.
+const DISCOVERY_LIMIT: Duration = Duration::from_secs(8);
+const FIRST_REPLY_LIMIT: Duration = Duration::from_secs(3);
 
 #[derive(Default, Clone)]
 pub struct Facts {
@@ -21,9 +25,10 @@ pub struct Facts {
 
 pub enum Update {
     Discovered(World),
+    NoReply(usize),
     Machine(usize, Facts),
     Done,
-    NoCore,
+    DiscoveryFailed { timed_out: bool },
 }
 
 pub struct Scan {
@@ -39,11 +44,15 @@ impl Scan {
         let flag = stop.clone();
         let handle = thread::spawn(move || {
             let cancelled = || flag.load(Ordering::Acquire) || crate::signal::stopped();
-            let found = Hc::probe_until(Duration::from_secs(2), Some(&cancelled), |hc| {
+            let mut started = false;
+            let found = Hc::probe_until(DISCOVERY_LIMIT, Some(&cancelled), |hc| {
+                started = true;
                 World::discover(hc, &Config::default()).ok()
             });
-            let Some(mut world) = found.flatten() else {
-                let _ = tx.send(Update::NoCore);
+            let Some(Some(mut world)) = found else {
+                // A failed spawn never entered the check. A returned error
+                // means hc closed the line or refused the request.
+                let _ = tx.send(Update::DiscoveryFailed { timed_out: started && found.is_none() });
                 return;
             };
             // Only the counts are needed. Never print terminal contents or
@@ -59,12 +68,7 @@ impl Scan {
                 let worker = || {
                     while !cancelled() && Instant::now() < deadline {
                         let Some((i, m)) = queue.lock().unwrap().next() else { break };
-                        let emit = |facts: &Facts| {
-                            let _ = tx.send(Update::Machine(i, facts.clone()));
-                        };
-                        Hc::probe_until(deadline.saturating_duration_since(Instant::now()), Some(&cancelled), |hc| {
-                            inspect(hc, m, emit);
-                        });
+                        probe_machine(i, m, deadline, &cancelled, &tx);
                     }
                 };
                 for _ in 0..machines.len().min(8) {
@@ -86,9 +90,37 @@ impl Drop for Scan {
     }
 }
 
-fn inspect(hc: &mut Hc, m: &Machine, emit: impl Fn(&Facts)) {
+fn probe_machine(
+    i: usize,
+    m: &Machine,
+    deadline: Instant,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    tx: &mpsc::Sender<Update>,
+) {
+    // hc can still list a sleeping computer as connected. Give its one-second
+    // load command extra transport time, reserving the longer login budget
+    // for a peer that answers. Reuse the same cancellable connection.
+    let first = Instant::now() + FIRST_REPLY_LIMIT;
+    let pending = AtomicBool::new(m.on.is_some());
+    let stop = || cancelled() || (pending.load(Ordering::Relaxed) && Instant::now() >= first);
+    Hc::probe_until(deadline.saturating_duration_since(Instant::now()), Some(&stop), |hc| {
+        let load = pool::load(hc, m.on.as_deref(), 1.0);
+        if stop() && load.is_none() {
+            return;
+        }
+        pending.store(false, Ordering::Relaxed);
+        inspect(hc, m, deadline, load, |facts| {
+            let _ = tx.send(Update::Machine(i, facts.clone()));
+        });
+    });
+    if pending.into_inner() && !cancelled() {
+        let _ = tx.send(Update::NoReply(i));
+    }
+}
+
+fn inspect(hc: &mut Hc, m: &Machine, deadline: Instant, load: Option<Load>, emit: impl Fn(&Facts)) {
     let on = m.on.as_deref();
-    let mut facts = Facts { load: pool::load(hc, on, 1.0), ..Facts::default() };
+    let mut facts = Facts { load, ..Facts::default() };
     emit(&facts);
     facts.platform = hc
         .exec(on, &["uname".into(), "-sm".into()], None, &Env::new(), None, 1.0)
@@ -111,9 +143,20 @@ fn inspect(hc: &mut Hc, m: &Machine, emit: impl Fn(&Facts)) {
             }
         },
     };
+    if Instant::now() >= deadline {
+        return; // No working connection reached the login checks.
+    }
     for (i, tool) in TOOLS.into_iter().enumerate() {
         let agent = Agent::direct(tool);
-        facts.login[i] = Some(agent.check(hc, m, &agent.launch_env(m, env.clone())));
+        let status = agent.check(hc, m, &agent.launch_env(m, env.clone()));
+        // The panel's watchdog also closes the line. An interrupted login
+        // check is unverified, not evidence that the computer is offline.
+        if status == Readiness::Unavailable && Instant::now() >= deadline {
+            facts.login[i..].fill(Some(Readiness::TimedOut));
+            emit(&facts);
+            break;
+        }
+        facts.login[i] = Some(status);
         emit(&facts);
     }
 }
@@ -124,6 +167,13 @@ pub enum Stage {
     Checking,
     Ready,
     NoCore,
+    TimedOut,
+}
+
+impl Stage {
+    pub fn has_snapshot(self) -> bool {
+        matches!(self, Self::Checking | Self::Ready)
+    }
 }
 
 pub struct Fleet {
@@ -170,6 +220,7 @@ impl Fleet {
                 self.machines[i].load = facts.load.take();
                 self.facts[i] = facts;
             }
+            Update::NoReply(i) => self.machines[i].state = "unresponsive".into(),
             Update::Done => {
                 self.stage = Stage::Ready;
                 for (m, f) in self.machines.iter().zip(&mut self.facts) {
@@ -180,9 +231,9 @@ impl Fleet {
                     }
                 }
             }
-            Update::NoCore => {
+            Update::DiscoveryFailed { timed_out } => {
                 *self = Self::new(cfg);
-                self.stage = Stage::NoCore;
+                self.stage = if timed_out { Stage::TimedOut } else { Stage::NoCore };
             }
         }
     }
@@ -236,6 +287,9 @@ impl Fleet {
     fn choose(&self, world: &World, cfg: &Config, kind: Kind) -> Pick {
         if self.stage == Stage::NoCore {
             return Pick::none("Connect to herdr-core to check placement");
+        }
+        if self.stage == Stage::TimedOut {
+            return Pick::none("Discovery timed out. Refresh to retry.");
         }
         if self.stage == Stage::Starting {
             return Pick::none("Finding computers");
