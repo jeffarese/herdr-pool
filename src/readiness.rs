@@ -212,6 +212,15 @@ impl Cache {
         self.logins.remove(core_id);
     }
 
+    /// A live reader can recheck early when a cached success would expire
+    /// before the next frame of data. Never extend the original lifetime.
+    pub(crate) fn retain_until(&mut self, until: Instant) {
+        self.logins.retain(|_, entries| {
+            entries.retain(|_, a| until.saturating_duration_since(a.checked_at) < TTL);
+            !entries.is_empty()
+        });
+    }
+
     /// One callback per candidate, in completion order. Use a shorter deadline
     /// when a caller has its own budget. Clones of the deadline can cancel it.
     pub fn probe<'a>(&mut self, machines: &[&'a Machine], request: &Request, limit: &Deadline, publish: impl FnMut(&'a Machine, Report)) {
@@ -244,10 +253,7 @@ impl Cache {
                 groups.entry(&m.id).or_default().push(m);
             }
         }
-        self.logins.retain(|_, entries| {
-            entries.retain(|_, a| a.fresh());
-            !entries.is_empty()
-        });
+        self.retain_until(Instant::now());
         let workers = groups.len().min(MAX_WORKERS);
         let work: Vec<_> = groups
             .into_iter()
