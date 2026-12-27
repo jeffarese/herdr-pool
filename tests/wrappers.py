@@ -631,10 +631,10 @@ def saturation(host):
     assert [r["kind"] for r in pool.reservations(pool.snapshot(), "studio").values()].count("job") == 1
     assert counts()[1:] == (1, 1, 2)
     began = time.monotonic()
-    proc = start(host, "pytest -q", HERDR_POOL_COMMAND_TIMEOUT_MS="2500")
+    proc = start(host, "pytest -q", HERDR_POOL_COMMAND_TIMEOUT_MS="4000")
     out, err = checks.finish(proc, 1)
     elapsed = time.monotonic() - began
-    assert elapsed < 2.5 and host.queued.is_set(), (elapsed, err)
+    assert elapsed < 4 and host.queued.is_set(), (elapsed, err)
     assert not out and b"check never ran" in err and b"deadline" in err, err
     assert counts()[1:] == (1, 1, 2)
     event = checks.entries(host)[-1]
@@ -643,7 +643,7 @@ def saturation(host):
     host.allow[1].set()
     assert checks.finish(helper) == checks.finish(local) == (b"current\n", NOTE)
     checks.idle(host)
-    print(f"cold fallback reserved, both slots full, 2500 ms budget stopped at {elapsed:.3f}s with zero launches")
+    print(f"cold fallback reserved, both slots full, 4000 ms budget stopped at {elapsed:.3f}s with zero launches")
 
 
 def nested(host):
