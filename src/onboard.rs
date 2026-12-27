@@ -87,7 +87,7 @@ pub fn init(argv: &[String]) -> Result<i32> {
     let world = World::discover(&mut hc, &cfg)?;
     ui::done(&pool_now(&world));
     let joining = match (a.rest.is_empty(), yes) {
-        (false, _) => named(&a.rest, &world, yes)?,
+        (false, _) => named(&a.rest, &world, &cfg, yes)?,
         (true, true) => Vec::new(),
         (true, false) => choose(&world)?,
     };
@@ -180,7 +180,7 @@ pub fn add(argv: &[String]) -> Result<i32> {
         (false, true) => {
             let host = target.rsplit('@').next().unwrap_or(target).to_ascii_lowercase();
             if let Some(name) = pool_member(&world, &listed(), target, &host) {
-                ui::done(&format!("{target} is in the pool already, as {name}"));
+                known(target, &name, &cfg);
                 return Ok(0);
             }
             let s = ui::spin(format!("Trying {target}"));
@@ -575,15 +575,28 @@ fn copy_id(target: &str) -> Result<()> {
     Ok(())
 }
 
+/// What to say about a machine hc already has.
+fn known(target: &str, name: &str, cfg: &config::Config) {
+    if cfg.machine(name).ignore {
+        ui::step(
+            Tone::Warn,
+            &format!("{target} is left out of the pool, as {name}"),
+            &[ui::dim(format!("to add it, remove `ignore` from [machine.{name}] in {}", tilde(&config::path().to_string_lossy())))],
+        );
+    } else {
+        ui::done(&format!("{target} is in the pool already, as {name}"));
+    }
+}
+
 /// Machines named on the command line.
-fn named(targets: &[String], world: &World, yes: bool) -> Result<Vec<Joining>> {
+fn named(targets: &[String], world: &World, cfg: &config::Config, yes: bool) -> Result<Vec<Joining>> {
     let mut taken: Vec<String> = world.machines.iter().map(|m| m.name.clone()).collect();
     let listed = listed();
     let mut joining = Vec::new();
     for target in targets {
         let host = target.rsplit('@').next().unwrap_or(target).to_ascii_lowercase();
         if let Some(name) = pool_member(world, &listed, target, &host) {
-            ui::done(&format!("{target} is in the pool already, as {name}"));
+            known(target, &name, cfg);
             continue;
         }
         let s = ui::spin(format!("Trying {target}"));

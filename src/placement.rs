@@ -452,7 +452,7 @@ impl<'a> Planner<'a> {
             Some(p) if readiness::has_login_check(&p.executable) => format!("no eligible host for {}", p.name()),
             _ => String::from("no machine has room for this work"),
         };
-        for (i, why) in reasons.iter().filter(|(_, s)| s != "outside selected machines") {
+        for (i, why) in reasons.iter().filter(|(i, s)| !world.machines[*i].conf.ignore && s != "outside selected machines") {
             message.push_str(&format!("\n  {}  {why}", world.machines[*i].name));
         }
         let login = reasons.iter().any(|(_, s)| {
@@ -502,7 +502,7 @@ impl<'a> Planner<'a> {
                 self.exclusions = ranking
                     .excluded
                     .iter()
-                    .filter(|(_, s)| s != "outside selected machines" && s != "already selected")
+                    .filter(|(i, s)| !world.machines[*i].conf.ignore && s != "outside selected machines" && s != "already selected")
                     .map(|(i, reason)| {
                         let candidate = candidates[*i].as_ref().ok();
                         let age = candidate

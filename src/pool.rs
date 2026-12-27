@@ -150,9 +150,15 @@ impl World {
             version: status["version"].as_str().unwrap_or_default().into(),
         };
         let list = hc.call("terminal.list", json!({"all": true}))?;
-        let terminals = list["terminals"].as_array().cloned().ok_or("hc returned no terminal list")?;
+        let mut terminals = list["terminals"].as_array().cloned().ok_or("hc returned no terminal list")?;
+        terminals.retain(|t| {
+            let (machine, _) = split_address(t["address"].as_str().unwrap_or_default());
+            machine == LOCAL || !cfg.machine(machine).ignore
+        });
+        // The caller stays first, as the machine jobs are started from. When
+        // it's ignored, nothing lists it or places work on it.
         let mut local = cfg.machine(LOCAL);
-        local.disabled |= !cfg.defaults.local;
+        local.disabled |= !cfg.defaults.local || local.ignore;
         let mut machines = vec![Machine {
             name: LOCAL.into(),
             on: None,
@@ -169,6 +175,9 @@ impl World {
         }];
         for m in list["machines"].as_array().into_iter().flatten() {
             let name = m["name"].as_str().unwrap_or_default().to_string();
+            if cfg.machine(&name).ignore {
+                continue;
+            }
             machines.push(Machine {
                 on: Some(name.clone()),
                 id: m["id"].as_str().unwrap_or_default().into(),
@@ -203,10 +212,15 @@ impl World {
         }
     }
 
+    /// The machines to show: all but this one when it's ignored.
+    pub fn members(&self) -> impl Iterator<Item = &Machine> {
+        self.machines.iter().filter(|m| !m.conf.ignore)
+    }
+
     pub fn find(&self, name: &str) -> Result<usize> {
-        let found = self.machines.iter().position(|m| m.name == name || (m.on.is_none() && name == self.me.name));
+        let found = self.machines.iter().position(|m| !m.conf.ignore && (m.name == name || (m.on.is_none() && name == self.me.name)));
         found.ok_or_else(|| {
-            let names: Vec<&str> = self.machines.iter().map(|m| m.name.as_str()).collect();
+            let names: Vec<&str> = self.members().map(|m| m.name.as_str()).collect();
             Error::new(format!("no machine {name:?} (the pool has: {})", names.join(", ")))
         })
     }
@@ -265,8 +279,7 @@ impl World {
             Kind::Job => "jobs",
         };
         let rows: Vec<String> = self
-            .machines
-            .iter()
+            .members()
             .map(|m| {
                 let state = match () {
                     _ if m.conf.disabled => "disabled".to_string(),
@@ -550,6 +563,18 @@ mod tests {
 
     fn world(machines: Vec<Machine>) -> World {
         World { me: Me { id: "me".into(), name: "laptop".into(), version: "0.1.14".into() }, machines, terminals: vec![] }
+    }
+
+    #[test]
+    fn an_ignored_caller_is_not_listed_or_found() {
+        let mut w = world(vec![machine("local", true, 0, 0, None), machine("studio", false, 0, 0, None)]);
+        w.machines[0].conf.ignore = true;
+        assert_eq!(w.members().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["studio"]);
+        assert_eq!(w.find("studio").unwrap(), 1);
+        for name in ["local", "laptop"] {
+            let e = w.find(name).err().unwrap();
+            assert!(e.msg.contains("the pool has: studio)"), "{}", e.msg);
+        }
     }
 
     #[test]

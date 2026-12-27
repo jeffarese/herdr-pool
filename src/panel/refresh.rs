@@ -70,7 +70,7 @@ impl Drop for Batch {
 pub(super) fn computers(world: &World) -> Vec<usize> {
     let mut order = Vec::new();
     let mut seen = BTreeMap::new();
-    for (i, m) in world.machines.iter().enumerate() {
+    for (i, m) in world.machines.iter().enumerate().filter(|(_, m)| !m.conf.ignore) {
         let index = *seen.entry((m.id.is_empty(), if m.id.is_empty() { &m.name } else { &m.id })).or_insert(order.len());
         if index == order.len() {
             order.push(i);

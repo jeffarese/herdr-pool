@@ -77,6 +77,8 @@ pub struct MachineConf {
     pub weight: Option<f64>,
     /// Never place work here (it stays reachable with `--on`).
     pub disabled: bool,
+    /// Not part of the pool at all: never listed, never used, not even with `--on`.
+    pub ignore: bool,
     /// Where repositories and work trees live there (default `~/.herdr-pool`).
     pub root: Option<String>,
 }
@@ -217,6 +219,7 @@ pub const HELP: &str = "~/.config/herdr-pool/config.toml (all optional):
   tags = [\"big\"]          run --needs big / test --needs big
   weight = 1.5            above 1 favours it
   disabled = true         only with --on
+  ignore = true           not in the pool: never listed or used, hc keeps it
   root = \"~/.herdr-pool\"  where its trees live
 
   [repo.\"org/repo\"]       by origin path or folder name
@@ -255,6 +258,12 @@ mod tests {
         assert_eq!(c.machine("other").tags.len(), 0);
         let dir = std::env::temp_dir();
         assert_eq!(c.repo(&["acme/web".into()], &dir).test.as_deref(), Some("npm t"));
+    }
+
+    #[test]
+    fn an_ignored_machine_reads_back() {
+        let c = parse("[machine.studio]\nignore = true\n").unwrap();
+        assert!(c.machine("studio").ignore && !c.machine("mini").ignore);
     }
 
     #[test]
