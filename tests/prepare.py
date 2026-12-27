@@ -26,7 +26,7 @@ activity = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(activity)
 pool = activity.pool
 WORKER = pool.JOB + ".worker"
-ACTIVITY = pool.JOB + "-activity-"
+ACTIVITY = "hpact-"
 
 
 def exchange(action, **args):
@@ -251,7 +251,7 @@ def launch(name, *args, agent="codex", machine="studio"):
 
 
 def entry(labels):
-    entries = pool.snapshot()["docs"][labels[pool.HOST].removesuffix("-id")][ACTIVITY + labels[pool.PARENT]]["value"]["entries"]
+    entries = pool.snapshot()["docs"][labels[pool.HOST].removesuffix("-id")][ACTIVITY + pool.document_id(labels[pool.PARENT])]["value"]["entries"]
     row, = entries
     assert row["kind"] == "preparation" and row["parent_id"] == labels[pool.PARENT]
     assert row["operation_id"] != labels[pool.OP] and row["host_id"] == labels[pool.HOST]

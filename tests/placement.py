@@ -30,6 +30,10 @@ NAMES = ["local", "studio", "mini"]
 MARKER = "test-only-private-value"
 
 
+def document_id(value):
+    return base64.b32encode(bytes.fromhex(value)).decode("ascii").lower().rstrip("=")
+
+
 def defaults(name):
     return {"schema": 1, "core_id": name + "-id", "reservations": {},
             "policy": {"agents": ["codex", "claude"] if name == "studio" else [],
@@ -118,6 +122,7 @@ def rpc(method, p):
         return {"templates": [{"name": "reviewer", "command": "claude --model large"}]}
     if method in ("doc.get", "doc.set"):
         key = p["name"]
+        assert 1 <= len(key) <= 32 and key[0].isalnum() and all(c in "abcdefghijklmnopqrstuvwxyz0123456789-_." for c in key)
         if key == CAP and method == "doc.set" and name == "mini" and p["version"] == 1:
             barrier("claim")
             barrier("compete")
@@ -334,7 +339,7 @@ def routing():
     assert "hc send laptop/t9" in run["argv"][-1]
     labels = run["labels"]
     assert labels[HOST] == "studio-id" and labels[JOB] == "review" and labels[KIND] == "agent"
-    doc = s["docs"]["studio"][JOB + "-job-" + labels[OP]]["value"]
+    doc = s["docs"]["studio"]["hpjob-" + document_id(labels[OP])]["value"]
     assert doc["parent_id"] == labels[PARENT] and set(doc["targets"]) == {"studio-id", "mini-id"}
     assert "Review the parser" not in json.dumps(doc)
     assert s["probes"] == [["studio", "agent", "codex"]] * 2
@@ -447,7 +452,7 @@ def sharing():
     assert job["uncommitted"] and (tree / "deps").read_text() == "ready\n"
     labels = agent["labels"]
     assert labels[JOB + ".tree"].endswith("/1") and labels[JOB + ".base"] == job["base"]
-    context = s["docs"]["studio"][JOB + "-job-" + labels[OP]]["value"]
+    context = s["docs"]["studio"]["hpjob-" + document_id(labels[OP])]["value"]
     assert context["repo"]["key"] == labels[JOB + ".tree"].split("/")[0]
     assert context["repo"]["setup"].startswith("test ")
     (tree / "src.txt").write_text("agent edits\n")

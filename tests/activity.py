@@ -92,7 +92,7 @@ def populate():
         agent.update(created_ms=now-257000, status={"state": "working", "detail": PRIVATE}, output=PRIVATE,
                      argv=[PROMPT], env={"PROFILE": PRIVATE}, reason=PRIVATE)
         parent = agent["labels"][pool.PARENT]
-        document = pool.JOB + "-activity-" + parent
+        document = "hpact-" + pool.document_id(parent)
         book = s["docs"]["studio"][document]["value"]
         assert book["report"]["slot"] == 1
         assert PRIVATE not in json.dumps(book) and PROMPT not in json.dumps(book)
@@ -261,7 +261,7 @@ def exercise():
     hidden, = [t for t in pool.snapshot()["terminals"].values() if t.get("hidden")]
     uncertain = hidden["labels"][pool.PARENT]
     directory = tree / (".herdr-pool-activity-" + uncertain)
-    book = pool.JOB + "-activity-" + uncertain
+    book = "hpact-" + pool.document_id(uncertain)
     assert "may still" in show("rm", "--force", "lost", tree=True, expected=1)
     assert directory.exists() and pool.snapshot()["docs"]["studio"][book]["value"]
     with pool.state() as s:
