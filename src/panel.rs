@@ -4,7 +4,6 @@ mod computer;
 mod editor;
 mod refresh;
 mod render;
-mod screen;
 #[cfg(test)]
 mod tests;
 
@@ -68,8 +67,8 @@ pub fn run(argv: &[String]) -> Result<i32> {
     // Catch SIGINT, HUP and TERM as well as Ctrl-C delivered as a raw key.
     // Normal unwinding cancels hc requests and restores the entire screen.
     crate::signal::install();
-    let mut terminal = screen::Terminal::enter()?;
-    terminal.draw(&mut panel)?;
+    let mut terminal = ui::Terminal::enter()?;
+    terminal.draw(|w, h| render::frame(&mut panel, w, h))?;
     let mut batch: Option<Batch> = None;
     let mut writer: Option<editor::Writer> = None;
     let mut caches = BTreeMap::new();
@@ -111,7 +110,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
             panel.rebuild();
         }
         if changed || Instant::now() >= repaint {
-            terminal.draw(&mut panel)?;
+            terminal.draw(|w, h| render::frame(&mut panel, w, h))?;
             repaint = Instant::now() + Duration::from_millis(500);
         }
         if crossterm::event::poll(Duration::from_millis(40))? {
@@ -136,7 +135,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
                 Action::Draw => {}
                 Action::Ignore => continue,
             }
-            terminal.draw(&mut panel)?;
+            terminal.draw(|w, h| render::frame(&mut panel, w, h))?;
         }
     }
 }
