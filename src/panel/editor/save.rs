@@ -76,7 +76,7 @@ fn check_grants(change: &Proposal, world: &World, cfg: &Config, m: &Machine, lim
     let granting_host = !request.agents.is_empty();
     let granting_compute = change.draft.lend_compute && change.before.as_ref().is_none_or(|p| !p.lend_compute);
     if granting_host || granting_compute {
-        sharing::prerequisites(m, &request, &world.me.version, limit)?;
+        sharing::prerequisites(m, request, false, &world.me.version, limit)?;
     }
     let helpers: Vec<_> =
         change.draft.helpers.iter().filter(|id| change.before.as_ref().is_none_or(|old| !old.helpers.contains(*id))).cloned().collect();

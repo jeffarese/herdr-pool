@@ -45,11 +45,17 @@ herdr-pool run --name parser codex "Check the parser and fix the failing test"
 Run approved checks normally, e.g. `pytest -q` or `cargo test --locked`.
 The pool can send a supported noninteractive check and the latest edits
 to an approved helper. Look at `herdr-pool ls --all` for where it ran and
-why it stayed local. Interactive input, a different PATH or an environment
-override can keep it native. A shell profile can shadow the pool entirely.
-If the sandbox blocks hc before it sends a request, the original approved
-command can run once in the same sandbox outside pool limits. Respect
-denials. Never replay a failed or uncertain launch as a workaround.
+why it stayed local. Job-only Bash and zsh hooks handle PATH prepends.
+Check `herdr-pool doctor --checks` and `command -v cargo` in the agent shell.
+Functions, aliases, a replaced PATH, interactive input or tool overrides
+such as Cargo's `RUSTFLAGS` can keep checks native. Cache settings alone
+allow routing. Leave profiles and approvals alone.
+
+If the sandbox prevents starting hc, the original approved command can
+run once in the same sandbox outside pool limits. If hc starts but cannot
+read the pool, the wrapper stops. Use a suggested direct command only
+after a confirmed non-start and normal approval. Respect denials. Never
+replay a failed or uncertain launch as a workaround.
 
 In `.herdr-pool.shared.toml`, `local_commands = ["make"]` keeps make on the
 agent host and `local_only = true` keeps all checks there. Source edits can

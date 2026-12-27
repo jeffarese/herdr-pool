@@ -3,6 +3,7 @@
 //! symlinks either replaces this process with the native tool or uses exec.
 mod files;
 mod forms;
+mod hooks;
 
 use crate::activity::{Entry, Kind, Outcome, Reason, State};
 use crate::error::{Error, Result};
@@ -29,6 +30,8 @@ struct Scope {
     home: (u64, u64),
     tree: PathBuf,
     tools: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    startup: hooks::Startup,
 }
 
 fn operation(path: &Path) -> Option<&str> {
@@ -53,24 +56,33 @@ pub(crate) fn enter() -> Option<Result<i32>> {
     let start = Instant::now();
     let path = env::var_os("PATH").unwrap_or_default();
     let (dirs, plain): (Vec<_>, Vec<_>) = env::split_paths(&path).partition(|p| operation(p).is_some());
+    let startup = hooks::restore();
+    let first = env::args_os().next()?;
+    let entry = Path::new(&first);
+    let name = entry.file_name()?.to_str()?;
+    let wrapper = forms::NAMES.contains(&name);
+    if !wrapper && env::args_os().skip(1).eq(["doctor", "--checks"]) {
+        return Some(hooks::diagnose(dirs.first().map(PathBuf::as_path).or(startup.as_deref())));
+    }
+    // A shell may reuse a cached link after removing the job directory
+    // or selecting another tool. Honor its current search path.
+    let selected = wrapper.then(|| hc::on_path(name)).flatten();
     if !dirs.is_empty() {
         env::set_var("PATH", env::join_paths(plain).ok()?);
     }
-    let first = env::args_os().next()?;
-    let entry = Path::new(&first);
-    let name = entry.file_name()?.to_str().filter(|n| forms::NAMES.contains(n))?;
-    let dir = entry
-        .parent()
-        .filter(|p| operation(p).is_some())
-        .or_else(|| dirs.iter().find(|dir| dir.join(name).is_symlink()).map(PathBuf::as_path));
-    Some(invoke(dir, name, env::args_os().skip(1).collect(), start))
+    if !wrapper {
+        return None;
+    }
+    let explicit = entry.parent().filter(|p| operation(p).is_some());
+    let dir = selected.as_deref().and_then(Path::parent)
+        .filter(|dir| operation(dir).is_some() && explicit.is_none_or(|p| p == *dir));
+    Some(invoke(dir, name, env::args_os().skip(1).collect(), start, startup.as_deref()))
 }
 
-fn eligible(dir: &Path, name: &str, argv: &[String]) -> Option<Scope> {
+fn eligible(dir: &Path, name: &str, argv: &[String], startup: Option<&Path>) -> Option<Scope> {
     if !forms::approved(argv)
         || exec::native_input()
         || hc::caller().is_none()
-        || env::vars_os().any(|(key, _)| forms::override_present(&key))
         || !transfer::valid_path(&env::var("PATH").ok()?)
     {
         return None;
@@ -78,13 +90,14 @@ fn eligible(dir: &Path, name: &str, argv: &[String]) -> Option<Scope> {
     let scope = files::read(dir)?;
     let cwd = env::current_dir().ok()?.canonicalize().ok()?;
     let relative = cwd.strip_prefix(&scope.tree).ok()?.to_str()?;
+    let tool = native(name, &scope.tree)?;
     if scope.home != files::home()?
         || (!relative.is_empty() && (!context::relative_file(relative) || transfer::sensitive(relative)))
         || cwd
             .ancestors()
             .take_while(|p| *p != scope.tree)
             .any(|p| !matches!(p.join(".git").symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
-        || native(name, &scope.tree)? != *scope.tools.get(name)?
+        || (tool != *scope.tools.get(name)? && startup != Some(dir))
         || dir.join(name).canonicalize().ok()? != env::current_exe().ok()?.canonicalize().ok()?
     {
         return None;
@@ -92,7 +105,7 @@ fn eligible(dir: &Path, name: &str, argv: &[String]) -> Option<Scope> {
     Some(scope)
 }
 
-fn invoke(dir: Option<&Path>, name: &str, args: Vec<OsString>, start: Instant) -> Result<i32> {
+fn invoke(dir: Option<&Path>, name: &str, args: Vec<OsString>, start: Instant, startup: Option<&Path>) -> Result<i32> {
     let mut original = Command::new(name);
     original.args(&args);
     // A shell may cache a previous lookup or call a link via a second
@@ -110,18 +123,45 @@ fn invoke(dir: Option<&Path>, name: &str, args: Vec<OsString>, start: Instant) -
     else {
         return Err(native_error(original.exec()));
     };
-    let Some(scope) = eligible(dir, name, &argv) else {
+    let Some(scope) = eligible(dir, name, &argv, startup) else {
         return Err(native_error(original.exec()));
     };
+    if !scope.startup.preserved()
+        || env::vars_os().any(|(key, _)| key != "BASH_ENV" && forms::override_present(name, &key))
+    {
+        let Ok(id) = context::new_id() else { return Err(native_error(original.exec())) };
+        return scope.fallback(&id, original, Reason::Environment).map(exec::exit_code);
+    }
     let call = Invocation::configured(start)?;
     let id = call.operation.clone();
     signal::install();
     let result = match call.run(&argv, operation(dir)) {
         Ok(outcome) => outcome,
         Err(Failure::Other(error)) => return Err(error),
+        Err(Failure::Discovery) => {
+            // Only here do we know both that no check was requested and
+            // that these are approved arguments. Keep the symlink name.
+            let mut error = exec::discovery_error();
+            if let Some(path) = native(name, &scope.tree) {
+                let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"));
+                let tool = match env::var_os("HOME").and_then(|home| path.strip_prefix(home).ok()) {
+                    Some(file) if !file.to_string_lossy().contains(['"', '$', '`', '\\', '!']) => {
+                        format!("\"$HOME/{}\"", file.display())
+                    }
+                    Some(file) => format!("\"$HOME\"/{}", quote(file)),
+                    None => quote(&path),
+                };
+                let args = crate::out::shell_join(&argv[1..]);
+                error.msg += &format!("\nWith normal approval, run directly on this computer\n{tool}");
+                if !args.is_empty() {
+                    error.msg += &format!(" {args}");
+                }
+            }
+            return Err(error);
+        }
         // Only a permission failure creating the first hc process gets
         // here. No shell, hc, new terminal, environment or broader grants.
-        Err(Failure::SandboxBlocked) => scope.fallback(&id, original)?,
+        Err(Failure::SandboxBlocked) => scope.fallback(&id, original, Reason::SandboxBlocked)?,
     };
     Ok(exec::exit_code(result))
 }
@@ -131,7 +171,7 @@ fn native_error(error: std::io::Error) -> Error {
 }
 
 impl Scope {
-    fn fallback(&self, id: &str, mut command: Command) -> Result<Outcome> {
+    fn fallback(&self, id: &str, mut command: Command, reason: Reason) -> Result<Outcome> {
         if signal::stopped() {
             return Ok(Outcome::Cancelled);
         }
@@ -139,7 +179,7 @@ impl Scope {
         let entry = |state| {
             Entry::for_ids(&self.parent, id, &self.host, Kind::Fallback, state)
                 .on(&self.host)
-                .because(Reason::SandboxBlocked)
+                .because(reason)
         };
         let mut child = command.spawn().map_err(native_error)?;
         let _ = entry(State::Running).record_fallback(&self.tree);

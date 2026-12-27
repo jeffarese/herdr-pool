@@ -167,14 +167,21 @@ fn selection_error(e: Error, until: Option<Instant>) -> Error {
 /// starts, an error is returned to the caller without repeating their work.
 fn place(planner: &mut Planner<'_>, world: &mut World, mut refresh: bool) -> Result<Slot> {
     let mut spin = ui::spin("Looking for room");
-    let mut retry = false;
+    let mut last = None;
     let mut delay = Duration::from_millis(100);
     loop {
         if refresh {
-            let mut hc = Hc::connect_until(&placement::budget(planner.until)).map_err(|e| selection_error(e, planner.until))?;
-            *world = World::discover(&mut hc, planner.cfg).map_err(|e| selection_error(e, planner.until))?;
+            let fresh = Hc::connect_until(&placement::budget(planner.until))
+                .and_then(|mut hc| World::discover(&mut hc, planner.cfg));
+            *world = match fresh {
+                Ok(world) => world,
+                Err(e) if planner.until.is_some_and(|end| Instant::now() >= end) => {
+                    return Err(last.unwrap_or(e).context("--wait-slot timed out"));
+                }
+                Err(e) => return Err(e),
+            };
         }
-        let error = match planner.select(world, Some(1), false, retry) {
+        let error = match planner.select(world, Some(1), false, last.is_some()) {
             Ok(mut slots) => {
                 spin.clear();
                 return Ok(slots.remove(0));
@@ -184,6 +191,9 @@ fn place(planner: &mut Planner<'_>, world: &mut World, mut refresh: bool) -> Res
         let Some(until) = planner.until else { return Err(error) };
         let left = until.saturating_duration_since(Instant::now());
         if left <= Duration::from_millis(40) {
+            // A deadline can cut off metadata or readiness halfway through
+            // the last refresh. Keep the last complete placement diagnosis.
+            let error = if left.is_zero() { last.unwrap_or(error) } else { error };
             std::thread::sleep(left);
             return Err(error.context("--wait-slot timed out"));
         }
@@ -193,7 +203,7 @@ fn place(planner: &mut Planner<'_>, world: &mut World, mut refresh: bool) -> Res
         std::thread::sleep(delay.min(left / 2));
         delay = (delay * 2).min(Duration::from_millis(400));
         refresh = true;
-        retry = true;
+        last = Some(error);
     }
 }
 
@@ -298,7 +308,7 @@ impl Launch<'_> {
         if let Some(i) = task_at(&argv).filter(|_| self.kind == Kind::Agent && self.footer) {
             argv[i] += &footer(self.job, &m.name, self.snap.filter(|_| tree.is_some()), reply.as_deref());
             if wrapped.is_some() {
-                argv[i] += " Run checks normally. Supported checks use herdr-pool exec automatically under your usual permissions.";
+                argv[i] += " Run checks normally. Supported checks use herdr-pool exec under your usual permissions. Check shell lookup with herdr-pool doctor --checks.";
             }
         }
         let mut params = json!({

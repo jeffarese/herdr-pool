@@ -104,6 +104,8 @@ def rpc(source, method, params):
     data = base64.b64decode(params.get("input", ""))
     clean(data)
     args = params["argv"]
+    if (home / "stub").exists():
+        args[2] = args[2].replace("/usr/bin/python3", str(home / "bin/python3"))
     if home.name == "mini" and read(home)["value"] and read(home)["value"]["policy"]:
         assert "auth status --json" not in args[2] and "login status" not in args[2]
         if "--version" in args[2]:
@@ -336,6 +338,17 @@ def exercise(root, binary):
     untouched()
     assert events().count("connect laptop") == 1
     assert "missing uninstalled" in run(*SETUP, "--require", "uninstalled", "--yes", expected=1)
+    python = mini / "bin/python3"
+    python.unlink()
+    assert "Install Python 3" in run(*SETUP, "--require", "python3,cargo", "--yes", expected=1)
+    assert "Commands and test lanes only" in run(*SETUP, expected=2)
+    script(python, "exit 1")
+    assert "Install Python 3" in run(*SETUP, "--require", "python3,cargo", "--yes", expected=1)
+    script(python, "exit 0")
+    assert "Install Python 3" in run(*SETUP, "--require", "python3", "--yes", expected=1)
+    python.unlink()
+    python.symlink_to(sys.executable)
+    untouched()
     (studio / "bin/herdr-pool").unlink()
     assert "brew install" in run(*SETUP, "--yes", expected=1)
     script(studio / "bin/herdr-pool", 'echo "$PRIVATE_INPUT"')
@@ -403,6 +416,27 @@ def exercise(root, binary):
     doctor = run("doctor")
     assert "helper mini (direct)" in doctor and "compute only" in doctor and "signed in" in doctor
     assert "all good" in run("doctor", "--on", "mini", "--fix", "--yes")
+    # A macOS launcher on either the helper or the Claude host must
+    # never run, even while checking login or opening the panel.
+    for home in (mini, studio):
+        (home / "bin/python3").unlink()
+        (home / "stub").touch()
+        script(home / "bin/python3", 'echo started >> "$HOME/started-stub"; exit 1')
+        script(home / "bin/xcode-select", "exit 1")
+    assert "Install Python 3" in run(*SETUP, "--require", "python3,cargo", "--yes", expected=1)
+    assert "Install Python 3" in run(*settings)
+    doctor = run("doctor", expected=1)
+    assert "Install Python 3" in doctor and "claude 2.1.358 (signed in)" in doctor, doctor
+    panel = run("panel", "--once")
+    assert "Needs Python 3" in panel and "Install Python 3" in panel, panel
+    helper, = [r for r in json.loads(run("panel", "--json"))["machines"] if r["name"] == "mini"]
+    assert helper["state"] == "Needs Python 3" and helper["python3"] is False
+    for home in (mini, studio):
+        assert not (home / "started-stub").exists()
+        (home / "stub").unlink()
+        (home / "bin/python3").unlink()
+        (home / "bin/python3").symlink_to(sys.executable)
+    print("ok  missing and broken Python, inert Darwin launcher, install guidance and role-specific readiness")
     assert "compute only, no templates copied" in run("refresh", "--on", "mini")
     assert not (mini / ".config").exists() and not (mini / ".claude").exists()
     (studio / "codex-in").unlink()

@@ -23,7 +23,9 @@ impl Budget {
         // Leave time for a definitive non-start and final activity write.
         let end = timeout.map(|limit| now + limit.min(Duration::from_secs(86_400)));
         let margin = (timeout.unwrap_or_default() / 4).min(Duration::from_millis(650));
-        let admission = end.map_or(Duration::from_millis(2400), |end| (end - now - margin).min(Duration::from_secs(4)));
+        let admission = end.map_or(Duration::from_millis(2400), |end| {
+            (end - now - margin).min(Duration::from_millis(super::MAX_ADMISSION_MS))
+        });
         Self {
             admission: Deadline::new(now + admission),
             report: Deadline::new(now + admission + timeout.map_or(Duration::from_millis(200), |_| margin / 2)),
@@ -80,8 +82,7 @@ impl Call<'_> {
         }
         let outputs = result::baseline(&project.repo.root, declared).map_err(|_| Reason::UnsafeOutput)?;
         let sha = project.repo.snapshot(false).map_err(|_| Reason::MissingInput)?.sha;
-        let mut plan = Plan::new(&project.repo, &sha, &settings, Some(executable))?;
-        plan.tools.insert("python3".into());
+        let plan = Plan::new(&project.repo, &sha, &settings, Some(executable))?;
         Ok(Snapshot { sha, plan, outputs })
     }
 

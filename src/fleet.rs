@@ -511,13 +511,16 @@ fn check_health<'m>(
                     let mut health = parse_health(&o.text());
                     health.hosts_agents = hosts_agents;
                     health.participation = roles.policy().cloned();
-                    if let Some(limit) = doctor.filter(|_| hosts_agents) {
+                    if let Some(limit) = doctor {
                         let agents = health.agents().into_iter().map(|(name, _)| name).collect();
-                        let request = readiness::Request { agents, ..Default::default() };
-                        if !request.agents.is_empty() {
+                        let mut request = readiness::Request { agents, ..Default::default() };
+                        if roles.policy().is_some_and(|p| p.lend_compute) {
+                            request.tools.insert("python3".into());
+                        }
+                        if !request.agents.is_empty() || !request.tools.is_empty() {
                             health.readiness = readiness::fresh(&mut hc, m, &request, &env, limit).ok();
                         }
-                        if let Some(policy) = roles.policy() {
+                        if let Some(policy) = roles.policy().filter(|_| hosts_agents) {
                             let ids: Vec<_> = policy.helpers.iter().cloned().collect();
                             health.routes = Some(sharing::routes(m, &ids, limit));
                         }
@@ -575,7 +578,16 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["refresh", "fix", "yes"], &["on", "needs"], false)?;
     if a.flag("help") {
         println!(
-            "herdr-pool doctor [--on M,N] [--needs T] [--refresh] [--fix [--yes]]\n\nCheck roles, hc, Git, disk, agent logins and direct links from hosts to\nhelpers. --refresh reads the login PATH again. --fix offers to update hc,\nrepair hc logins, set Git identities and install the Claude Code skill.\nScripts need --yes for changes. Sign in to agents on their hosts."
+            "herdr-pool doctor [--on M,N] [--needs T] [--refresh] [--fix [--yes]]
+herdr-pool doctor --checks
+
+Check roles, hc, Git, disk, agent logins, helper Python 3 and direct links.
+--refresh reads the login PATH again. --fix offers to update hc, repair hc
+logins, set Git identities and install the Claude Code skill. Scripts need
+--yes for changes. Sign in to agents on their hosts.
+
+In the agent shell, --checks reports which tools find the job wrapper
+first on PATH. Use ls --all to see where a check actually ran."
         );
         return Ok(0);
     }
@@ -638,6 +650,16 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
             }
             if let Some(note) = sharing::cold_install_note(policy, m.cap(Kind::Job, &cfg.defaults)) {
                 parts.push(note.into());
+            }
+            if policy.lend_compute {
+                match h.readiness.as_ref().and_then(|r| r.tools.get("python3")) {
+                    Some(true) => {}
+                    Some(false) => f.push(Finding { tone: Tone::Warn,
+                        what: "Python 3 unavailable for agent checks".into(),
+                        fix: Some(readiness::PYTHON_HINT.into()) }),
+                    None => f.push(Finding { tone: Tone::Warn, what: "Couldn't check the Python 3 runtime".into(),
+                        fix: Some("Check the connection and run herdr-pool doctor --refresh.".into()) }),
+                }
             }
             for name in &policy.agents {
                 if !h.tools.iter().any(|(t, _)| readiness::basename(t) == name) {

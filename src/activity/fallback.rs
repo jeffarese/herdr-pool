@@ -47,10 +47,12 @@ pub fn report_path(tree: &Path, parent: &str) -> Result<PathBuf> {
 }
 
 /// Do not accept a kind, reason, machine, text, address or job name from
-/// the tree. Reconstruct only native execution on this agent's own core.
+/// the tree. A flag distinguishes the two kinds of native execution.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Local {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    environment: bool,
     operation_id: String,
     created_ms: u64,
     started_ms: Option<u64>,
@@ -61,6 +63,7 @@ struct Local {
 impl Local {
     fn from(entry: Entry) -> Self {
         Self {
+            environment: entry.reason == Some(Reason::Environment),
             operation_id: entry.operation_id,
             created_ms: entry.created_ms,
             started_ms: entry.started_ms,
@@ -78,11 +81,12 @@ impl Local {
             execution_id: Some(host.into()),
             kind: Kind::Fallback,
             state: if finished { State::Finished } else { State::Running },
-            reason: Some(Reason::SandboxBlocked),
+            reason: Some(if self.environment { Reason::Environment } else { Reason::SandboxBlocked }),
             created_ms: self.created_ms,
             started_ms: self.started_ms,
             updated_ms: self.updated_ms,
             finished_ms: finished.then_some(self.updated_ms),
+            waiting_until_ms: None,
             outcome: self.outcome,
         };
         if !entry.valid() || (!finished && entry.started_ms.is_none()) {
@@ -189,7 +193,7 @@ impl Entry {
     /// preserve the original command's stdout, stderr, status and signal.
     pub fn record_fallback(&self, tree: &Path) -> Result<()> {
         if self.kind != Kind::Fallback
-            || self.reason != Some(Reason::SandboxBlocked)
+            || !matches!(self.reason, Some(Reason::SandboxBlocked | Reason::Environment))
             || !matches!(self.state, State::Running | State::Finished)
             || (self.state == State::Finished) != self.outcome.is_some()
         {

@@ -68,7 +68,11 @@ pub struct Activity {
 }
 
 impl Activity {
-    fn new(world: &World, entry: Entry) -> Self {
+    fn new(world: &World, mut entry: Entry) -> Self {
+        // A missing transition might mean either a stopped caller or a
+        // lost start report. Never infer a launch, free a slot or retry.
+        // A confirmed terminal still takes precedence in reconcile().
+        entry.expire_admission(crate::state::now_ms());
         let peer = entry.execution_id.as_ref().and_then(|id| world.machines.iter().filter(|m| m.id == *id).max_by_key(|m| m.reachable()));
         let stale = !entry.state.complete()
             && (entry.state == State::Unknown || (entry.execution_id.is_some() && peer.is_none_or(|m| !m.reachable())));
@@ -104,6 +108,10 @@ impl Activity {
         self.step = Some(step);
         self.machine = Some(m.name.clone());
         entry.execution_id = Some(m.id.clone());
+        entry.waiting_until_ms = None;
+        if matches!(entry.state, State::Waiting | State::Unknown) {
+            entry.reason = None;
+        }
         self.stale = !m.reachable();
         let start = t["created_ms"].as_u64().unwrap_or(entry.created_ms);
         entry.started_ms = Some(start);

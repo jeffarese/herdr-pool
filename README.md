@@ -75,11 +75,13 @@ independently confirmed it ran on `mini`.*
 
 For scripts use `herdr-pool panel --once` or `herdr-pool panel --json`.
 
-Use `herdr-pool ls --all` to check actual placement and past results. A
-shell profile can put another tool first. In the [login-shell test](docs/three-core-test.md#limits-observed-on-macos),
-a clean Bash login sent `cargo test --locked` to `mini`. A profile that
-prepended `~/.cargo/bin` ran Cargo once on `studio` with no pool record.
-No profile changes are required.
+Use `herdr-pool ls --all` to check actual placement and past results.
+In the agent shell, `herdr-pool doctor --checks` shows which tools find
+the job wrapper first. Private Bash and zsh startup files handle common
+PATH additions such as `~/.cargo/bin` without editing profiles. Aliases,
+functions and a shell that replaces PATH can still keep checks local.
+The [shell tests](docs/three-core-test.md#limits-observed-on-macos)
+verify execution on the helper and the host's choice of tool for fallback.
 
 ### Collect the work
 
@@ -270,9 +272,11 @@ on the caller and destination apply.
   slot on that host.
 - **Checks** can fall back to an eligible host if no helper is ready. If
   both are full, the pool reports that the check never ran. If the sandbox
-  blocks hc before it sends a request, the original approved command can
-  run once in the same sandbox, outside pool limits. A denied command
-  stays denied. See [which checks qualify](docs/sharing.md#running-a-check).
+  prevents starting hc, the approved command can run once in the same
+  sandbox outside pool limits. If hc starts but the pool cannot be read,
+  the check stops. Follow the direct command only after a confirmed
+  non-start and normal approval. Never repeat an uncertain launch.
+  See [which checks qualify](docs/sharing.md#running-a-check).
 
 In `herdr-pool panel` select a computer, press **e**, then **Space** on
 **Pause new work**, **s** to review and **Enter** to save. Current work

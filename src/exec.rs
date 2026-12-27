@@ -8,6 +8,7 @@ mod streams;
 mod tree;
 
 pub(crate) use remote::reconcile;
+pub(crate) use local::supervise_local;
 pub(crate) use result::build;
 pub(crate) use result::command as results;
 pub(crate) use streams::clean as clean_spool;
@@ -28,6 +29,8 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+pub(crate) const MAX_ADMISSION_MS: u64 = 4_000;
+
 const HELP: &str = "herdr-pool exec -- <command> [args...]
 
 Run an approved check from a shared agent's pool tree with its latest edits
@@ -46,6 +49,9 @@ pub(crate) enum Failure {
     /// No request was sent. A wrapper can run the approved original once in the
     /// same sandbox. Never infer this from an error message or exit code.
     SandboxBlocked,
+    /// Only read-only discovery was attempted. hc's stderr and exit
+    /// status cannot prove that the sandbox rejected its connection.
+    Discovery,
     Other(Error),
 }
 
@@ -87,10 +93,18 @@ impl Invocation {
         }
         let mut hc = Hc::for_check(limit).map_err(|why| match why {
             CheckConnect::Blocked => Failure::SandboxBlocked,
-            CheckConnect::Unavailable => Failure::Other(never(Reason::Disconnected)),
+            CheckConnect::Unavailable => {
+                Failure::Other(Error::new("check never ran. Could not start hc. Check its installation and PATH."))
+            }
         })?;
         let cfg = config::load().map_err(|_| never(Reason::Denied))?;
-        let world = World::discover(&mut hc, &cfg).map_err(|_| never(Reason::Disconnected))?;
+        let world = World::discover(&mut hc, &cfg).map_err(|_| {
+            if limit.remaining().is_zero() {
+                Failure::Other(never(Reason::TimedOut))
+            } else {
+                Failure::Discovery
+            }
+        })?;
         let host = &world.machines[0];
         let terminal = hc.call("terminal.get", json!({"terminal":local})).map_err(|_| never(Reason::Disconnected))?;
         let op = pool::label(&terminal, pool::OPERATION).ok_or_else(|| never(Reason::Denied))?;
@@ -150,7 +164,12 @@ impl Call<'_> {
     }
 
     fn entry(&self, state: State) -> Entry {
-        Entry::new(&self.job, Kind::Check, state)
+        let mut entry = Entry::new(&self.job, Kind::Check, state);
+        if state == State::Waiting {
+            let left = self.budget.admission.remaining().as_millis() as u64;
+            entry.waiting_until_ms = Some(entry.created_ms.saturating_add(left));
+        }
+        entry
     }
 
     fn during_admission(&self, entry: Entry) {
@@ -167,9 +186,15 @@ impl Call<'_> {
         } else {
             reason
         };
-        let limit = self.budget.report.capped(Duration::from_millis(200));
-        if let Ok(mut hc) = Hc::connect_until(&limit) {
-            let _ = self.entry(State::NeverStarted).because(reason).record_with(&mut hc);
+        let entry = self.entry(State::NeverStarted).because(reason);
+        // Reconnect once for bookkeeping only, under the original clock.
+        for _ in 0..2 {
+            let limit = &self.budget.report;
+            if limit.remaining().is_zero()
+                || Hc::connect_until(limit).and_then(|mut hc| entry.record_with(&mut hc)).is_ok()
+            {
+                break;
+            }
         }
         Failure::Other(never(reason))
     }
@@ -195,6 +220,10 @@ fn never(reason: Reason) -> Error {
     Error::new(format!("check never ran. {hint}"))
 }
 
+pub(crate) fn discovery_error() -> Error {
+    Error::new("check never ran. Could not read the pool.\nYour sandbox may be blocking hc.")
+}
+
 pub(crate) fn command(args: &[String]) -> Result<i32> {
     if matches!(args, [help] if help == "--help" || help == "-h") {
         println!("{HELP}");
@@ -216,6 +245,7 @@ pub(crate) fn command(args: &[String]) -> Result<i32> {
     match result {
         Ok(outcome) => Ok(exit_code(outcome)),
         Err(Failure::SandboxBlocked) => Err(never(Reason::SandboxBlocked)),
+        Err(Failure::Discovery) => Err(discovery_error()),
         Err(Failure::Other(error)) => Err(error),
     }
 }

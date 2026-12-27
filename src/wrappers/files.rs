@@ -1,6 +1,6 @@
 //! The host creates the commands next to its managed trees. No links,
 //! scripts, executable paths or routing metadata go into a Git snapshot.
-use super::{forms, Scope, PREFIX};
+use super::{forms, hooks, Scope, PREFIX};
 use crate::context::{self, JobContext};
 use crate::error::{Error, Result};
 use crate::hc::{Env, Hc};
@@ -36,7 +36,7 @@ pub(super) fn home() -> Option<(u64, u64)> {
 
 /// Install only names that the host actually has. Otherwise adding the
 /// directory could change whether a command appeared to be installed.
-fn install(op: &str, parent: &str, host: &str, tree: &str) -> Result<()> {
+fn install(op: &str, parent: &str, host: &str, tree: &str) -> Result<[bool; 2]> {
     if !context::is_id(op) || !context::is_id(parent) || !policy::valid_name(host) {
         return Err(unavailable());
     }
@@ -57,7 +57,8 @@ fn install(op: &str, parent: &str, host: &str, tree: &str) -> Result<()> {
     if tools.is_empty() {
         return Err(unavailable());
     }
-    let scope = Scope { parent: parent.into(), host: host.into(), home: home().ok_or_else(unavailable)?, tree, tools };
+    let startup = hooks::Startup::capture(&dir, &tree);
+    let scope = Scope { parent: parent.into(), host: host.into(), home: home().ok_or_else(unavailable)?, tree, tools, startup };
     let data = serde_json::to_vec(&scope).map_err(|_| unavailable())?;
     if data.len() as u64 > MAX {
         return Err(unavailable());
@@ -68,9 +69,10 @@ fn install(op: &str, parent: &str, host: &str, tree: &str) -> Result<()> {
         for name in scope.tools.keys() {
             symlink(&pool, dir.join(name))?;
         }
-        Ok(())
+        scope.startup.install(&dir)
     };
-    write().inspect_err(|_| unlink(&dir))
+    write().inspect_err(|_| unlink(&dir))?;
+    Ok(scope.startup.flags())
 }
 
 pub(super) fn read(dir: &Path) -> Option<Scope> {
@@ -105,6 +107,9 @@ fn unlink(dir: &Path) {
             let _ = fs::remove_file(path);
         }
     }
+    for name in hooks::NAMES {
+        let _ = fs::remove_file(dir.join(name));
+    }
     let _ = fs::remove_file(dir.join(RECORD));
     let _ = fs::remove_dir(dir);
 }
@@ -120,7 +125,9 @@ fn remove(root: &Path, operation: &str, parent: &str) {
 
 pub(crate) fn command(args: &[String]) -> Result<i32> {
     match args {
-        [cmd, op, parent, host, tree] if cmd == "install" => install(op, parent, host, tree)?,
+        [cmd, op, parent, host, tree] if cmd == "install" => {
+            println!("{}", json!(install(op, parent, host, tree)?));
+        }
         [cmd, op, parent, root] if cmd == "remove" => remove(&context::expand_root(root), op, parent),
         _ => return Ok(2),
     }
@@ -147,12 +154,18 @@ pub(crate) fn for_agent(
         return None;
     }
     let args = ["install", &job.operation_id, &job.parent_id, &job.host_id, tree];
-    if host.on.is_none() {
-        install(&job.operation_id, &job.parent_id, &job.host_id, tree).ok()?;
-    } else if !hc.sh(host.on.as_deref(), SCRIPT, &args, env, 2.0).is_ok_and(|o| o.ok()) {
-        return None;
-    }
-    Some(Env::from([("PATH".into(), wrapped)]))
+    let flags = if host.on.is_none() {
+        install(&job.operation_id, &job.parent_id, &job.host_id, tree).ok()?
+    } else {
+        let out = hc.sh(host.on.as_deref(), SCRIPT, &args, env, 2.0).ok()?;
+        if !out.ok() || out.truncated {
+            return None;
+        }
+        serde_json::from_slice(&out.stdout).ok()?
+    };
+    let mut env = Env::from([("PATH".into(), wrapped)]);
+    hooks::export(&mut env, dir, flags);
+    Some(env)
 }
 
 /// A rejected launch, rm or gc can also be the first observer of exit

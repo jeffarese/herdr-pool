@@ -48,8 +48,8 @@ architecture and project tools. Helpers need Git and Python 3 for checks.
   herdr-pool rm parser         # release the tree after collecting the work
 
 In the agent tree, an approved check like pytest -q can use mini automatically.
-Shell startup or interactive input can keep it on the host. See help config
-to keep checks local. Use herdr-pool results for changes held on a helper.
+Check the shell's PATH with herdr-pool doctor --checks. See help config to
+keep checks local. Use herdr-pool results for changes held on a helper.
 For scripts see init --help and panel --json. To restore native launches,
 use herdr-pool init --unshare. Existing copies and hc links remain.";
 
@@ -71,6 +71,8 @@ commands. Repeating --host preserves saved compute opt-outs, pauses and
 limits. To grant compute explicitly, also pass --helper for that host.
 The laptop coordinates unless you select it. Other unnamed peers keep
 their policies. Without --yes a script previews changes and exits 2.
+Helpers without working Python 3 can run commands and test lanes only.
+Use --require python3 to stop setup if a helper cannot take agent checks.
 
 Choose the line matching your login. The host needs a direct hc link to mini.
   herdr-pool init --share --host local=codex --helper mini --yes
@@ -218,7 +220,7 @@ fn guided(hc: &mut Hc, world: &World, cfg: &Config) -> Result<Selection> {
     Ok(selection)
 }
 
-pub(crate) fn prerequisites(m: &Machine, request: &Request, caller_version: &str, limit: &Deadline) -> Result<Vec<String>> {
+pub(crate) fn prerequisites(m: &Machine, mut request: Request, helper: bool, caller_version: &str, limit: &Deadline) -> Result<Vec<String>> {
     if m.version != caller_version {
         let fix = if crate::onboard::older(&m.version, caller_version) {
             format!("run hc machine update {}", m.name)
@@ -229,9 +231,20 @@ pub(crate) fn prerequisites(m: &Machine, request: &Request, caller_version: &str
     }
     let check = || Error::new(format!("couldn't check {}. Run herdr-pool doctor --refresh --on {}", m.name, m.name));
     let mut hc = Hc::connect_until(limit).map_err(|_| check())?;
-    let report = readiness::fresh(&mut hc, m, request, &Env::new(), limit).map_err(|_| check())?;
+    // Implicit checks can be unavailable on a commands-only helper. An
+    // explicit --require python3 is a prerequisite for the whole plan.
+    let optional = helper && request.tools.insert("python3".into());
+    let report = readiness::fresh(&mut hc, m, &request, &Env::new(), limit).map_err(|_| check())?;
+    let mut notes = Vec::new();
     for (name, installed) in &report.tools {
         if !installed {
+            if name == "python3" {
+                if optional {
+                    notes.push(ui::warn(format!("Commands and test lanes only. {}", readiness::PYTHON_HINT)));
+                    continue;
+                }
+                fail!("{} needs a working python3. {}", m.name, readiness::PYTHON_HINT);
+            }
             let remedy = match (name.as_str(), report.os) {
                 ("git", readiness::Os::MacOs) => "xcode-select --install or brew install git".into(),
                 ("git", _) => "apt install git or dnf install git".into(),
@@ -240,22 +253,19 @@ pub(crate) fn prerequisites(m: &Machine, request: &Request, caller_version: &str
             fail!("{} is missing {name}. On {} run {remedy}, then retry", m.name, m.name);
         }
     }
-    request
-        .agents
-        .iter()
-        .map(|program| {
-            let state = report.agent(program);
-            let name = readiness::basename(program);
-            if state == AgentState::Missing {
-                fail!("{name} is missing on {}. Install {name} on its login PATH, then run herdr-pool doctor --refresh", m.name);
-            }
-            if !usable(program, state) {
-                fail!("{name} on {} is {}. {}", m.name, state.label(), login_fix(name));
-            }
-            let label = if state == AgentState::SignedIn { ui::good(state.label()) } else { ui::warn(state.label()) };
-            Ok(format!("{name} ({label})"))
-        })
-        .collect()
+    for program in &request.agents {
+        let state = report.agent(program);
+        let name = readiness::basename(program);
+        if state == AgentState::Missing {
+            fail!("{name} is missing on {}. Install {name} on its login PATH, then run herdr-pool doctor --refresh", m.name);
+        }
+        if !usable(program, state) {
+            fail!("{name} on {} is {}. {}", m.name, state.label(), login_fix(name));
+        }
+        let label = if state == AgentState::SignedIn { ui::good(state.label()) } else { ui::warn(state.label()) };
+        notes.push(format!("{name} ({label})"));
+    }
+    Ok(notes)
 }
 
 fn review(world: &World, cfg: &Config, selection: &Selection, changes: &[Change<'_>], ask: bool) -> Result<()> {
@@ -267,12 +277,13 @@ fn review(world: &World, cfg: &Config, selection: &Selection, changes: &[Change<
         let Some(policy) = &change.after else { continue };
         if policy.lend_compute || !policy.agents.is_empty() {
             let mut tools = BTreeSet::from(["git".to_string()]);
-            if selection.helpers.contains(&change.index) {
+            let helper = selection.helpers.contains(&change.index);
+            if helper {
                 tools.extend(selection.required.iter().cloned());
             }
             let agents = selection.hosts.get(&change.index).cloned().unwrap_or_default();
             let request = Request { agents, tools, refresh: true };
-            agents_by_machine.insert(change.index, prerequisites(change.machine, &request, &world.me.version, &readiness::deadline())?);
+            agents_by_machine.insert(change.index, prerequisites(change.machine, request, helper, &world.me.version, &readiness::deadline())?);
         }
     }
     let width = if ui::live() { ui::columns().saturating_sub(6).max(20) } else { usize::MAX };

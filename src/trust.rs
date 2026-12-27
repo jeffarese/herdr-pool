@@ -15,11 +15,13 @@ use crate::pool::Machine;
 /// Keep the entire read/compare/replace sequence on the machine that owns
 /// the config. Isolated mode ignores Python startup files and PYTHONPATH.
 /// Redirect interpreter errors there too, including a missing interpreter.
-const EDIT: &str = r#"result=$(python3 -I -S -c "$1" "$2" "$3" 2>/dev/null) || exit $?
+const EDIT: &str = concat!(include_str!("readiness/python.sh"), r#"
+hp_find_python || exit 127
+result=$("$hp_python" -I -S -c "$1" "$2" "$3" 2>/dev/null) || exit $?
 case "$result" in
   added|already|none|link|changed|missing|unavailable) printf '%s\n' "$result" ;;
   *) echo unavailable ;;
-esac"#;
+esac"#);
 const LOCAL_EDIT: &str = include_str!("trust.py");
 
 pub enum Trust {

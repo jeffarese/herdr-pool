@@ -42,12 +42,14 @@ both computers.
 
 **Python on the helper.** Agent checks also need a working `python3` with
 the standard library available under `-I -S`. Python 3.9.6 was the oldest
-version exercised in the simulated three-computer run. A path lookup
-alone cannot confirm that Python runs. On macOS, if `python3` resolves
-to `/usr/bin/python3`, check `xcode-select -p` first. If it fails, that
-path can be an installer stub. Provide a working Python before enrolling.
-Verify `python3 -I -S --version` on the helper. Direct `run` commands
-and `test` lanes do not use the Python check supervisor.
+version exercised in the simulated three-computer run. Setup, doctor and
+the panel test the isolated interpreter and required features. On macOS
+the pool skips Apple's `/usr/bin/python3` launcher when `xcode-select -p`
+fails. A missing or broken runtime leaves the helper available for direct
+`run` commands and `test` lanes. Use `--require python3` to stop setup
+instead. Install Python 3 on the helper's login PATH, then run
+`herdr-pool doctor --refresh`. The pool rechecks before sending a tree
+for preparation or an agent check.
 
 For example, to coordinate from the laptop, host Codex and Claude on
 `studio` and let them use `mini` for checks that require Cargo, run
@@ -326,16 +328,25 @@ approved helpers, supported checks can use a ready helper automatically.
 The agent stays on its signed-in computer and asks for its usual approvals.
 This also works without an initial task. `--raw` leaves the task text alone.
 
-The pool adds a private directory to the agent terminal's PATH only for
-tools already installed on the host. A login shell, alias, previous PATH
-entry or explicit executable path can select the native tool instead.
-The pool never edits a shell profile. Use `command -v cargo` in the agent's
-shell to see which copy won. In the [macOS fixture](three-core-test.md#limits-observed-on-macos),
-a clean Bash login sent `cargo test --locked` to the helper. Prepending
-`~/.cargo/bin` in the profile selected the host's Cargo, which ran once
-without a pool record. Use `herdr-pool ls --all` to check actual execution
-and placement reasons for routed checks. An empty history proves neither
-a helper start nor idle capacity.
+The pool adds a private directory to the agent terminal's PATH for tools
+already installed on the host. Job-only Bash and zsh startup files let
+the usual startup files run once. When a profile prepends a folder such
+as `~/.cargo/bin` and keeps the job directory, the hook puts the job
+directory first again. A native run still uses the executable the profile
+selected, including its symlink name. No profile is edited.
+
+The hooks use `BASH_ENV` and `ZDOTDIR` only when those settings are absent
+or point to supported absolute paths outside the tree. The shell reads
+existing startup files on the host. Expressions and relative paths are
+left alone. Aliases, functions, explicit paths, a replaced PATH or a
+different shell such as `sh` can keep a check local. A saved environment
+loaded after startup can also change precedence.
+
+Run `herdr-pool doctor --checks` in the agent's shell to see the first
+executable for each installed check tool. Use `command -v cargo` to check
+for shell functions and aliases too. Use `herdr-pool ls --all` for actual
+execution and placement reasons. An empty history proves neither a helper
+start nor idle capacity.
 
 Automatic routing accepts only the following noninteractive forms.
 
@@ -353,10 +364,13 @@ Cargo accepts `-q`, `--quiet`, `--locked`, `--offline`, `--frozen`,
 `--lib`, `--tests` and `--release`. Builds require declared outputs.
 Repository rules can narrow this list. Other arguments, nested repositories
 and commands outside the tree use the native tool. So do checks with a
-different home directory or a recognized override such as `RUSTFLAGS`,
-`NODE_OPTIONS`, `VIRTUAL_ENV` or `GOFLAGS`. If a check depends on a custom
-variable or service, use `local_commands` or `local_only`. The pool cannot
-infer every project-specific dependency.
+different home directory. A recognized execution override such as
+`RUSTFLAGS` for Cargo or `NODE_OPTIONS` for npm keeps that check local.
+The activity reason identifies an environment override without recording
+its value. Cache settings such as `NODE_DISABLE_COMPILE_CACHE`,
+`npm_config_cache` and `YARN_CACHE_FOLDER` allow routing and stay on the
+host. If a check depends on a custom variable or service, use
+`local_commands` or `local_only`.
 
 Automatic checks use the same path as `herdr-pool exec`. For an explicitly
 approved check with additional arguments, from a package directory run
@@ -383,9 +397,15 @@ wrapper runs the already permitted command once in the same sandbox.
 It keeps the original arguments, working directory, environment, streams
 and exit status. This exceptional run is outside pool capacity accounting.
 The agent's tree holds a best-effort [fallback report](#following-a-job).
-A command denial, timeout, lost reply or failed check never triggers a
-second execution. Setup, helper programs, native execution and nested
-pool calls all use a PATH without the wrappers.
+
+If hc starts but the first read of the pool fails, a sandbox refusal
+and a lost connection can look identical. The wrapper stops. Only when
+it knows the check never started does it show a direct command with the
+original executable path. Use that command only with the usual approval.
+A denial, timeout, lost reply or failed check never triggers a second
+execution. Keep an uncertain launch for reconciliation. Setup, helper
+programs, native execution and nested pool calls use no pool startup hooks
+or wrapper paths.
 
 The preparation worker holds no slot while it watches for terminal exit
 and removes the private links. It keeps them through an idle turn.
@@ -404,6 +424,10 @@ pass the time available for this invocation in
 four seconds, with time reserved to report a non-start. Without a known
 limit the pool tries once and skips the queue. A full pool returns a
 nonzero status and explains that the check never ran.
+
+On the agent host, a local supervisor owns the reserved compute slot.
+If the calling pool process disappears, the supervisor stops its own
+check group, waits for the child to exit and releases the slot.
 
 Standard output and standard error stream back separately, including
 binary data. Failure messages identify the computer on standard error.
@@ -492,13 +516,15 @@ run. Unknown means the result of a request is unresolved. Check for a
 terminal before trying again. Running and finished identify confirmed
 work. A finished operation can include an exit code, signal or outcome.
 
-If a sandbox blocks hc, a native fallback runs on the agent host outside
-pool limits. Its reporter can write only in a private directory reserved
+If a sandbox prevents starting hc or a tool needs a local environment
+override, the native run stays on the agent host outside pool limits.
+Its reporter can write only in a private directory reserved
 in the agent's leased tree. Git ignores its report and local ignore file.
 There is no report directory in a user checkout selected with `--here` or
 `--cwd`. A missing or unreadable report leaves local activity unknown.
-Activity updates are best effort. A lost final update can leave an older
-state such as waiting visible after a timeout. If the sandbox
+Activity updates are best effort. If the final write fails, an expired
+check still marked waiting becomes unknown when read. Inspect the terminal
+before deciding whether to try again. If the sandbox
 denies a write, that command may be absent from the history or lack a final
 result. Its output and exit status still belong to the command. An empty
 history cannot establish spare capacity.

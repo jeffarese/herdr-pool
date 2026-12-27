@@ -88,7 +88,7 @@ def rpc(root, method, params):
     if "auth status --json" in args[2]:
         assert name == "studio"
         assert args[4:] == ["agent", "claude", "agent", "gemini"]
-    elif "python3 -I -S" in args[2]:
+    elif 'result=$("$hp_python" -I -S' in args[2]:
         assert name == "studio"
         with (root / "edits").open("a") as out:
             out.write("edit\n")

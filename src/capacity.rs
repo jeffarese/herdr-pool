@@ -415,6 +415,29 @@ impl From<Error> for SetupFailure {
 }
 
 impl Permit {
+    /// Hand off a local reservation to the in-sandbox supervisor before
+    /// it may start the program. If the caller disappears during this
+    /// transition, either reconciliation wins the CAS (no start) or the
+    /// supervisor owns the slot until it has reaped the process.
+    pub(crate) fn supervise_local(
+        hc: &mut impl Monitor,
+        m: &Machine,
+        op: &str,
+        parent: &str,
+        caller: u32,
+    ) -> Result<Self> {
+        edit(hc, m, |_, _, records| {
+            let r = records.get_mut(op).ok_or("missing local check reservation")?;
+            if m.on.is_some() || r.owner != m.id || r.kind != Kind::Job || r.parent != parent
+                || r.pid != caller || r.phase != Phase::Held || r.step != 0
+            {
+                fail!("local check reservation changed");
+            }
+            r.pid = std::process::id();
+            Ok(Self { core: m.id.clone(), op: op.into(), record: r.clone(), released: false })
+        })
+    }
+
     pub(crate) fn owns_step(&self, t: &Value) -> bool {
         matches_step(t, &self.op, self.record.step)
     }
