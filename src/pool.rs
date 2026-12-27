@@ -384,7 +384,15 @@ pub struct Ranking {
 
 /// The caller checks command-specific requirements and invokes Capacity::score.
 /// Keep all exclusions for diagnostics. Never break ties by probe order.
-pub fn rank(machines: &[Machine], mut score: impl FnMut(usize, &Machine) -> Result<f64>) -> Ranking {
+pub fn rank(machines: &[Machine], score: impl FnMut(usize, &Machine) -> Result<f64>) -> Ranking {
+    rank_with_preference(machines, score, |_| false)
+}
+
+pub(crate) fn rank_with_preference(
+    machines: &[Machine],
+    mut score: impl FnMut(usize, &Machine) -> Result<f64>,
+    prefer: impl Fn(usize) -> bool,
+) -> Ranking {
     let mut ranked = Ranking::default();
     let mut candidates = Vec::new();
     for (i, m) in machines.iter().enumerate() {
@@ -394,8 +402,9 @@ pub fn rank(machines: &[Machine], mut score: impl FnMut(usize, &Machine) -> Resu
         }
     }
     candidates.sort_by(|(a, x), (b, y)| {
+        let affinity = prefer(*b).cmp(&prefer(*a));
         let (a, b) = (&machines[*a], &machines[*b]);
-        x.total_cmp(y).then_with(|| a.id.cmp(&b.id)).then_with(|| a.name.cmp(&b.name))
+        x.total_cmp(y).then(affinity).then_with(|| a.id.cmp(&b.id)).then_with(|| a.name.cmp(&b.name))
     });
     let mut seen = std::collections::BTreeSet::new();
     for (i, _) in candidates {

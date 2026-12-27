@@ -48,3 +48,8 @@ fn separate_agp_providers() {
 fn exact_shard_artifacts() {
     exercise("artifacts");
 }
+
+#[test]
+fn reuse_breaks_ties_after_load_and_policy() {
+    exercise("affinity");
+}

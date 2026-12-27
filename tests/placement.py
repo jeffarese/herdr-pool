@@ -494,6 +494,23 @@ def sharing():
     assert not reservations(snapshot(), "mini")
 
 
+def affinity():
+    reset()
+    def check(*opts):
+        run = json.loads(cli("test", "--json", "--shards", "1", *opts, "true", tree=True))
+        assert run["passed"]
+        return run["shards"][0]["machine"]
+    assert check("--on", "studio") == "studio"
+    assert check() == "studio"  # the tie would otherwise select mini
+    with state() as s:
+        s["loads"]["studio"] = "4 0.3 80 17179869184 Fixture"
+    assert check() == "mini"  # even a small real load difference wins
+    with state() as s:
+        s["loads"].clear()
+        policy(s, "mini")["paused"] = True
+    assert check() == "studio"
+
+
 def artifacts():
     reset()
     flags = ["test", "--on", "mini", "--json"]
@@ -724,7 +741,7 @@ if __name__ == "__main__":
             repo, cfg, env, processes = root / "orchard", root / "config.toml", {}, []
             setup()
             try:
-                for test in (routing, sharing, lanes, races, compatibility, capabilities, providers, artifacts):
+                for test in (routing, sharing, lanes, races, compatibility, capabilities, providers, artifacts, affinity):
                     if len(sys.argv) == 2 or test.__name__ in sys.argv[2:]:
                         test()
                         print("ok", test.__name__, flush=True)
