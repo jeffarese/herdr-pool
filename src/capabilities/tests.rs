@@ -87,10 +87,11 @@ with TemporaryDirectory() as tmp:
         path.chmod(0o700)
     for p in ["platforms/android-35/android.jar","build-tools/35/d8","build-tools/35/aapt2","platform-tools/adb",
               "emulator/emulator","system-images/android-35/google_apis/arm64-v8a/system.img"]:
-        put(root/p)
+        f = root/p
+        put(f if f.suffix else program(f, ".bat" if f.name=="d8" else ".exe"))
     put(home/"dev/usr/bin/xcodebuild")
-    put(home/"jdk/bin/java")
-    put(home/"jdk/bin/javac")
+    put(program(home/"jdk/bin/java"))
+    put(program(home/"jdk/bin/javac"))
     put(home/"jdk/release",'JAVA_VERSION="17.0.2"')
     os.environ["JAVA_HOME"] = str(home/"jdk")
     platform.machine=lambda: "arm64"
@@ -102,6 +103,7 @@ with TemporaryDirectory() as tmp:
     put(root/"platforms/android-35-ext14/android.jar")
     put(root/"platforms/android-Preview/android.jar")
     def fake(*args, **kwargs):
+        if args[0]=="nvidia-smi": return "2048"
         if args[-1]=="-accel-check": return "accel:\n0\naccel"
         if args[-1]=="-list-avds": return "busy\nfree\ntwin"
         if args[-1]=="-p": return None
@@ -119,7 +121,12 @@ with TemporaryDirectory() as tmp:
     probe()
 "#;
     let code = format!("{}\n{fixture}", SCAN.split_once("if __name__").unwrap().0);
-    let output = std::process::Command::new("python3")
+    #[cfg(windows)]
+    let interpreter = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap())
+        .join(".local/share/herdr-pool/python/python.exe");
+    #[cfg(unix)]
+    let interpreter = "python3";
+    let output = std::process::Command::new(interpreter)
         .args(["-I", "-S", "-c", &code, "[]"])
         .output()
         .unwrap();
