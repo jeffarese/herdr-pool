@@ -492,10 +492,13 @@ const LIST: &str = r#"for mirror in "$root"/repos/*.git; do
   origin=$(git -C "$mirror" config --local --get remote.origin.url 2>/dev/null | LC_ALL=C awk '
     NR == 1 { url=$0 }
     END {
+      # Git for Windows may record a native local path. Normalize a
+      # drive prefix for display only, before checking the same allowlist.
+      if (url ~ /^[a-zA-Z]:[\/\\]/) gsub(/\\/, "/", url)
       if (NR != 1 || tolower(url) ~ /secret|token|password|credential|api[-_]?key|gh[pso]_|github_pat_|[\/:]sk-|glpat-|xox[bp]-/) exit
       if (url ~ /^(https:\/\/|ssh:\/\/(git@)?)[a-zA-Z0-9._-]+(:[0-9]+)?\/[a-zA-Z0-9._\/-]+$/ ||
           url ~ /^git@[a-zA-Z0-9._-]+:[a-zA-Z0-9._\/-]+$/ ||
-          url ~ /^\/[a-zA-Z0-9._ \/-]+$/) print url
+          url ~ /^([a-zA-Z]:)?\/[a-zA-Z0-9._ \/-]+$/) print url
     }')
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$key" "$mkb" "$tkb" "$n" "$used" "$origin"
 done
@@ -753,6 +756,7 @@ fi
 /// Use the same lease paths and result entry point as pull. The helper
 /// emits a self-contained binary diff so even a lost host mirror cannot
 /// make a pending check depend on another copy of its dispatch commit.
+#[cfg(unix)]
 pub(crate) fn check_result(hc: &mut Hc, m: &Machine, args: &[&str], env: &Env) -> Result<String> {
     let out = hc.sh(m.on.as_deref(), &script(RESULT), args, env, 120.0)?;
     if !out.ok() || out.truncated {
@@ -904,7 +908,7 @@ mod tests {
         let config = dir.join("gitconfig");
         std::fs::write(&config, "[url \"https://SYNTHETIC_SECRET@example.invalid/\"]\n\tinsteadOf = https://example.invalid/\n").unwrap();
         let public = "https://example.invalid/org/repo.git";
-        let out = Command::new("sh")
+        let out = Command::new(crate::windows_peer::LOCAL_SHELL)
             .args(["-c", &script(PREPARE), "sh", "~/pool", "org-repo", public, &"1".repeat(40)])
             .env("HOME", &dir)
             .env("GIT_CONFIG_GLOBAL", &config)
@@ -930,14 +934,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let sh = |body: &str, args: &[&str]| -> Command {
-            let mut c = Command::new("sh");
-            c.arg("-c")
-                .arg(script(body))
-                .arg("herdr-pool")
-                .args(args)
+            let mut argv = vec!["sh".to_string(), "-c".into(), script(body), "herdr-pool".into()];
+            argv.extend(args.iter().map(|s| s.to_string()));
+            #[cfg(windows)]
+            {
+                // Use the same Windows transport as an actual hc invocation.
+                let mut params = serde_json::json!({"argv": argv});
+                crate::windows_peer::native(&mut params);
+                argv = serde_json::from_value(params["argv"].take()).unwrap();
+            }
+            let mut c = Command::new(&argv[0]);
+            c.args(&argv[1..])
                 .env("HOME", &dir)
                 .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                // Make the exact byte assertions independent of the
+                // machine's system-wide Git for Windows autocrlf choice.
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_AUTHOR_NAME", "t")
                 .env("GIT_AUTHOR_EMAIL", "t@t")
                 .env("GIT_COMMITTER_NAME", "t")
@@ -950,11 +963,12 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
         let src = dir.join("src");
-        let ok = Command::new("sh")
+        let ok = Command::new(crate::windows_peer::LOCAL_SHELL)
             .arg("-c")
             .arg("git init -q -b main src && cd src && printf 'deps\\n' > .gitignore && echo 1 > lock && git add -A && git -c user.name=t -c user.email=t@t commit -qm one && git update-ref refs/herdr-pool/j1 HEAD")
             .current_dir(&dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .status()
             .unwrap()
             .success();
@@ -975,7 +989,7 @@ mod tests {
         let made: Vec<_> = std::fs::read_dir(&repos).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(made, vec![std::ffi::OsString::from("k.git")], "one mirror, no lock or half-made one left");
         // A lock whose maker died doesn't hold anyone up.
-        let dead = Command::new("true").spawn().unwrap();
+        let dead = Command::new(crate::windows_peer::LOCAL_SHELL).args(["-c", "true"]).spawn().unwrap();
         let pid = dead.id();
         dead.wait_with_output().unwrap();
         std::fs::create_dir_all(repos.join("k2.git.lock")).unwrap();
@@ -984,7 +998,20 @@ mod tests {
         assert!(repos.join("k2.git/HEAD").exists() && !repos.join("k2.git.lock").exists());
 
         let tree = run(CHECKOUT, &["~/.herdr-pool", "k", "1", &snap, "pool/j1", "0", "j1"]);
-        let tree = tree.trim();
+        let native = |s: &str| {
+            #[cfg(windows)]
+            {
+                // In a test home under TEMP, MSYS may mount the directory
+                // as /tmp rather than reporting its drive-letter path.
+                let out = Command::new(crate::windows_peer::LOCAL_SHELL)
+                    .args(["-c", r#"cygpath -am "$1""#, "sh", s]).output().unwrap();
+                assert!(out.status.success());
+                String::from_utf8(out.stdout).unwrap().trim().to_string()
+            }
+            #[cfg(unix)]
+            s.to_string()
+        };
+        let tree = &native(tree.trim());
         assert!(Path::new(tree).join("lock").exists(), "{tree}");
         let cat = |file: &str| sh(CAT, &["~/.herdr-pool", "k", "1", file, "0", "6"]).output().unwrap();
         assert_eq!(cat("lock").stdout, b"1\n");
@@ -1005,7 +1032,7 @@ mod tests {
         let said = run(RESULT, &["~/.herdr-pool", "k", "1", "j1", &snap, "bundle"]);
         let words: Vec<&str> = said.trim().split(' ').collect();
         assert_eq!(words[0], "bundle");
-        assert!(Path::new(words[3]).exists());
+        assert!(Path::new(&native(words[3])).exists());
         let stat = run(DIFF, &["~/.herdr-pool", "k", "1", &snap, "1"]);
         assert!(stat.contains("new"), "{stat}");
 
@@ -1034,8 +1061,9 @@ mod tests {
         assert!(k[1].parse::<u64>().unwrap() > 0 && k[2].parse::<u64>().unwrap() > 0, "{listed}");
         assert_eq!(k[3], "1", "one tree left: {listed}");
         assert!(k[4].parse::<u64>().unwrap() > 1_600_000_000, "{listed}");
-        assert_eq!(k[5], src_s, "a local mirror's origin is your repository");
-        let real = std::fs::canonicalize(dir.join(".herdr-pool")).unwrap().to_string_lossy().into_owned();
+        assert_eq!(Path::new(k[5]), src, "a local mirror's origin is your repository");
+        let real = run("cd \"$root\" && pwd -P", &["~/.herdr-pool", ""]);
+        let real = real.trim();
         let named = |p: String| p.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>();
         let projects = dir.join("claude/projects");
         let log = projects.join(named(format!("{real}/trees/k/2")));
@@ -1046,12 +1074,14 @@ mod tests {
         }
         let delete = format!("{CLAUDE_LOGS}{DELETE}");
         let d = deleted(&run(&delete, &["~/.herdr-pool", "k", "0"]));
-        assert!(d.bytes > 0 && d.logs == [log.to_string_lossy()] && d.logs_deleted.is_empty(), "{:?}", d.logs);
+        let paths = |values: &[String]| values.iter().map(|s| std::path::PathBuf::from(native(s))).collect::<Vec<_>>();
+        assert!(d.bytes > 0 && d.logs_deleted.is_empty());
+        assert_eq!(paths(&d.logs), std::slice::from_ref(&log));
         assert!(!repos.join("k.git").exists() && !dir.join(".herdr-pool/trees/k").exists(), "mirror and trees gone");
         assert!(repos.join("k2.git").exists(), "another repository's copy stays");
         assert!(log.exists(), "session logs stay unless asked");
         let d = deleted(&run(&delete, &["~/.herdr-pool", "k", "1"]));
-        assert_eq!(d.logs_deleted, [log.to_string_lossy()]);
+        assert_eq!(paths(&d.logs_deleted), std::slice::from_ref(&log));
         assert!(!log.exists() && alike.exists() && other.exists(), "only that tree's logs");
         let climb = sh(&delete, &["~/.herdr-pool", "..", "1"]).output().unwrap();
         assert_eq!(climb.status.code(), Some(2), "a key can't reach outside its folder");
