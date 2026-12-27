@@ -1,21 +1,30 @@
 //! When hc is unavailable to a sandbox, the job may still be allowed to
 //! write in its leased tree. Reserve a fresh directory there at launch.
 //! Nothing in this report is evidence for admission or cleanup of work.
-use super::{is_id, merge, unavailable, Entry, Kind, Outcome, Reason, State, MAX_ENTRIES};
+#[cfg(unix)]
+use super::merge;
+use super::{is_id, unavailable, Entry, Kind, Outcome, Reason, State, MAX_ENTRIES};
 use crate::context::JobContext;
 use crate::error::Result;
 use crate::hc::{Env, Hc};
 use crate::pool::{self, Machine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+#[cfg(unix)]
 use std::fs::{self, DirBuilder, File, OpenOptions};
+#[cfg(unix)]
 use std::io::{Read, Seek, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const MAX_BYTES: u64 = 32768;
+#[cfg(unix)]
 const IGNORE: &str = "/.gitignore\n/report.json\n";
+#[cfg(unix)]
 const REPORT: &std::ffi::CStr = c"report.json";
+#[cfg(unix)]
 const RULES: &std::ffi::CStr = c".gitignore";
 
 /// The host document keeps only an identity and slot, never a home path.
@@ -29,6 +38,7 @@ pub(super) struct Token {
     rules: u64,
 }
 
+#[cfg(unix)]
 impl Token {
     // Let the sandbox writer recognize the original files without hc.
     // The host independently verifies its own token from the document.
@@ -61,6 +71,7 @@ struct Local {
 }
 
 impl Local {
+    #[cfg(unix)]
     fn from(entry: Entry) -> Self {
         Self {
             environment: entry.reason == Some(Reason::Environment),
@@ -96,6 +107,7 @@ impl Local {
     }
 }
 
+#[cfg(unix)]
 fn file(dir: &File, name: &std::ffi::CStr, create: bool, write: bool) -> Result<File> {
     let mut flags = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
     flags |= if write { libc::O_RDWR } else { libc::O_RDONLY };
@@ -117,12 +129,14 @@ fn file(dir: &File, name: &std::ffi::CStr, create: bool, write: bool) -> Result<
     Ok(f)
 }
 
+#[cfg(unix)]
 struct Files {
     dir: File,
     report: File,
     token: Token,
 }
 
+#[cfg(unix)]
 impl Files {
     fn open(tree: &Path, parent: &str, slot: u32, create: bool, write: bool) -> Result<Self> {
         let path = report_path(tree, parent)?;
@@ -188,6 +202,7 @@ impl Files {
     }
 }
 
+#[cfg(unix)]
 impl Entry {
     /// Sandbox-only fallback, no hc calls. Ignore reporting errors and
     /// preserve the original command's stdout, stderr, status and signal.
@@ -237,20 +252,23 @@ pub(super) fn reserve(hc: &mut Hc, host: &Machine, job: &JobContext, slot: u32, 
     remote(hc, host, &["reserve", &job.parent_id, &slot.to_string(), dir], env)
 }
 
+#[cfg(unix)]
 pub(super) fn create(dir: &Path, parent: &str, slot: u32) -> Result<Token> {
     Ok(Files::open(dir, parent, slot, true, true)?.token)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn inspect(job: &JobContext, token: Token, clear: bool) -> Result<Vec<Entry>> {
     access(job, token, clear)?.into_iter().map(|r| r.entry(&job.parent_id, &job.host_id)).collect()
 }
 
+#[cfg(unix)]
 fn tree(job: &JobContext, slot: u32) -> Result<PathBuf> {
     let root = job.targets.get(&job.host_id).ok_or_else(unavailable)?.local_root();
     Ok(root.join("trees").join(&job.repo.as_ref().ok_or_else(unavailable)?.key).join(slot.to_string()))
 }
 
+#[cfg(unix)]
 fn access(job: &JobContext, token: Token, clear: bool) -> Result<Vec<Local>> {
     let dir = tree(job, token.slot)?;
     let files = Files::open(&dir, &job.parent_id, token.slot, false, clear)?;
@@ -317,4 +335,17 @@ pub(crate) fn command(args: &[String]) -> Result<i32> {
     .map_err(|_| unavailable())?;
     println!("hp-activity-1:{data}");
     Ok(0)
+}
+
+
+// Sandbox reports rely on Unix file identities, ownership and openat.
+// Never accept an unverified local report. Remote Unix reports still work.
+#[cfg(windows)]
+fn create(_: &Path, _: &str, _: u32) -> Result<Token> {
+    Err(unavailable())
+}
+
+#[cfg(windows)]
+fn access(_: &JobContext, _: Token, _: bool) -> Result<Vec<Local>> {
+    Err(unavailable())
 }

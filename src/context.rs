@@ -10,9 +10,8 @@ use crate::policy::{valid_name, Limits, Policy};
 use crate::pool::Machine;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 pub const RULES_FILE: &str = ".herdr-pool.shared.toml";
@@ -50,10 +49,33 @@ pub(crate) fn output_file(s: &str) -> bool {
         })
 }
 
+pub(crate) fn open_regular(path: std::path::PathBuf) -> std::io::Result<File> {
+    let mut opt = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opt.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opt.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = opt.read(true).open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if file.metadata()?.file_attributes() & 0x0400 != 0 {
+            return Err(std::io::Error::other("unexpected reparse point"));
+        }
+    }
+    Ok(file)
+}
+
 /// Job settings may travel. Never follow a repo link to a file outside the
 /// tree or expose its contents in a parse error.
 fn read_settings<T: serde::de::DeserializeOwned + Default>(root: &Path, name: &str) -> Result<T> {
-    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(root.join(name));
+    let file = open_regular(root.join(name));
     let file = match file {
         Ok(f) if f.metadata()?.is_file() => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
@@ -161,7 +183,10 @@ pub struct JobContext {
 /// Operation IDs must also be unique across processes, cores and restarts.
 pub(crate) fn new_id() -> Result<String> {
     let mut bytes = [0; 16];
+    #[cfg(unix)]
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    #[cfg(windows)]
+    crate::windows::random(&mut bytes)?;
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
@@ -299,6 +324,7 @@ impl JobContext {
 
     pub fn forget(hc: &mut Hc, host: &Machine, operation: &str) -> Result<()> {
         if let Some((job, version)) = Self::stored(hc, host, operation)? {
+            #[cfg(unix)]
             crate::wrappers::forget(hc, host, &job);
             crate::activity::forget(hc, host, &job);
             let name = document("hpjob-", operation);

@@ -1,7 +1,7 @@
 //! Optional warming runs inside an hc terminal on the signed-in host.
 //! No laptop process, shell hook, agent login or permanent service is needed.
 mod route;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 mod tree;
 
@@ -69,6 +69,7 @@ pub(crate) fn command(args: &[String]) -> Result<i32> {
     };
     let _ = last.record();
     drop(parent);
+    #[cfg(unix)]
     crate::wrappers::until_exit(&job, local);
     Ok(0)
 }
@@ -85,6 +86,7 @@ impl<'a> Parent<'a> {
         Self { local, job, stopped: Cell::new(None), control: RefCell::new(control) }
     }
 
+    #[cfg(unix)]
     pub(crate) fn supervise(&self) {
         self.control.borrow_mut().supervise();
     }

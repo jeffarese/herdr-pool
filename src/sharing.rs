@@ -248,6 +248,7 @@ pub(crate) fn prerequisites(m: &Machine, mut request: Request, helper: bool, cal
             }
             let remedy = match (name.as_str(), report.os) {
                 ("git", readiness::Os::MacOs) => "xcode-select --install or brew install git".into(),
+                ("git", readiness::Os::Windows) => "winget install -e --id Git.Git".into(),
                 ("git", _) => "apt install git or dnf install git".into(),
                 _ => format!("install {name} and check its login PATH"),
             };

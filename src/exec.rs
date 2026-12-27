@@ -29,7 +29,7 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-pub(crate) const MAX_ADMISSION_MS: u64 = 4_000;
+pub(crate) use crate::activity::MAX_ADMISSION_MS;
 
 const HELP: &str = "herdr-pool exec -- <command> [args...]
 

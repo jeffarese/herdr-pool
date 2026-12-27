@@ -78,6 +78,9 @@ impl Monitor for Hc {
 
     fn process_gone(&mut self, owner: &Machine, pid: u32) -> bool {
         if owner.on.is_none() {
+            #[cfg(windows)]
+            return crate::windows::process_gone(pid);
+            #[cfg(unix)]
             // SAFETY: signal zero checks existence and sends no signal. Only
             // ESRCH is evidence of absence. EPERM is inconclusive.
             return unsafe { libc::kill(pid as libc::pid_t, 0) } == -1
@@ -459,6 +462,7 @@ impl Permit {
     /// it may start the program. If the caller disappears during this
     /// transition, either reconciliation wins the CAS (no start) or the
     /// supervisor owns the slot until it has reaped the process.
+    #[cfg(unix)]
     pub(crate) fn supervise_local(
         hc: &mut impl Monitor,
         m: &Machine,

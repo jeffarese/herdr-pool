@@ -9,6 +9,7 @@ use crate::pool::Machine;
 use std::collections::BTreeSet;
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -70,9 +71,7 @@ impl Artifacts {
     }
 
     pub fn create(&self) -> Result<()> {
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&self.directory)
+        create_dir(&self.directory)
             .map_err(|e| {
                 Error::new(format!(
                     "choose a new, writable directory for --artifacts-dir ({e})"
@@ -90,7 +89,7 @@ impl Artifacts {
         remote: &Folder,
     ) -> Result<()> {
         let local = self.directory.join(shard.to_string());
-        DirBuilder::new().mode(0o700).create(&local)?;
+        create_dir(&local)?;
         let mut missing = Vec::new();
         for name in &self.files {
             // Validate and digest the entire file before creating any result.
@@ -124,11 +123,10 @@ impl Artifacts {
                 }
                 *bytes += data.len();
             }
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(local.join(name))?;
+            let mut options = OpenOptions::new();
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut file = options.write(true).create_new(true).open(local.join(name))?;
             file.write_all(data)?;
             file.sync_all()?;
         }
@@ -165,4 +163,11 @@ impl Folder {
         let identity = String::from_utf8(reply.stdout).expect("ASCII directory stamp");
         Ok(Self { path, identity })
     }
+}
+
+fn create_dir(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return DirBuilder::new().mode(0o700).create(path);
+    #[cfg(windows)]
+    DirBuilder::new().create(path)
 }

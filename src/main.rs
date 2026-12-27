@@ -14,6 +14,7 @@ pub mod capacity;
 mod config;
 pub mod context;
 mod discover;
+#[cfg(unix)]
 mod exec;
 mod fleet;
 mod git;
@@ -32,12 +33,17 @@ mod shards;
 pub mod sharing;
 #[cfg(test)]
 mod sharing_tests;
+#[cfg_attr(windows, path = "windows/signal.rs")]
 mod signal;
+#[cfg(windows)]
+mod windows;
+mod windows_peer;
 mod state;
 mod sync;
 mod transfer;
 mod trust;
 mod ui;
+#[cfg(unix)]
 mod wrappers;
 
 /// A command: its name, its arguments, what it does.
@@ -49,6 +55,7 @@ const GROUPS: &[(&str, &[Command])] = &[
         "Start work",
         &[
             ("run", "<prog> [task]", "start an agent or a command where there is room"),
+            #[cfg(unix)]
             ("exec", "-- <cmd> [args...]", "run a check from a shared agent worktree"),
             ("test", "[-- cmd]", "one test suite split across machines"),
             ("each", "-- <cmd>", "a command on every machine"),
@@ -67,6 +74,7 @@ const GROUPS: &[(&str, &[Command])] = &[
         "Bring it back",
         &[
             ("pull", "<job>", "collect branch pool/<job> and optionally apply it"),
+            #[cfg(unix)]
             ("results", "[operation]", "list held check results or save one as a patch"),
             ("rm", "<job...>", "end it and give its tree back"),
             ("gc", "", "clean up finished work"),
@@ -125,10 +133,14 @@ fn usage() -> String {
 
 fn main() {
     signal::guard();
-    let result = wrappers::enter().unwrap_or_else(|| {
+    let cli = || {
         let argv: Vec<String> = std::env::args().skip(1).collect();
         dispatch(&argv)
-    });
+    };
+    #[cfg(unix)]
+    let result = wrappers::enter().unwrap_or_else(cli);
+    #[cfg(windows)]
+    let result = cli();
     let code = match result {
         Ok(code) => code,
         Err(e) => {
@@ -156,8 +168,14 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
         }
     };
     match cmd {
+        #[cfg(unix)]
         "__wrappers" => wrappers::command(rest),
+        #[cfg(windows)]
+        "__win-host" => windows::host(),
+        #[cfg(windows)]
+        "exec" | "results" | "__wrappers" | "__local" => fail!("automatic check forwarding requires a Unix agent host. Use run or test on Windows"),
         "__prepare" => prepare::command(rest),
+        #[cfg(unix)]
         "__local" => exec::supervise_local(rest),
         "__activity" => activity::command(rest),
         "__sharing-check" => sharing::check_here(rest),
@@ -166,7 +184,9 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
         "capabilities" => capabilities::command(rest),
         "status" | "st" => fleet::status(rest),
         "run" => jobs::run(rest),
+        #[cfg(unix)]
         "exec" => exec::command(rest),
+        #[cfg(unix)]
         "results" => exec::results(rest),
         "ls" | "list" => jobs::ls(rest),
         "wait" => jobs::wait(rest),

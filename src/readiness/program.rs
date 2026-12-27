@@ -54,6 +54,13 @@ impl Program {
 
     pub fn launch(argv: &[String], templates: &Value, defaults: &Defaults) -> crate::error::Result<Self> {
         let mut program = Self::resolve(&argv[0], templates, defaults);
+        // Windows aliases must not bypass provider-specific login checks.
+        let leaf = program.executable.rsplit(['/', '\\']).next().unwrap_or_default();
+        let lower = leaf.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+        let bare = lower.strip_suffix(".exe").unwrap_or(&lower);
+        if matches!(bare, "agp" | "agp-codex" | "claude" | "codex") && bare != basename(&program.executable) {
+            fail!("launch agents by their pool name (agp, agp codex, claude or codex) without a Windows path or .exe");
+        }
         if program.template {
             if templates["templates"].as_array().into_iter().flatten().any(|t| {
                 t["name"] == argv[0]

@@ -3,7 +3,7 @@
 //! output, terminal contents or credentials are returned or persisted.
 
 mod program;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 pub use crate::hc::Deadline;
@@ -117,6 +117,7 @@ pub enum Os {
     MacOs,
     Linux,
     Wsl,
+    Windows,
     Unknown,
 }
 
@@ -415,6 +416,7 @@ fn parse(m: &Machine, checks: &[Check], text: &str) -> Result<Report, Failure> {
         "Darwin" => Os::MacOs,
         "Linux" => Os::Linux,
         "WSL" => Os::Wsl,
+        "Windows" => Os::Windows,
         _ => Os::Unknown,
     };
     report.arch = match arch {

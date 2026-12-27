@@ -278,10 +278,14 @@ fn repo_rules_can_veto_but_cannot_grant_or_replace_legacy_settings() {
         assert!(RepoRules::read(&dir.0).is_err(), "{rule}");
     }
     fs::remove_file(&file).unwrap();
-    std::os::unix::fs::symlink(".herdr-pool.toml", &file).unwrap();
-    assert!(RepoRules::read(&dir.0).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".herdr-pool.toml", &file).unwrap();
+        assert!(RepoRules::read(&dir.0).is_err());
+    }
 }
 
+#[cfg(unix)]
 #[test]
 fn shared_setup_refuses_links_and_redacts_parse_errors() {
     let dir = Scratch::new("settings");

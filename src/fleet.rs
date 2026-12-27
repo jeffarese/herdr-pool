@@ -417,7 +417,9 @@ done
 # A compute-only check requests just git. Skip the author probe there.
 if [ "$#" -gt 1 ] && git config --global user.email 2>/dev/null | grep -q .; then printf '@identity\t1\n'; fi
 printf '@disk\t%s\n' "$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2{printf "%d", $4/1048576}')"
-printf '@os\t%s\n' "$(uname -s 2>/dev/null)"
+os=$(uname -s 2>/dev/null)
+case $os in MINGW*|MSYS*) os=Windows ;; esac
+printf '@os\t%s\n' "$os"
 "#;
 
 pub struct Health {
@@ -981,7 +983,6 @@ fn template(name: String, body: Vec<u8>) -> Option<Template> {
 
 pub fn local_templates() -> Vec<Template> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
@@ -992,8 +993,7 @@ pub fn local_templates() -> Vec<Template> {
     let mut out: Vec<_> = dir.flatten().filter_map(|e| {
         let name = e.file_name().into_string().ok()?;
         if !name.ends_with(".md") || !e.file_type().ok()?.is_file() { return None; }
-        let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(e.path()).ok()?;
+        let file = crate::context::open_regular(e.path()).ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.len() > 65536 { return None; }
         let mut bytes = vec![];
@@ -1098,9 +1098,9 @@ mod tests {
     /// The health script runs as it is on this machine, macOS or Linux.
     #[test]
     fn health_script_runs_here() {
-        let out = std::process::Command::new("sh").args(["-c", CHECK, "sh", "git"]).output().unwrap();
+        let out = std::process::Command::new(crate::windows_peer::LOCAL_SHELL).args(["-c", CHECK, "sh", "git"]).output().unwrap();
         let h = parse_health(&String::from_utf8_lossy(&out.stdout));
-        assert_eq!(h.os, if cfg!(target_os = "macos") { "Darwin" } else { "Linux" });
+        assert_eq!(h.os, if cfg!(target_os = "macos") { "Darwin" } else if cfg!(windows) { "Windows" } else { "Linux" });
         assert!(h.has_git() && h.disk_gb.is_some(), "{}", String::from_utf8_lossy(&out.stdout));
     }
 

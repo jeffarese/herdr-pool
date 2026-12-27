@@ -44,6 +44,10 @@ export PATH="$PATH:/usr/sbin:/sbin"
 os=$(uname -s)
 arch=$(uname -m)
 case $os in
+  MINGW*|MSYS*)
+    os=Windows
+    hp_metrics=$(herdr-pool.exe __win-host </dev/null) || exit 1
+    ;;
   Darwin)
     cpus=$(sysctl -n hw.ncpu)
     load=$(sysctl -n vm.loadavg | awk '{print $2}')
@@ -70,7 +74,11 @@ case $os in
   *) os=unknown; cpus=; load=; free=; bytes=; model= ;;
 esac
 printf '%s %s\n' "$os" "${arch:--}"
-printf '%s %s %s %s %s\n' "${cpus:--}" "${load:--}" "${free:--}" "${bytes:-0}" "$model"
+if [ "$os" = Windows ]; then
+  printf '%s\n' "$hp_metrics"
+else
+  printf '%s %s %s %s %s\n' "${cpus:--}" "${load:--}" "${free:--}" "${bytes:-0}" "$model"
+fi
 PATH=$hp_path
 
 # hc starts executable files directly. A shell's "command -v" can instead

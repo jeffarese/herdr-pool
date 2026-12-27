@@ -17,7 +17,7 @@ const HELP: &str = "herdr-pool capabilities [--on M,N] [--require FEATURE,...] [
 
 Check the host toolchains and available devices without starting them.
 Repeat --require to combine constraints. Use the same options on run and test.
-  os=macos|linux|wsl  arch=arm64|x86_64  tool=cargo  jdk=17
+  os=macos|linux|wsl|windows  arch=arm64|x86_64  tool=cargo  jdk=17
   xcode  ios-sdk  ios-runtime  ios-simulator=27.3
   android-sdk=35  android-image  android-accel  android-emulator=35
   gpu=nvidia  cuda  cores=4  ram-gib=8  free-ram-mib=1024  disk-gib=10  vram-mib=4096
@@ -54,7 +54,7 @@ fn version(s: &str) -> bool {
 
 fn valid(name: &str, value: &str) -> bool {
     match name {
-        "os" => matches!(value, "macos" | "linux" | "wsl"),
+        "os" => matches!(value, "macos" | "linux" | "wsl" | "windows"),
         "arch" => matches!(value, "arm64" | "x86_64"),
         "tool" => word(value),
         "gpu" => value == "nvidia",
@@ -204,6 +204,7 @@ impl Inventory {
                 match r.os {
                     Os::MacOs => "macos",
                     Os::Wsl => "wsl",
+                    Os::Windows => "windows",
                     Os::Linux => "linux",
                     Os::Unknown => "",
                 },

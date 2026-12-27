@@ -34,6 +34,9 @@ pub enum Trust {
 
 /// Makes sure Claude Code on `m` trusts repository `key`'s trees.
 pub fn ensure(hc: &mut Hc, m: &Machine, key: &str, env: &Env) -> Result<Trust> {
+    if crate::windows_peer::known(m.on.as_deref()) {
+        fail!("approve this checkout in Claude Code on the Windows host");
+    }
     let done = crate::state::load().machines.get(&m.id).is_some_and(|k| k.trusted.contains(&record(m, key)));
     if done {
         return Ok(Trust::Already);
@@ -88,7 +91,7 @@ pub fn forget(m: &Machine, key: &str) {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::{json, Value};
