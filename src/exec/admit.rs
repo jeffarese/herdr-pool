@@ -48,20 +48,27 @@ impl Budget {
 
     pub(super) fn reporting(&self) -> Deadline {
         // A late reply may arrive after the launch cutoff, or even after
-        // the command deadline. Only bookkeeping can use this window.
+        // the command deadline. Only bookkeeping can use this window. Keep
+        // a usable part of it just before the deadline too, or the final
+        // state is lost and the check looks like it is still waiting.
         let now = Instant::now();
         let limit = now + Duration::from_millis(500);
-        Deadline::new(self.end.filter(|&end| end > now).unwrap_or(limit).min(limit))
+        let least = now + Duration::from_millis(350);
+        Deadline::new(self.end.filter(|&end| end > now).map_or(limit, |end| end.max(least).min(limit)))
     }
 
     pub(super) fn cleanup(&self) -> Deadline {
         // One budget for all ownership-checked cleanup retries. Leave
         // room to publish the final outcome if the helper stalls again.
+        // Close to the deadline or after it, still allow for one release,
+        // or the slot stays taken by a command that never ran.
         let now = Instant::now();
         let limit = now + Duration::from_millis(Self::CLEANUP_MS);
-        let until = self.end.filter(|&end| end > now)
-            .map(|end| end - ((end - now) / 3).min(Duration::from_millis(180)))
-            .unwrap_or_else(|| if self.end.is_some() { now + Duration::from_millis(250) } else { limit });
+        let least = now + Duration::from_millis(300);
+        let until = self.end.map_or(limit, |end| {
+            let left = end.saturating_duration_since(now);
+            (now + left - (left / 3).min(Duration::from_millis(180))).max(least)
+        });
         Deadline::new(until.min(limit))
     }
 
