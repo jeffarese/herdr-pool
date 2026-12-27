@@ -5,6 +5,9 @@ Discovery runs on demand. A plain `run` or `test` skips the SDK probes.
 
 ```sh
 herdr-pool capabilities
+herdr-pool capabilities --tui
+herdr-pool capabilities --on studio
+herdr-pool capabilities --details
 herdr-pool capabilities --on studio,mini --require android-sdk=35,jdk=17 --json
 herdr-pool run --require jdk=17 java -version
 herdr-pool test --require ios-sdk --shards 1 -- 'xcrun --sdk iphoneos --show-sdk-version'
@@ -14,6 +17,38 @@ With a Git checkout, the pool sends the current snapshot including local edits
 and untracked files. Use `--clean` for HEAD. For an agent or long-running job,
 `herdr-pool pull JOB` retrieves changes on a separate branch. Tests return their
 status, failure output and any explicitly requested artifacts below.
+
+## Compare computers
+
+In a terminal, `herdr-pool capabilities` prints a comparison and returns.
+The table shows free RAM against total RAM, free disk space on the home
+filesystem and free GPU memory. On a narrow screen, the same information
+flows onto extra lines under each computer.
+
+**Sim** and **AVD** show the highest observed idle simulator or emulator
+version. **SDK** reports the newest detected development kit when no idle
+device was found. Use `--on studio` in a terminal to see that computer's
+inventory, or `--details` for all computers, including older versions, tool
+names and reservation counts. With `--require`, discovery limits the checks
+to the requested capabilities.
+
+**Ready** means the observed requirements passed and no checked rule
+blocked the computer. Check the sharing status before scheduling device
+work. The comparison never reserves a device or checks agent logins.
+
+### Browse with the keyboard
+
+Run `herdr-pool capabilities --tui`. Move with the arrows or `j` and `k`.
+Press `/` to find computers by name, status, tool or platform and Enter to
+apply the search. Enter opens the selected computer. Scroll with the arrows
+or Page Up and Page Down. Left and Right switch computers in the detail view.
+Esc goes back or clears a search. Press `r` to scan again or `q` to quit.
+Navigation and search use the last scan.
+
+Pipes and `HERDR_POOL_PLAIN=1` preserve the original one-line format.
+Use `--json` in scripts. An explicit `--tui` without an interactive
+terminal prints one comparison. Use `NO_COLOR=1` to keep the layout
+without color.
 
 ## Reading the result
 

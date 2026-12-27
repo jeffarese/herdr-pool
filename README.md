@@ -372,7 +372,7 @@ there: their session logs (`~/.claude/projects/<tree>`) stay unless you add
 |---|---|
 | `panel [--once]` | [See live work](docs/sharing.md#live-pool-panel) and press `e` to [edit roles, pause new work or set limits](docs/sharing.md#edit-one-computer) |
 | `status` | Machine roles, CPU, free memory, live and reserved slots, and current work |
-| `capabilities [--require FEATURE]` | [Check SDKs, tools, devices and resources](docs/capabilities.md) on connected computers |
+| `capabilities [--tui]` | [Compare computers](docs/capabilities.md), browse their tools and devices, or filter with `--require` |
 | `run <prog> [task]` | Start an agent, template or command where there is room (`--on`, `--needs`, `--require`, `--count N`, `--here`, `--wait-slot`) |
 | `exec -- <cmd> [args...]` | [Run a check](docs/sharing.md#running-a-check) from a shared agent tree with the current edits and working directory |
 | `results [operation]` | [Recover a check](docs/sharing.md#returning-check-results) that couldn't return its changes safely |
