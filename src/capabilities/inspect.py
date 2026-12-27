@@ -17,6 +17,20 @@ features, metrics, devices, env, unknown = {}, {}, [], {}, set()
 system = platform.system()
 
 
+def program(path, ext=".exe"):
+    return path.with_suffix(ext) if os.name == "nt" else path
+
+
+def shell_path(value):
+    # The inventory schema carries absolute POSIX paths. Keep drive paths
+    # in Git Bash form until the final hc launch.
+    if os.name == "nt":
+        path = Path(value)
+        if path.is_absolute() and re.fullmatch(r"[a-zA-Z]:", path.drive):
+            return "/" + path.drive[0].lower() + path.as_posix()[2:]
+    return value
+
+
 def want(*names):
     return all_facts or bool(wanted.intersection(names))
 
@@ -104,8 +118,8 @@ def jdk():
     for folder in filter(None, candidates):
         folder = Path(folder)
         release = folder / "release"
-        if not (release.is_file() and os.access(folder / "bin/javac", os.X_OK)
-                and os.access(folder / "bin/java", os.X_OK)):
+        if not (release.is_file() and os.access(program(folder / "bin/javac"), os.X_OK)
+                and os.access(program(folder / "bin/java"), os.X_OK)):
             continue
         found = re.search(r'^JAVA_VERSION="(\d+)', release.read_text()[:16384], re.M)
         if found:
@@ -120,14 +134,14 @@ def jdk():
 
 def android():
     roots = [os.getenv("ANDROID_HOME"), os.getenv("ANDROID_SDK_ROOT"), home / "Library/Android/sdk",
-             home / "Android/Sdk", home / "Android/sdk", "/opt/homebrew/share/android-commandlinetools",
+             home / "AppData/Local/Android/Sdk", home / "Android/Sdk", home / "Android/sdk", "/opt/homebrew/share/android-commandlinetools",
              "/usr/local/share/android-commandlinetools", "/opt/android-sdk", "/usr/lib/android-sdk"]
     root = next((Path(p) for p in roots if p and (Path(p) / "platforms").is_dir()), None)
     if not root:
         return
     env["ANDROID_HOME"] = str(root)
     builds = [p for p in (root / "build-tools").glob("*") if
-              all(os.access(p / t, os.X_OK) for t in ("aapt2", "d8"))]
+              all(os.access(program(p / t, ".bat" if t == "d8" else ".exe"), os.X_OK) for t in ("aapt2", "d8"))]
     if builds and "JAVA_HOME" in env:
         for folder in (root / "platforms").glob("android-*"):
             if re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", folder.name[8:]) and (folder / "android.jar").is_file():
@@ -137,7 +151,7 @@ def android():
             add("android-image", image.parts[-4][8:])
     if not want("android-emulator", "android-accel"):
         return
-    emulator = root / "emulator/emulator"
+    emulator = program(root / "emulator/emulator")
     if not os.access(emulator, os.X_OK):
         return
     aenv = dict(os.environ, ANDROID_HOME=str(root), ANDROID_SDK_ROOT=str(root))
@@ -149,7 +163,7 @@ def android():
     if not re.search(r"(?m)^\s*0\s*$", result):
         return
     add("android-accel")
-    if not os.access(root / "platform-tools/adb", os.X_OK):
+    if not os.access(program(root / "platform-tools/adb"), os.X_OK):
         return
     names = command(emulator, "-list-avds", environment=aenv)
     if names is None:
@@ -169,10 +183,10 @@ def android():
         if not path.is_absolute() or not config.is_file():
             continue
         match = re.search(r"^image\.sysdir\.1\s*=\s*(system-images/android-([0-9.]+)/[\w.-]+/([\w-]+))/?\s*$",
-                          config.read_text(), re.M)
+                          config.read_text().replace("\\", "/"), re.M)
         if match and (root / match[1] / "system.img").is_file():
             if match[3] in {"arm64": ["arm64-v8a"], "aarch64": ["arm64-v8a"],
-                            "x86_64": ["x86_64", "x86"]}.get(platform.machine(), []):
+                            "x86_64": ["x86_64", "x86"]}.get(platform.machine().lower().replace("amd64", "x86_64"), []):
                 device("android-emulator", match[2], name, not any(path.glob("*.lock")),
                        str(path.resolve(strict=True)))
 
@@ -214,10 +228,10 @@ def probe():
         search.extend(env["ANDROID_HOME"] + "/" + sub for sub in ("platform-tools", "emulator"))
     search.append(os.environ.get("PATH", os.defpath))
     for tool in sorted(tools):
-        if shutil.which(tool, path=os.pathsep.join(search)):
+        if (found := shutil.which(tool, path=os.pathsep.join(search))) and not (os.name == "nt" and "\\windowsapps\\" in found.lower()):
             add("tool", tool)
     print(json.dumps(dict(features={k: sorted(v) for k, v in features.items()}, metrics=metrics,
-                          devices=devices[:128], env=env, unknown=sorted(unknown)), separators=(",", ":")))
+                          devices=devices[:128], env={k: shell_path(v) for k, v in env.items()}, unknown=sorted(unknown)), separators=(",", ":")))
 
 
 if __name__ == "__main__":
