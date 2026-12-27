@@ -101,6 +101,8 @@ def rpc(method, p):
         for key in ("BASH_ENV", "ZDOTDIR"):
             if key in p["env"]:
                 assert ".herdr-pool-checks-" + p["labels"][OP] in p["env"][key]
+    if method == "terminal.run" and p["env"].get("HERDR_POOL_ANDROID_AVD") == "Pixel_35":
+        allowed.update(("ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "HERDR_POOL_TOOLCHAIN", "HERDR_POOL_ANDROID_AVD"))
     assert set(p.get("env", {})) <= allowed
     env.update(p.get("env", {}))
     if method == "server.status":
@@ -157,6 +159,16 @@ def rpc(method, p):
             if "agent" in args[4::2]:
                 barrier("checked")
             text = "\n".join(lines) + "\n"
+        elif len(args) > 5 and "Read-only inventory" in args[4]:
+            with state() as s:
+                checks = s.setdefault("inventory", [])
+                checks.append(name)
+                missing = case == "lost-device" and checks.count(name) > 1
+            devices = [] if name != "mini" or missing else [
+                dict(kind="android-emulator", id="Pixel_35", version="35", key="a"*64)]
+            text = json.dumps(dict(features={"android-emulator":["35"], "jdk":["17"]} if devices else {},
+                                   metrics={}, devices=devices, unknown=[],
+                                   env=dict(ANDROID_HOME="/sdk", JAVA_HOME="/opt/java") if devices else {}))
         elif "__HERDR_POOL_PATH__" in script:
             text = "__HERDR_POOL_PATH__" + TOOLS + "__\n"
         elif '"$p" get "$1" --json' in script:
@@ -476,6 +488,40 @@ def sharing():
     assert not reservations(snapshot(), "mini")
 
 
+def capabilities():
+    reset()
+    assert "missing capability" in cli("run", "--on", "studio", "--require", "os=macos", "true", expected=1)
+    assert "requires cores=5" in cli("test", "--on", "mini", "--require", "cores=5", "true", tree=True, expected=1)
+    assert not snapshot()["ships"] and not snapshot()["runs"]
+    req = ["--require", "android-emulator=35", "--require", "jdk=17"]
+    with state() as s:
+        policy(s, "mini")["limits"]["max_jobs"] = 2
+    job, = json.loads(cli("run", "--json", *req, "true"))
+    assert job["machine"] == "mini"
+    launch, = snapshot()["runs"]
+    assert launch["env"]["HERDR_POOL_ANDROID_AVD"] == "Pixel_35"
+    assert launch["env"]["ANDROID_SDK_ROOT"] == "/sdk" and launch["env"]["JAVA_HOME"] == "/opt/java"
+    assert "Pixel_35" not in json.dumps(snapshot()["docs"])
+    assert "reserved" in cli("run", "--on", "mini", *req, "true", expected=1)
+    assert len(snapshot()["runs"]) == 1
+    reset()
+    fail = cli("run", "--on", "mini", *req, "true", expected=1, case="lost-device")
+    assert "missing capability" in fail and not snapshot()["runs"] and not reservations(snapshot(), "mini")
+    reset()
+    check = json.loads(cli("test", "--on", "mini", *req, "--json", "--shards", "2",
+                           "echo {shard}/{total}", tree=True))
+    s = snapshot()
+    assert check["passed"] and len(s["runs"]) == 2 and s["inventory"] == ["mini"] * 3
+    assert all(r["env"]["HERDR_POOL_ANDROID_AVD"] == "Pixel_35" for r in s["runs"])
+    assert not reservations(s, "mini")
+    reset()
+    with state() as s:
+        for host in NAMES:
+            s["docs"][host].clear()
+    assert "shared capacity" in cli("run", "--on", "mini", *req, "true", expected=1)
+    assert not snapshot()["runs"]
+
+
 def lanes():
     reset()
     command = 'test "$(cat src.txt)" = current && echo {shard}/{total}'
@@ -603,7 +649,7 @@ if __name__ == "__main__":
             repo, cfg, env, processes = root / "orchard", root / "config.toml", {}, []
             setup()
             try:
-                for test in (routing, sharing, lanes, races, compatibility):
+                for test in (routing, sharing, lanes, races, compatibility, capabilities):
                     if len(sys.argv) == 2 or test.__name__ in sys.argv[2:]:
                         test()
                         print("ok", test.__name__, flush=True)

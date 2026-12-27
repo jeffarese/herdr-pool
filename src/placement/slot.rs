@@ -17,6 +17,7 @@ pub struct Slot {
     pub retain_tree: bool,
     dispatch: String,
     native_agp: Option<String>,
+    binding: Option<crate::capabilities::Binding>,
 }
 
 struct Shared {
@@ -32,7 +33,14 @@ struct Shared {
 
 impl Slot {
     pub(super) fn native(index: usize, agp: Option<&str>) -> Self {
-        Self { index, shared: None, retain_tree: false, dispatch: String::new(), native_agp: agp.map(str::to_owned) }
+        Self {
+            index,
+            shared: None,
+            retain_tree: false,
+            dispatch: String::new(),
+            native_agp: agp.map(str::to_owned),
+            binding: None,
+        }
     }
 
     pub(super) fn shared(index: usize, host: &Machine, job: JobContext, permit: Permit, req: capacity::Request<'_>) -> Self {
@@ -50,7 +58,21 @@ impl Slot {
             needs: req.needs.to_vec(),
             pinned: req.pinned,
         };
-        Self { index, shared: Some(Box::new(shared)), retain_tree: false, dispatch: String::new(), native_agp: None }
+        Self {
+            index,
+            shared: Some(Box::new(shared)),
+            retain_tree: false,
+            dispatch: String::new(),
+            native_agp: None,
+            binding: None,
+        }
+    }
+
+    pub(super) fn bind(&mut self, inventory: &crate::capabilities::Inventory, req: &crate::capabilities::Requirements) -> Result<()> {
+        let empty = Default::default();
+        let held = self.shared.as_ref().map_or(&empty, |s| s.permit.devices());
+        self.binding = Some(inventory.bind(req, held)?);
+        Ok(())
     }
 
     pub fn parent(&self) -> Option<&str> {
@@ -73,6 +95,11 @@ impl Slot {
     }
 
     pub fn setup(&mut self, hc: &mut Hc, m: &Machine, install: &Install<'_>) -> Result<Setup> {
+        let cmd = self.binding.as_ref().map(|b| b.setup(install.cmd));
+        let install = &Install {
+            cmd: cmd.as_deref().unwrap_or(install.cmd),
+            ..*install
+        };
         let Some(s) = &mut self.shared else {
             return sync::setup(hc, m, install.key, install.slot, install.cmd, install.files, install.env);
         };
@@ -110,12 +137,20 @@ impl Slot {
     /// Issue exactly one terminal.run. Never assume a disconnected peer
     /// rejected the request, even if a subsequent list happens to be empty.
     pub fn launch(&mut self, hc: &mut Hc, m: &Machine, mut params: Value, env: &Env, after: AfterExit) -> Result<Value> {
+        if let Some(binding) = &self.binding {
+            let empty = Default::default();
+            let held = self.shared.as_ref().map_or(&empty, |s| s.permit.devices());
+            binding.verify(m, held, env, &mut params)?;
+        }
         if let Some(s) = &mut self.shared {
             if let Some(exe) = &s.agent {
                 let report = probe(m, Some(exe), env)?;
                 let snap = super::read_policy(&mut Hc::connect_until(&readiness::deadline())?, m)?;
                 if !snap.policy().is_some_and(|p| report.can_host(exe, p)) {
-                    fail!("{} can no longer host this agent. Check the login with herdr-pool doctor --refresh", m.name);
+                    fail!(
+                        "{} can no longer host this agent. Check the login with herdr-pool doctor --refresh",
+                        m.name
+                    );
                 }
             }
             self.dispatch.clone_from(&s.job.operation_id);
@@ -148,10 +183,17 @@ impl Slot {
                     None => find_native(hc, m, &self.dispatch),
                 };
                 let Some(row) = recovered.ok().flatten().filter(|row| address(row, m).is_some()) else {
-                    fail!("launch unconfirmed on {} (operation {}). Check herdr-pool ls before retrying. Any work tree stays leased", m.name, self.dispatch);
+                    fail!(
+                        "launch unconfirmed on {} (operation {}). Check herdr-pool ls before retrying. Any work tree stays leased",
+                        m.name,
+                        self.dispatch
+                    );
                 };
                 if after == AfterExit::Release {
-                    eprintln!("herdr-pool: recovered the terminal after losing the launch reply. Check hc read {} before resending a task.", address(&row,m).unwrap());
+                    eprintln!(
+                        "herdr-pool: recovered the terminal after losing the launch reply. Check hc read {} before resending a task.",
+                        address(&row, m).unwrap()
+                    );
                 }
                 row
             }
@@ -202,9 +244,10 @@ fn address(row: &Value, m: &Machine) -> Option<String> {
 
 fn find_native(hc: &mut Hc, m: &Machine, id: &str) -> Result<Option<Value>> {
     let world = hc.world()?;
-    let mut found = world.terminals.into_iter().filter(|t| {
-        pool::label(t, OPERATION) == Some(id) && t["address"].as_str().is_some_and(|a| pool::split_address(a).0 == m.name)
-    });
+    let mut found = world
+        .terminals
+        .into_iter()
+        .filter(|t| pool::label(t, OPERATION) == Some(id) && t["address"].as_str().is_some_and(|a| pool::split_address(a).0 == m.name));
     let row = found.next();
     Ok(row.filter(|_| found.next().is_none()))
 }

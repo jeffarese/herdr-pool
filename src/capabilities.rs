@@ -171,7 +171,12 @@ impl Inventory {
             })
     }
 
-    fn host(&mut self, r: &Report) {
+    pub(crate) fn host(&mut self, r: &Report) {
+        for key in ["cores", "ram-gib", "free-ram-mib"] {
+            self.metrics.remove(key);
+        }
+        self.features.remove("os");
+        self.features.remove("arch");
         for (k, v) in [
             (
                 "os",
@@ -396,6 +401,145 @@ pub(crate) fn command(argv: &[String]) -> Result<i32> {
         println!("{}", json!({"machines":rows}));
     }
     Ok(i32::from(!req.is_empty() && !any))
+}
+
+/// A launch inherits only paths discovered on its own host and the
+/// devices reserved in that host's capacity document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Binding {
+    request: Requirements,
+    tools: Env,
+    devices: Env,
+}
+
+impl Inventory {
+    pub fn bind(&self, req: &Requirements, keys: &BTreeSet<String>) -> Result<Binding> {
+        self.check(req)?;
+        let mut tools = self.env.clone();
+        if let Some(root) = tools.get("ANDROID_HOME").cloned() {
+            tools.insert("ANDROID_SDK_ROOT".into(), root);
+        }
+        let mut devices = Env::new();
+        for kind in DEVICE.into_iter().filter(|n| req.has(n)) {
+            let item = self
+                .devices
+                .iter()
+                .find(|d| {
+                    d.kind == kind
+                        && keys.contains(&d.key)
+                        && req.expected(kind).is_none_or(|v| d.version == v)
+                })
+                .ok_or("reserved device no longer available")?;
+            let key = if kind == "ios-simulator" {
+                "HERDR_POOL_IOS_UDID"
+            } else {
+                "HERDR_POOL_ANDROID_AVD"
+            };
+            devices.insert(key.into(), item.id.clone());
+        }
+        if keys.len() != devices.len() {
+            fail!("reserved device mismatch");
+        }
+        if !tools.is_empty() {
+            let mut identity = Vec::new();
+            for k in ["xcode", "ios-sdk", "jdk", "android-sdk"] {
+                if let Some(v) = self.features.get(k) {
+                    let versions = req
+                        .expected(k)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| v.iter().cloned().collect::<Vec<_>>().join(","));
+                    identity.push(format!("{k}={versions}"));
+                }
+            }
+            tools.insert("HERDR_POOL_TOOLCHAIN".into(), identity.join("/"));
+        }
+        Ok(Binding {
+            request: req.clone(),
+            tools,
+            devices,
+        })
+    }
+}
+
+impl Binding {
+    fn paths(&self) -> Vec<String> {
+        let mut paths = Vec::new();
+        if let Some(root) = self.tools.get("JAVA_HOME") {
+            paths.push(format!("{root}/bin"));
+        }
+        if let Some(root) = self.tools.get("ANDROID_HOME") {
+            paths.push(format!("{root}/platform-tools"));
+            paths.push(format!("{root}/emulator"));
+        }
+        paths
+    }
+
+    /// The existing setup marker hashes the command, so the selected SDK
+    /// and JVM are part of the warm-cache identity as well as the install.
+    pub fn setup(&self, command: &str) -> String {
+        if self.tools.is_empty() {
+            return command.into();
+        }
+        let mut exports = String::new();
+        for (key, value) in &self.tools {
+            exports.push_str(&format!("export {key}={}\n", crate::out::quote(value)));
+        }
+        let paths = self.paths();
+        if !paths.is_empty() {
+            exports.push_str(&format!(
+                "export PATH={}:\"$PATH\"\n",
+                crate::out::quote(&paths.join(":"))
+            ));
+        }
+        exports.push_str(command);
+        exports
+    }
+
+    pub fn verify(
+        &self,
+        m: &Machine,
+        held: &BTreeSet<String>,
+        env: &Env,
+        params: &mut Value,
+    ) -> Result<()> {
+        let limit = deadline(None);
+        let fresh = readiness::fresh(
+            &mut Hc::connect_until(&limit)?,
+            m,
+            &Default::default(),
+            env,
+            &limit,
+        )
+        .map_err(|_| Error::new("could not recheck capabilities"))?;
+        let now = inspect(m, &self.request, &fresh, &limit)?.bind(&self.request, held)?;
+        if now != *self {
+            fail!("the selected SDK or device changed before launch");
+        }
+        self.export(params)
+    }
+
+    fn export(&self, params: &mut Value) -> Result<()> {
+        let env = params["env"]
+            .as_object_mut()
+            .ok_or("missing launch environment")?;
+        for (key, value) in self.tools.iter().chain(&self.devices) {
+            env.insert(key.clone(), value.clone().into());
+        }
+        let mut paths = self.paths();
+        if !paths.is_empty() {
+            let existing = env
+                .get("PATH")
+                .and_then(Value::as_str)
+                .ok_or("missing login PATH")?;
+            paths.push(existing.into());
+            let path = paths.join(":");
+            if !transfer::valid_path(&path) {
+                fail!("invalid toolchain path");
+            }
+            env.insert("PATH".into(), path.into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

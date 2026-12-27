@@ -37,6 +37,7 @@ roles and login checks. See herdr-pool help sharing for a walkthrough.
   --name N         job name (shared jobs default to the agent name or job)
   --on M           this machine (`local` is this one)
   --needs T        only machines tagged T (repeatable)
+  --require F      require a verified capability (see capabilities --help)
   --count N        N copies (name-1..N), each placed on its own
   --here           no work tree: run in this folder
   --cwd DIR        no work tree: run in DIR on that machine
@@ -51,11 +52,12 @@ roles and login checks. See herdr-pool help sharing for a walkthrough.
 
 pub fn run(argv: &[String]) -> Result<i32> {
     let flags = ["here", "clean", "fresh", "no-setup", "raw", "keep", "outlive", "wait-slot", "json"];
-    let a = args::parse(argv, &flags, &["name", "on", "needs", "count", "cwd"], true)?;
+    let a = args::parse(argv, &flags, &["name", "on", "needs", "count", "cwd", "require"], true)?;
     if a.flag("help") || a.rest.is_empty() {
         println!("{RUN_HELP}");
         return Ok(if a.flag("help") { 0 } else { 2 });
     }
+    let requirements = crate::capabilities::Requirements::from_args(&a)?;
     let cfg = config::load()?;
     let wait = if a.flag("wait-slot") { Some(a.num::<f64>("wait-slot")?.unwrap_or(600.0)) } else { None };
     let until = placement::wait_until(wait)?;
@@ -97,6 +99,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
     let pins: Vec<_> = on.into_iter().map(str::to_string).collect();
     let source = Source { repo: repo.as_ref(), fresh: a.flag("fresh"), setup: !a.flag("no-setup") };
     let mut planner = Planner::new(&cfg, Some(&resolved), &pins, &needs, source, until);
+    planner.requirements = requirements;
     let explicit = a.value("name");
     if explicit.is_some_and(crate::transfer::sensitive) {
         return Err(Error::usage("choose a short --name without credential or account details"));

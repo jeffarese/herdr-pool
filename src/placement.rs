@@ -1,5 +1,6 @@
 //! Candidate selection for both run and test. Read both sides of a route.
 //! The caller can opt in to sharing, but cannot enroll a destination.
+use crate::capabilities::{self, Inventory, Requirements};
 use crate::capacity::{self, Capacity};
 use crate::config::Config;
 use crate::context::{JobContext, Repository};
@@ -19,7 +20,9 @@ pub use slot::Slot;
 
 /// A zero budget still permits one immediate placement attempt.
 pub fn wait_until(seconds: Option<f64>) -> Result<Option<Instant>> {
-    let Some(seconds) = seconds.filter(|s| *s != 0.0) else { return Ok(None) };
+    let Some(seconds) = seconds.filter(|s| *s != 0.0) else {
+        return Ok(None);
+    };
     let invalid = || Error::usage("--wait-slot needs a finite, nonnegative number of seconds");
     let duration = Duration::try_from_secs_f64(seconds).map_err(|_| invalid())?;
     Instant::now().checked_add(duration).map(Some).ok_or_else(invalid)
@@ -48,7 +51,9 @@ pub struct Planner<'a> {
     source: Source<'a>,
     pub until: Option<Instant>,
     pub taken: HashSet<String>,
+    pub requirements: Requirements,
     cache: Cache,
+    inventories: BTreeMap<String, (Instant, Inventory)>,
     repo: Option<Repository>,
 }
 
@@ -56,6 +61,7 @@ struct Candidate {
     shared: Option<Capacity>,
     report: Option<Report>,
     extra: u32,
+    inventory: Inventory,
 }
 
 impl Candidate {
@@ -80,7 +86,12 @@ impl Candidate {
                 })
             }
         };
-        Ok(Self { shared, report: None, extra: 0 })
+        Ok(Self {
+            shared,
+            report: None,
+            extra: 0,
+            inventory: Inventory::default(),
+        })
     }
 }
 
@@ -93,7 +104,19 @@ impl<'a> Planner<'a> {
         source: Source<'a>,
         until: Option<Instant>,
     ) -> Self {
-        Self { cfg, program, on, needs, source, until, taken: HashSet::new(), cache: Cache::default(), repo: None }
+        Self {
+            cfg,
+            program,
+            on,
+            needs,
+            source,
+            until,
+            taken: HashSet::new(),
+            cache: Cache::default(),
+            requirements: Requirements::default(),
+            inventories: BTreeMap::new(),
+            repo: None,
+        }
     }
 
     fn work(&self) -> Work<'a> {
@@ -177,7 +200,10 @@ impl<'a> Planner<'a> {
                 }
                 handles
                     .into_iter()
-                    .map(|h| h.join().unwrap_or_else(|_| (Err("couldn't inspect this machine".into()), Vec::new())))
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| (Err("couldn't inspect this machine".into()), Vec::new()))
+                    })
                     .collect::<Vec<_>>()
             });
             for (candidate, used) in peers {
@@ -192,7 +218,9 @@ impl<'a> Planner<'a> {
                 .enumerate()
                 .filter_map(|(i, result)| {
                     let candidate = result.as_ref().ok()?;
-                    if candidate.shared.is_some() != shared || (!shared && pinned && self.program.is_some() && self.agp().is_none()) {
+                    if candidate.shared.is_some() != shared
+                        || (!shared && pinned && self.program.is_some() && self.agp().is_none() && self.requirements.is_empty())
+                    {
                         return None;
                     }
                     let m = &world.machines[i];
@@ -216,14 +244,75 @@ impl<'a> Planner<'a> {
                 }
             });
         }
+        if !self.requirements.is_empty() {
+            self.discover_capabilities(world, &mut candidates);
+        }
         Ok(candidates)
     }
 
+    fn discover_capabilities(&mut self, world: &World, candidates: &mut [Result<Candidate>]) {
+        let limit = capabilities::deadline(self.until);
+        let req = &self.requirements;
+        for (base, chunk) in candidates.chunks_mut(8).enumerate() {
+            let inventory = &self.inventories;
+            let results = std::thread::scope(|s| {
+                let mut tasks = Vec::new();
+                for (offset, candidate) in chunk.iter().enumerate() {
+                    let Ok(c) = candidate else { continue };
+                    let m = &world.machines[base * 8 + offset];
+                    let limit = &limit;
+                    tasks.push((
+                        offset,
+                        m,
+                        s.spawn(move || {
+                            if req.device() && c.shared.is_none() {
+                                fail!("device work requires shared capacity on the destination");
+                            }
+                            let r = c.report.as_ref().ok_or("no current readiness check")?;
+                            if let Some((at, inv)) = inventory.get(&m.id).filter(|(at, _)| at.elapsed() < Duration::from_secs(3)) {
+                                let mut cached = inv.clone();
+                                cached.host(r);
+                                return Ok((*at, cached));
+                            }
+                            let at = Instant::now();
+                            Ok((at, capabilities::inspect(m, req, r, limit)?))
+                        }),
+                    ));
+                }
+                tasks
+                    .into_iter()
+                    .map(|(i, m, worker)| (i, m, worker.join().unwrap_or_else(|_| Err(Error::new("capability probe failed")))))
+                    .collect::<Vec<_>>()
+            });
+            for (i, m, result) in results {
+                match result {
+                    Ok((at, inv)) => {
+                        self.inventories.insert(m.id.clone(), (at, inv.clone()));
+                        chunk[i].as_mut().expect("selected candidate").inventory = inv;
+                    }
+                    Err(e) => chunk[i] = Err(e),
+                }
+            }
+        }
+    }
+
     fn agp(&self) -> Option<&'a str> {
-        self.program.filter(|p| matches!(p.name(), "agp" | "agp-codex")).map(|p| p.executable.as_str())
+        self.program
+            .filter(|p| matches!(p.name(), "agp" | "agp-codex"))
+            .map(|p| p.executable.as_str())
     }
 
     fn score(&self, m: &Machine, c: &Candidate) -> Result<f64> {
+        c.inventory.check(&self.requirements)?;
+        if let Some(cap) = &c.shared {
+            if c.inventory
+                .choices(&self.requirements)
+                .iter()
+                .any(|keys| keys.iter().all(|k| cap.devices.contains(k)))
+            {
+                fail!("all matching devices are reserved");
+            }
+        }
         let kind = self.work().kind();
         if let Some(cap) = &c.shared {
             let report = c.report.as_ref().ok_or("missing readiness check")?;
@@ -255,7 +344,11 @@ impl<'a> Planner<'a> {
         let m = &world.machines[i];
         let Some(cap) = &mut c.shared else {
             c.extra += 1;
-            return Ok(Slot::native(i, self.agp()));
+            let mut slot = Slot::native(i, self.agp());
+            if !self.requirements.is_empty() {
+                slot.bind(&c.inventory, &self.requirements)?;
+            }
+            return Ok(slot);
         };
         let report = c.report.as_ref().ok_or("no current readiness check")?;
         if self.repo.is_none() {
@@ -277,8 +370,13 @@ impl<'a> Planner<'a> {
             }
         }
         let mut hc = Hc::connect_until(&budget(self.until))?;
-        let permit = capacity::reserve(&mut hc, m, &job, req)?;
-        let slot = Slot::shared(i, m, job, permit, req);
+        let choices = c.inventory.choices(&self.requirements);
+        let permit = capacity::reserve_devices(&mut hc, m, &job, req, &choices)?;
+        cap.devices.extend(permit.devices().iter().cloned());
+        let mut slot = Slot::shared(i, m, job, permit, req);
+        if !self.requirements.is_empty() {
+            slot.bind(&c.inventory, &self.requirements)?;
+        }
         slot.publish(&mut hc)?;
         match req.work.kind() {
             Kind::Agent => cap.agents.pending += 1,
@@ -304,9 +402,7 @@ impl<'a> Planner<'a> {
         });
         let hint = match self.program {
             Some(p) if login && p.name() == "codex" => "On the host, run codex login. Then run herdr-pool doctor --refresh.",
-            Some(p) if login && p.name() == "claude" => {
-                "On the host, run claude auth login. Then run herdr-pool doctor --refresh."
-            }
+            Some(p) if login && p.name() == "claude" => "On the host, run claude auth login. Then run herdr-pool doctor --refresh.",
             Some(_) if reasons.iter().any(|(_, s)| s.ends_with("limit reached")) => {
                 "Use --wait-slot to wait for room or herdr-pool ls to see active work."
             }
