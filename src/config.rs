@@ -100,7 +100,7 @@ pub fn path() -> PathBuf {
 }
 
 pub fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
+    PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_else(|| "/".into()))
 }
 
 pub fn load() -> Result<Config> {

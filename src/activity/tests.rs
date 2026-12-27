@@ -237,18 +237,24 @@ fn newest_step_and_observer_alias_win_without_private_fields() {
     assert_eq!(check.kind, "check");
 }
 
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
+#[cfg(unix)]
 use std::path::PathBuf;
 
+#[cfg(unix)]
 struct Scratch(PathBuf);
 
+#[cfg(unix)]
 impl Drop for Scratch {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
 
+#[cfg(unix)]
 fn tree() -> (Scratch, JobContext, PathBuf) {
     let dir = std::env::temp_dir().join(format!("pool-report-{}", crate::context::new_id().unwrap()));
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
@@ -261,10 +267,12 @@ fn tree() -> (Scratch, JobContext, PathBuf) {
     (Scratch(dir), job, tree)
 }
 
+#[cfg(unix)]
 fn native(state: State) -> Entry {
     Entry::for_ids(P, CHECK, "studio-id", Kind::Fallback, state).on("studio-id").because(Reason::SandboxBlocked)
 }
 
+#[cfg(unix)]
 #[test]
 fn separate_sandbox_and_host_writers_keep_both_outcomes() {
     use std::io::{BufRead, BufReader, Read, Write};
@@ -330,6 +338,7 @@ fn separate_sandbox_and_host_writers_keep_both_outcomes() {
     assert_eq!(entries[1].outcome, Some(Outcome::Success));
 }
 
+#[cfg(unix)]
 #[test]
 fn no_links_overwrites_excess_or_untrusted_fields() {
     use std::os::unix::fs::symlink;
@@ -384,6 +393,7 @@ fn no_links_overwrites_excess_or_untrusted_fields() {
     assert!(!path.exists() && !folder.join(".gitignore").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn shipping_excludes_only_this_report() {
     use crate::git::{git, Repo};

@@ -308,6 +308,9 @@ impl Launch<'_> {
             cwd = Some(dir.clone());
             tree = Some((repo.key.clone(), slot, dir));
         }
+        #[cfg(windows)]
+        let wrapped: Option<crate::hc::Env> = None;
+        #[cfg(unix)]
         let wrapped = place.context().filter(|_| self.kind == Kind::Agent).and_then(|job| {
             crate::wrappers::for_agent(hc, m, job, self.agent?, &tree.as_ref()?.2, &env)
         });
@@ -1441,11 +1444,13 @@ pub fn give_back(
         return GaveBack::Busy(job);
     }
     if let Some(check) = l.check.as_ref().filter(|_| l.kind == "check") {
+        #[cfg(unix)]
         if let Some(op) = &l.operation {
             let _ = crate::exec::clean_spool(hc, m, op, env);
         }
         let pending = check.pending || check.outputs
             || !matches!(sync::bring_back(hc, m, None, key, slot, &job, &l.base, "", false, env), Ok(Outcome::Same));
+        #[cfg(unix)]
         crate::exec::reconcile(hc, world, m, l, pending);
         if pending {
             // A client may have disappeared after the terminal exited but

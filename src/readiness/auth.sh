@@ -106,6 +106,6 @@ try:
     result = check()
 except Exception:
     result = "unverified"
-print(result)
+sys.stdout.buffer.write((result + "\n").encode())
 ' "$1" "$2" </dev/null || echo unverified
 }

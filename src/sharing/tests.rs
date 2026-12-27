@@ -1,14 +1,24 @@
 use super::*;
 use crate::args;
+#[cfg(unix)]
 use crate::capacity::{self, Install, Setup, SetupFailure};
 use crate::config::MachineConf;
+#[cfg(unix)]
 use crate::context::{JobContext, Repository};
-use crate::policy::{Limits, Work, DOC};
-use crate::pool::{Load, Me};
+use crate::policy::DOC;
+#[cfg(unix)]
+use crate::policy::{Limits, Work};
+use crate::pool::Me;
+#[cfg(unix)]
+use crate::pool::Load;
+#[cfg(unix)]
 use crate::readiness::{Agent, Arch, Connection, Os, Report};
 use serde_json::{json, Value};
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+#[cfg(unix)]
 use std::time::Instant;
 
 fn world() -> World {
@@ -138,6 +148,7 @@ fn conflicting_saves_keep_concurrent_edits_and_reservations() {
 
 /// Use the T5 hc stand-in and real checksum/installer to exercise a host
 /// selected only by --host. No real core, credentials or profile involved.
+#[cfg(unix)]
 #[test]
 fn host_only_cold_install_and_ready_tree() {
     if std::process::Command::new("python3").arg("--version").output().is_err() {

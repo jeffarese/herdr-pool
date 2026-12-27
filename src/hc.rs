@@ -8,6 +8,7 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -24,6 +25,7 @@ pub const INSTALL_HINT: &str = "install herdr-core: curl -fsSL https://releases.
 /// Only a local permission error before writing the first request can
 /// permit a wrapper to fall back within the original sandbox.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg(unix)]
 pub(crate) enum CheckConnect {
     Blocked,
     Unavailable,
@@ -79,6 +81,7 @@ struct Pipe<T> {
     deadline: Option<Deadline>,
 }
 
+#[cfg(unix)]
 impl<T: AsRawFd> Pipe<T> {
     fn nonblocking(&self) -> io::Result<()> {
         let fd = self.inner.as_raw_fd();
@@ -113,15 +116,35 @@ impl<T: AsRawFd> Pipe<T> {
     }
 }
 
+#[cfg(unix)]
 impl Read for Pipe<ChildStdout> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.transfer(libc::POLLIN, |pipe| pipe.read(buf))
     }
 }
 
+#[cfg(unix)]
 impl Write for Pipe<ChildStdin> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.transfer(libc::POLLOUT, |pipe| pipe.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(windows)]
+impl Read for Pipe<ChildStdout> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+#[cfg(windows)]
+impl Write for Pipe<ChildStdin> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -173,12 +196,25 @@ pub fn binary() -> PathBuf {
 
 pub fn on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| is_executable(p))
+    std::env::split_paths(&path).filter(|d| !cfg!(windows) || d.is_absolute()).map(|d| {
+        let p = d.join(name);
+        #[cfg(windows)]
+        if p.extension().is_none() {
+            return p.with_extension("exe");
+        }
+        p
+    }).find(|p| is_executable(p))
 }
 
+#[cfg(unix)]
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(windows)]
+fn is_executable(p: &Path) -> bool {
+    p.is_file()
 }
 
 /// What `machine.exec` saw: exit code and exactly what the program wrote.
@@ -238,6 +274,7 @@ impl Hc {
         Self::open_io(bin, deadline).map_err(|e| Error::new(format!("cannot run {} connect: {e}; {INSTALL_HINT}", bin.display())))
     }
 
+    #[cfg(unix)]
     pub(crate) fn for_check(limit: &Deadline) -> std::result::Result<Hc, CheckConnect> {
         Self::open_io(&binary(), Some(limit.clone())).map_err(|e| match e.raw_os_error() {
             Some(libc::EPERM | libc::EACCES) => CheckConnect::Blocked,
@@ -247,19 +284,28 @@ impl Hc {
 
     /// The caller finished admission. Subsequent reads watch an active
     /// command and have individual transport limits.
+    #[cfg(unix)]
     pub(crate) fn supervise(&mut self) {
         debug_assert!(self.stdout.get_ref().deadline.is_some());
         self.per_call = Some(Duration::from_secs(3));
     }
 
     fn open_io(bin: &Path, deadline: Option<Deadline>) -> io::Result<Hc> {
+        #[cfg(unix)]
         use std::os::unix::process::CommandExt;
         if deadline.as_ref().is_some_and(|d| d.remaining().is_zero()) {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "hc deadline reached"));
         }
-        let mut child = Command::new(bin)
-            .arg("connect")
-            .process_group(0) // the terminal's Ctrl-C is ours to handle (see signal.rs)
+        let mut cmd = Command::new(bin);
+        // The terminal's Ctrl-C is ours to handle (see signal.rs).
+        #[cfg(unix)]
+        cmd.process_group(0);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
+        }
+        let mut child = cmd.arg("connect")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // A timed probe never forwards raw diagnostics. Draining stderr
@@ -269,6 +315,7 @@ impl Hc {
         let stdin = child.stdin.take().map(|inner| Pipe { inner, deadline: deadline.clone() });
         let stdout = BufReader::new(Pipe { inner: child.stdout.take().expect("piped"), deadline });
         let hc = Hc { child, stdin, stdout, next: 0, per_call: None };
+        #[cfg(unix)]
         if hc.stdout.get_ref().deadline.is_some() {
             hc.stdin.as_ref().expect("piped").nonblocking()?;
             hc.stdout.get_ref().nonblocking()?;
@@ -276,7 +323,31 @@ impl Hc {
         Ok(hc)
     }
 
-    pub fn call(&mut self, method: &str, params: Value) -> std::result::Result<Value, HcError> {
+    pub fn call(&mut self, method: &str, mut params: Value) -> std::result::Result<Value, HcError> {
+        use crate::windows_peer as win;
+        if matches!(method, "machine.exec" | "terminal.run" | "file.write") {
+            let on = params.get("on").and_then(Value::as_str);
+            if win::known(on) {
+                win::native(&mut params);
+            } else if method == "machine.exec" && params["argv"][0] == "sh" {
+                // Older cores do not advertise the OS. Only a definitive
+                // pre-spawn error can select Git for Windows. Never replay a
+                // terminal launch, timeout, nonzero exit or lost response.
+                match self.request(method, &params) {
+                    Err(e) if win::missing_shell(&e) && on.is_some() => {
+                        win::native(&mut params);
+                        let reply = self.request(method, &params)?;
+                        win::remember(params["on"].as_str().expect("remote"));
+                        return Ok(reply);
+                    }
+                    result => return result,
+                }
+            }
+        }
+        self.request(method, &params)
+    }
+
+    fn request(&mut self, method: &str, params: &Value) -> std::result::Result<Value, HcError> {
         if let Some(timeout) = self.per_call {
             let limit = Deadline::new(Instant::now() + timeout);
             if let Some(stdin) = &mut self.stdin {
@@ -284,6 +355,10 @@ impl Hc {
             }
             self.stdout.get_mut().deadline = Some(limit);
         }
+        #[cfg(windows)]
+        let _watch = self.stdout.get_ref().deadline.clone()
+            .map(|limit| crate::windows::watch(&self.child, limit)).transpose()
+            .map_err(|_| HcError { kind: "unavailable".into(), message: "cannot bound hc connection".into(), hint: String::new() })?;
         self.next += 1;
         let id = self.next;
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});

@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub use display::MachineInfo;
+pub(crate) const MAX_ADMISSION_MS: u64 = 4_000;
 pub(crate) use fallback::command;
 pub use fallback::report_path;
 pub(crate) use view::{child, name, safe_name};
@@ -193,7 +194,7 @@ impl Entry {
         if self.kind != Kind::Check || self.state != State::Waiting {
             return;
         }
-        let latest = self.updated_ms.saturating_add(crate::exec::MAX_ADMISSION_MS);
+        let latest = self.updated_ms.saturating_add(MAX_ADMISSION_MS);
         if now >= self.waiting_until_ms.unwrap_or(latest).min(latest) {
             self.state = State::Unknown;
             self.reason = Some(Reason::LostReply);
@@ -236,6 +237,7 @@ impl Entry {
 
     /// After its caller dies, a confirmed terminal exit can finish an
     /// existing check on the agent's core. Never create a report remotely.
+    #[cfg(unix)]
     pub(crate) fn confirm_check(&self, hc: &mut impl Documents, host: &Machine) -> Result<()> {
         if self.host_id != host.id || self.kind != Kind::Check || self.state != State::Finished {
             return Err(unavailable());
@@ -285,6 +287,7 @@ fn document(parent: &str) -> String {
 
 /// Resolving a check can only change its pending annotation. Preserve
 /// the original exit, execution core and timestamps, including on retry.
+#[cfg(unix)]
 pub(crate) fn resolved(hc: &mut impl Documents, host: &Machine, parent: &str, operation: &str, helper: &str, discard: bool) -> Result<()> {
     let on = host.on.as_deref();
     for _ in 0..16 {

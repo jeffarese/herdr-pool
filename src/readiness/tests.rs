@@ -304,6 +304,8 @@ fn platform_load_and_tool_failures_are_independent() {
     let host = machine("host");
     let tools = Request { tools: ["git".into()].into(), ..Request::default() };
     let checks = checks(&tools, None);
+    let win = parse(&host, &checks, "Windows x86_64\n32 1.5 68 34277765120 Windows\ninstalled\n").unwrap();
+    assert_eq!((win.os, win.arch), (Os::Windows, Arch::X86_64));
     let r = parse(&host, &checks, "WSL x86_64\n0 - 20 0\ninstalled\n").unwrap();
     assert_eq!((r.os, r.arch), (Os::Wsl, Arch::X86_64));
     assert!(r.load.is_none() && r.tools["git"]);
