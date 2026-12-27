@@ -4,7 +4,7 @@ use super::admit::Snapshot;
 use super::{reconnect, result, streams, Call, Project};
 use crate::activity::Reason;
 use crate::error::Result;
-use crate::hc::{Env, Hc};
+use crate::hc::{Deadline, Env, Hc};
 use crate::pool::{self, Machine};
 use crate::state::now_ms;
 use crate::sync::{self, CheckLease, Install, Lease};
@@ -97,7 +97,7 @@ impl<'a> Tree<'a> {
             Err(_) => {
                 // A lost CAS response is inconclusive. Only look up this
                 // exact operation for release. Never take a second tree.
-                if let Ok((doc, _)) = reconnect().and_then(|mut hc| sync::leases(&mut hc, m)) {
+                if let Ok((doc, _)) = Hc::connect_until(&call.budget.cleanup()).and_then(|mut hc| sync::leases(&mut hc, m)) {
                     self.slot = doc
                         .trees
                         .get(self.key)
@@ -167,6 +167,14 @@ impl<'a> Tree<'a> {
     }
 
     pub fn cleanup(&self, pending: bool) {
+        self.cleanup_with(pending, reconnect);
+    }
+
+    pub fn cleanup_before_start(&self, limit: &Deadline) {
+        self.cleanup_with(false, || Hc::connect_until(limit));
+    }
+
+    fn cleanup_with(&self, pending: bool, reconnect: impl Fn() -> Result<Hc>) {
         if self.slot == 0 || self.checkout_uncertain {
             return;
         }
