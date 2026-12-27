@@ -22,6 +22,10 @@ def status(c):
     return json.loads(c.cli("status", "--json"))
 
 
+# The simulation has the older of hc's names for a program that ended.
+ENDED = ("exited", "finished")
+
+
 def one(rows, **fields):
     matches = [r for r in rows if all(r.get(k) == v for k, v in fields.items())]
     assert len(matches) == 1, (fields, rows)
@@ -39,7 +43,19 @@ def rows(term):
 
 def finished(c, name):
     item, = json.loads(c.cli("wait", name, "--timeout", "15", "--json"))
-    assert item["job"] == name and item["wait"]["reason"] == "exit" and item["wait"]["exit_code"] == 0, item
+    assert item["job"] == name, item
+    done = item["wait"]
+    if c.actual and done["reason"] == "status":
+        # The agent says that it is done, then exits. Only a real hc passes on
+        # the first, and a job is free to clean up after the second.
+        assert done["status"] == "done", item
+        end = time.monotonic() + 10
+        while (done := c.call("terminal.get", terminal=item["address"]))["state"] not in ENDED:
+            assert time.monotonic() < end, done
+            time.sleep(0.05)
+    else:
+        assert done["reason"] == "exit", item
+    assert done["exit_code"] == 0, item
 
 
 def empty(c):
@@ -51,8 +67,11 @@ def empty(c):
             c.control.verify(c.sim.docs)
             for _, _, text in c.sim.finished:
                 c.private(text.encode())
-    terms = c.call("terminal.list", all=True)["terminals"]
-    assert all(t["state"] == "exited" for t in terms), terms
+    # The preparation worker outlives its agent by a few seconds.
+    end = time.monotonic() + (8 if c.actual else 0)
+    while live := [t for t in c.call("terminal.list", all=True)["terminals"] if t["state"] not in ENDED]:
+        assert time.monotonic() < end, live
+        time.sleep(0.1)
     assert all(link.done.is_set() for link in c.control.links), "an actor ran outside the expected sequence"
     for node in NODES:
         assert not c.document(node, CAP).get("reservations"), node
@@ -94,8 +113,10 @@ class Task:
             term.until("preparation on mini · passed", timeout=15)
             term.quit()
         view = status(c)
+        # The agent announces that it is working. Only a real hc passes that on.
         agent = one(view["tasks"], job=self.job, kind="agent", agent=self.program, address=self.address,
-                    machine=self.host, host_id=c.ids[c.host], state="running", activity_known=True)
+                    machine=self.host, host_id=c.ids[c.host], state="working" if c.actual else "running",
+                    activity_known=True)
         self.id = agent["parent_id"]
         one(agent["activity"], kind="preparation", parent_id=self.id, outcome="success",
             execution_id=c.ids["mini"], machine="mini", state="finished")
