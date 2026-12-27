@@ -562,6 +562,21 @@ fn uncertain_start_stays_counted_until_confirmed_exit_or_verified_removal() {
 }
 
 #[test]
+fn rejected_dispatch_with_duplicate_or_conflicting_terminals_keeps_the_slot() {
+    let (mut hc, m) = Client::new(1);
+    let ctx = job(&m, "shop");
+    let mut permit = reserve(&mut hc, &m, &ctx, request(COMPUTE, &ready(&m.id))).unwrap();
+    let mut labels = json!({JOB:"check", KIND:"cmd"});
+    permit.dispatch(&mut hc, &m, &mut labels, AfterExit::Release).unwrap();
+    for conflicting in [live("t8", labels.clone()), live("t7", json!({JOB:"other", KIND:"cmd"}))] {
+        hc.core().rows = vec![live("t7", labels.clone()), conflicting];
+        assert!(!permit.release_rejected(&mut hc, &m).unwrap());
+        hc.core().rows.clear();
+        assert_eq!(refresh(&mut hc, &m).unwrap().jobs.pending, 1);
+    }
+}
+
+#[test]
 fn confirmed_non_start_and_exit_drain_through_pause_lower_limit_and_opt_out() {
     let (mut hc, m) = Client::new(2);
     let mut no = reserve(&mut hc, &m, &job(&m, "app"), request(COMPUTE, &ready(&m.id))).unwrap();

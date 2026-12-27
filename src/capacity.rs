@@ -766,7 +766,14 @@ impl Permit {
     /// Only after an explicit launch rejection. A contradictory terminal
     /// is different from a transport failure during the cleanup itself.
     pub(crate) fn release_rejected(&mut self, hc: &mut impl Monitor, m: &Machine) -> Result<bool> {
-        if self.record.phase != Phase::Starting || self.find(hc, m)?.is_some() {
+        if self.core != m.id || self.record.phase != Phase::Starting {
+            return Ok(false);
+        }
+        let world = hc.world()?;
+        // A lost transport can be retried. Once we have a response, even
+        // conflicting aliases or several matches contradict a safe release.
+        let Ok(rows) = terminals(&world, m) else { return Ok(false) };
+        if rows.iter().any(|t| matches_step(t, &self.op, self.record.step)) {
             return Ok(false);
         }
         self.change(hc, m, None, Some(Confirmed::NeverStarted))?;
