@@ -16,6 +16,17 @@ pub struct Repo {
     pub origin: Option<String>,
 }
 
+/// Git compares the content of a file that changed as late as the index was
+/// written, as its size and time can match an older version. That needs the
+/// index's own time: a copy dated now hides an edit of the same size.
+fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut index = std::fs::File::open(from)?;
+    let written = index.metadata()?.modified()?;
+    let mut copy = std::fs::File::create(to)?;
+    std::io::copy(&mut index, &mut copy)?;
+    copy.set_modified(written)
+}
+
 pub struct Snap {
     pub sha: String,
     /// It holds changes that are not committed.
@@ -89,7 +100,10 @@ impl Repo {
         let index = PathBuf::from(git(&self.root, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?);
         let scratch = std::env::temp_dir().join(format!("herdr-pool-index-{}-{}", std::process::id(), crate::state::now_ms()));
         // Starting from a copy of the index keeps `add` fast: it only hashes what changed.
-        let _ = std::fs::copy(&index, &scratch);
+        // Without a usable copy it hashes everything, which is slower but just as right.
+        if copy_index(&index, &scratch).is_err() {
+            let _ = std::fs::remove_file(&scratch);
+        }
         let scratch_s = scratch.to_string_lossy().into_owned();
         let env = [("GIT_INDEX_FILE", scratch_s.as_str())];
         let tree = git_env(&self.root, &["add", "-A"], &env, None)
@@ -305,6 +319,34 @@ mod tests {
         let name = origin_path("https://me:opaque@host/org/repo.git?auth=SYNTHETIC_SECRET");
         assert_eq!(name.as_deref(), Some("org/repo"));
         assert_eq!(origin_path("https://host/org/SYNTHETIC_SECRET.git"), None);
+    }
+
+    /// An edit of the same size, made in the same instant as the last git
+    /// command, is still part of the work.
+    #[test]
+    fn a_snapshot_sees_an_edit_as_old_as_the_index() {
+        let dir = std::env::temp_dir().join(format!("herdr-pool-racy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| git_env(&dir, args, &IDENTITY, None).unwrap();
+        run(&["init", "-q"]);
+        // The time of the last status change can't be set. Leave it out.
+        run(&["config", "core.trustctime", "false"]);
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let date = |path: &Path| std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, "old\n").unwrap();
+        date(&file);
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "one"]);
+        std::fs::write(&file, "new\n").unwrap();
+        date(&file);
+        date(&dir.join(".git/index"));
+
+        let snap = Repo::find(&dir).unwrap().snapshot(false).unwrap();
+        assert!(snap.dirty);
+        assert_eq!(run(&["show", &format!("{}:file", snap.sha)]), "new");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The whole loop on real repositories: snapshot a dirty tree without
