@@ -41,7 +41,7 @@ mkdir "$CLAUDE_CONFIG_DIR" && printf '{"projects": {}}\n' > "$CLAUDE_CONFIG_DIR/
 
 there() { # there <script>: runs on the remote machine, with b's scratch core
   ssh -o BatchMode=yes -o ConnectTimeout=10 "$remote" \
-    "export HOME='$work/home' XDG_STATE_HOME='$work/rs' XDG_CONFIG_HOME='$work/rc' CLAUDE_CONFIG_DIR='$work/claude' HC_SESSION=hpit-b; $1"
+    "export HOME='$work/rhome' XDG_STATE_HOME='$work/rs' XDG_CONFIG_HOME='$work/rc' CLAUDE_CONFIG_DIR='$work/claude' HC_SESSION=hpit-b; $1"
 }
 remote_ready=
 cleanup() {
@@ -118,8 +118,8 @@ You are a fake agent.
 EOF
 if [ -n "$remote" ]; then
   ssh -o BatchMode=yes -o ConnectTimeout=10 "$remote" "p=\$(command -v herdr-core) || p=\$HOME/.local/bin/herdr-core
-    mkdir -p '$work/home/.local/bin' && ln -s \"\$p\" '$work/home/.local/bin/herdr-core' &&
-    echo 'export CLAUDE_CONFIG_DIR=\"$work/claude\"' | tee '$work/home/.profile' > '$work/home/.zprofile'" || { echo "can't set up $remote"; exit 2; }
+    mkdir -p '$work/rhome/.local/bin' && ln -sf \"\$p\" '$work/rhome/.local/bin/herdr-core' &&
+    echo 'export CLAUDE_CONFIG_DIR=\"$work/claude\"' | tee '$work/rhome/.profile' > '$work/rhome/.zprofile'" || { echo "can't set up $remote"; exit 2; }
   remote_ready=1
   there "mkdir -p '$work/bin' '$work/claude' && printf '{\"projects\": {}}\\n' > '$work/claude/.claude.json' && cat > '$work/bin/claude' && chmod +x '$work/bin/claude'" < "$work/bin/claude" || { echo "can't set up $remote"; exit 2; }
   remote_ready=1
@@ -148,7 +148,7 @@ echo "hc $("$hc" --version) · herdr-pool $("$bin" --version) · work $work${rem
 # --- machines ------------------------------------------------------------
 check "add machine a" "$bin" add --via 'sh -c' --name a --session hpit-a
 if [ -n "$remote" ]; then
-  check "add machine b ($remote)" "$bin" add --via "ssh -T -o BatchMode=yes $remote env HOME=$work/home XDG_STATE_HOME=$work/rs XDG_CONFIG_HOME=$work/rc CLAUDE_CONFIG_DIR=$work/claude" --name b --session hpit-b
+  check "add machine b ($remote)" "$bin" add --via "ssh -T -o BatchMode=yes $remote env HOME=$work/rhome XDG_STATE_HOME=$work/rs XDG_CONFIG_HOME=$work/rc CLAUDE_CONFIG_DIR=$work/claude" --name b --session hpit-b
 else
   check "add machine b" "$bin" add --via 'sh -c' --name b --session hpit-b
 fi
