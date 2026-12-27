@@ -770,10 +770,10 @@ impl Permit {
             return Ok(false);
         }
         let world = hc.world()?;
-        // A lost transport can be retried. Once we have a response, even
-        // conflicting aliases or several matches contradict a safe release.
-        let Ok(rows) = terminals(&world, m) else { return Ok(false) };
-        if rows.iter().any(|t| matches_step(t, &self.op, self.record.step)) {
+        // Check the raw rows before alias deduplication. An exited match
+        // still contradicts a rejection, even if a different live terminal
+        // now occupies its address. Also require a consistent core view.
+        if world.terminals.iter().any(|t| matches_step(t, &self.op, self.record.step)) || terminals(&world, m).is_err() {
             return Ok(false);
         }
         self.change(hc, m, None, Some(Confirmed::NeverStarted))?;
