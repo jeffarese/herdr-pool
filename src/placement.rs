@@ -233,6 +233,30 @@ impl<'a> Planner<'a> {
                 }
             }
         }
+        self.probe_candidates(world, &mut candidates, &limit, retry);
+        if !self.requirements.is_empty() {
+            self.discover_capabilities(world, &mut candidates);
+            // A slow peer must not invalidate everyone else's load or
+            // login. Leave enough of the five-second TTL for reservation.
+            if candidates
+                .iter()
+                .flatten()
+                .filter_map(|c| c.report.as_ref())
+                .any(|r| r.observed_at.elapsed() >= Duration::from_secs(3))
+            {
+                self.probe_candidates(world, &mut candidates, &budget(self.until), true);
+                for c in candidates.iter_mut().flatten() {
+                    if let Some(r) = &c.report {
+                        c.inventory.host(r);
+                    }
+                }
+            }
+        }
+        Ok(candidates)
+    }
+
+    fn probe_candidates(&mut self, world: &World, candidates: &mut [Result<Candidate>], limit: &Deadline, retry: bool) {
+        let pinned = !self.on.is_empty();
         for shared in [true, false] {
             let mut ids = BTreeMap::new();
             let machines: Vec<_> = candidates
@@ -261,16 +285,12 @@ impl<'a> Planner<'a> {
             // Reuse a still-fresh provider observation while polling. Slot
             // always verifies the selected account again at dispatch.
             request.refresh = retry && self.agp().is_none();
-            self.cache.probe(&machines, &request, &limit, |m, report| {
+            self.cache.probe(&machines, &request, limit, |m, report| {
                 if let Ok(c) = &mut candidates[ids[m.name.as_str()]] {
                     c.report = Some(report);
                 }
             });
         }
-        if !self.requirements.is_empty() {
-            self.discover_capabilities(world, &mut candidates);
-        }
-        Ok(candidates)
     }
 
     fn discover_capabilities(&mut self, world: &World, candidates: &mut [Result<Candidate>]) {
@@ -297,8 +317,8 @@ impl<'a> Planner<'a> {
                                 cached.host(r);
                                 return Ok((*at, cached));
                             }
-                            let at = Instant::now();
-                            Ok((at, capabilities::inspect(m, req, r, limit)?))
+                            let inv = capabilities::inspect(m, req, r, limit)?;
+                            Ok((Instant::now(), inv))
                         }),
                     ));
                 }

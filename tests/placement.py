@@ -162,6 +162,8 @@ def rpc(method, p):
                 barrier("checked")
             text = "\n".join(lines) + "\n"
         elif len(args) > 5 and "Read-only inventory" in args[4]:
+            if case == "slow-inventory" and name == "studio":
+                time.sleep(5.5)
             with state() as s:
                 checks = s.setdefault("inventory", [])
                 checks.append(name)
@@ -556,7 +558,7 @@ def capabilities():
     req = ["--require", "android-emulator=35", "--require", "jdk=17"]
     with state() as s:
         policy(s, "mini")["limits"]["max_jobs"] = 2
-    job, = json.loads(cli("run", "--json", *req, "true"))
+    job, = json.loads(cli("run", "--json", *req, "true", case="slow-inventory"))
     assert job["machine"] == "mini"
     launch, = snapshot()["runs"]
     assert launch["env"]["HERDR_POOL_ANDROID_AVD"] == "Pixel_35"
