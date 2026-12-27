@@ -574,6 +574,16 @@ fn rejected_dispatch_with_duplicate_or_conflicting_terminals_keeps_the_slot() {
         hc.core().rows.clear();
         assert_eq!(refresh(&mut hc, &m).unwrap().jobs.pending, 1);
     }
+    let mut exited = live("t7", labels);
+    exited["state"] = "exited".into();
+    exited["exit_code"] = 0.into();
+    let replacement = live("t7", json!({JOB:"replacement", KIND:"cmd"}));
+    for rows in [vec![exited.clone(), replacement.clone()], vec![replacement, exited]] {
+        hc.core().rows = rows;
+        assert!(!permit.release_rejected(&mut hc, &m).unwrap());
+        hc.core().rows.clear();
+        assert_eq!(refresh(&mut hc, &m).unwrap().jobs.pending, 1);
+    }
 }
 
 #[test]
