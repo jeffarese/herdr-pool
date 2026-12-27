@@ -865,7 +865,7 @@ fn version_of(text: &str) -> String {
 pub fn refresh(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &[], &["on", "needs"], false)?;
     if a.flag("help") {
-        println!("herdr-pool refresh [--on M,N]: refresh login PATH and copy eligible hc templates to agent hosts");
+        println!("herdr-pool refresh [--on M,N]: refresh login PATH, copy eligible hc templates to agent hosts and update the files in mirror there");
         return Ok(0);
     }
     let cfg = config::load()?;
@@ -875,7 +875,16 @@ pub fn refresh(argv: &[String]) -> Result<i32> {
     let mut code = 0;
     for m in chosen(&world, &a)?.into_iter().filter(|m| m.on.is_some()) {
         let s = ui::spin(format!("Refreshing {}", m.name));
-        match prepare(&mut hc, &world.machines[0], m, &templates) {
+        let done = prepare(&mut hc, &world.machines[0], m, &templates).and_then(|msg| {
+            // Without sharing, a launch brings them where they are needed.
+            if !sharing::snapshot(&mut hc, m)?.policy().is_some_and(|p| !p.agents.is_empty()) {
+                return Ok(msg);
+            }
+            let env = pool::env_for(&mut hc, m);
+            let files = crate::mirror::sync(&mut hc, m, &cfg, &world.me.id, &env)?;
+            Ok(files.map_or(msg.clone(), |files| format!("{msg} {} {files}", ui::sep())))
+        });
+        match done {
             Ok(msg) if ui::live() => s.ok(format!("{}  {}", m.name, ui::dim(msg))),
             Ok(msg) => println!("{}: {msg}", m.name),
             Err(e) => {

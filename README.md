@@ -200,6 +200,24 @@ the file there. Only a status word comes back. With `trust = false`, missing
 Python 3 or a symlinked config, answer the question with `hc attach <address>`.
 `run agp` works the same way with the Claude account AGP would pick there.
 
+**Your instructions and skills.** An agent on another computer works by the files
+that computer has. List yours in `~/.config/herdr-pool/config.toml`, and agent hosts
+follow them:
+
+```toml
+[defaults]
+mirror = ["~/.claude/CLAUDE.md", "~/.codex/AGENTS.md", "~/.claude/skills/review"]
+```
+
+Before an agent starts on a host, and on `herdr-pool refresh`, the same paths there are
+brought up to date. This computer's copy wins. A different file there is kept in
+`~/.local/state/herdr-pool/mirror-saved`, and a host that links the path to its own
+dotfiles keeps its link. A file you take off the list is removed from the host, unless
+it was edited there or was there before. Links are read through, folders whole (4 MB in
+total). If the list has a login or a file with a key in it, nothing is sent and the run
+says which one. With AGP, the accounts that share `~/.claude` and `~/.codex` there see
+the files. Windows hosts don't take part yet.
+
 **Codex's folder trust.** Codex asks too, and a trusted folder's settings can run
 code without a model request. When you `run codex` in a pool tree, herdr-pool passes
 that one tree as trusted for that run (`-c 'projects={"<tree>"={trust_level="trusted"}}'`).

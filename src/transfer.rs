@@ -29,14 +29,24 @@ pub fn sensitive(text: &str) -> bool {
     ]
     .iter()
     .any(|key| joined.contains(key))
-        || lower.split_whitespace().any(|word| {
-            (word.contains("://") && word.contains(['@', '?', '#', '%']))
-                || word.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-')).any(|part| {
-                    ["sk-", "ghp_", "gho_", "ghs_", "xoxb-", "xoxp-", "glpat-", "akia"]
-                        .iter()
-                        .any(|key| part.starts_with(key) && part.len() > 10)
-                })
-        })
+        || lower.split_whitespace().any(|word| word.contains("://") && word.contains(['@', '?', '#', '%']))
+        || key_shaped(&lower, 11)
+}
+
+/// A word that looks like a key or token itself, by its well-known start.
+fn key_shaped(lower: &str, at_least: usize) -> bool {
+    lower.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-')).any(|part| {
+        ["sk-", "ghp_", "gho_", "ghs_", "xoxb-", "xoxp-", "glpat-", "akia"]
+            .iter()
+            .any(|key| part.starts_with(key) && part.len() >= at_least)
+    })
+}
+
+/// For whole documents, which may well talk about tokens and secrets: only
+/// what looks like a real one counts.
+pub fn holds_key(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.lines().any(|l| l.contains("-----begin ") && l.contains("private key-----")) || key_shaped(&lower, 20)
 }
 
 /// Diagnostics come from completed internal operations. Never apply this to

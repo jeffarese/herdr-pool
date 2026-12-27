@@ -319,6 +319,14 @@ impl Launch<'_> {
             cwd = Some(dir.clone());
             tree = Some((repo.key.clone(), slot, dir));
         }
+        if self.kind == Kind::Agent {
+            // Never a reason not to start the agent.
+            match crate::mirror::sync(hc, m, cfg, &world.me.id, &env) {
+                Ok(Some(said)) if ui::live() => ui::done(&format!("{}: {said}", m.name)),
+                Ok(_) => {}
+                Err(e) => eprintln!("herdr-pool: {}", e.msg),
+            }
+        }
         #[cfg(windows)]
         let wrapped: Option<crate::hc::Env> = None;
         #[cfg(unix)]

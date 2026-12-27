@@ -38,6 +38,9 @@ pub struct Defaults {
     /// Let Claude Code and Codex start in pool trees without asking whether
     /// you trust the folder (see trust.rs): your repositories, your machines.
     pub trust: bool,
+    /// Files and folders of your home folder that agent hosts keep a copy of
+    /// (see mirror.rs).
+    pub mirror: Vec<String>,
 }
 
 impl Default for Defaults {
@@ -56,6 +59,7 @@ impl Default for Defaults {
             .to_vec(),
             tail: 30,
             trust: true,
+            mirror: Vec::new(),
         }
     }
 }
@@ -205,6 +209,7 @@ pub const HELP: &str = "~/.config/herdr-pool/config.toml (all optional):
   agents = [\"claude\", \"codex\", ...]   programs that are agents
   tail = 30               lines shown from a failed shard
   trust = true            Claude Code and Codex trust pool trees (false: ask)
+  mirror = [\"~/.claude/CLAUDE.md\"]   your files and folders agent hosts follow
 
   [machine.studio]        an hc machine name (`local` is this one)
   max_agents = 12

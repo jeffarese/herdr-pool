@@ -20,6 +20,7 @@ mod fleet;
 mod git;
 mod hc;
 mod jobs;
+mod mirror;
 mod onboard;
 mod out;
 mod panel;
