@@ -260,8 +260,11 @@ new_mirror() {
   [ ! -d "$mirror" ] || return 0
   mkdir -p "$root/repos" "$root/tmp"
   lock="$mirror.lock" n=0
-  until mkdir "$lock" 2>/dev/null; do
-    owner=$(cat "$lock/pid" 2>/dev/null || :)
+  # The shell creates the file itself, in one step. Not every mkdir fails for
+  # all but one of several callers at once (Ubuntu 26.04's doesn't). Earlier
+  # versions made a directory with the pid inside.
+  until (set -C; echo $$ > "$lock") 2>/dev/null; do
+    owner=$(cat "$lock" "$lock/pid" 2>/dev/null || :)
     if { [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; } || [ -n "$(find "$lock" -maxdepth 0 -mmin +15 2>/dev/null)" ]; then
       rm -rf "$lock"; continue # its maker died
     fi
@@ -269,7 +272,6 @@ new_mirror() {
     [ "$n" -lt 570 ] || { echo "another run is still making the mirror there ($lock)" >&2; exit 1; }
     sleep 1
   done
-  echo $$ > "$lock/pid"
   trap 'rm -rf "$lock"' EXIT
   if [ ! -d "$mirror" ]; then
     rm -rf "$mirror.new"
@@ -978,7 +980,7 @@ mod tests {
 
         // First runs at once: one makes the mirror, the others wait for it.
         let piped = || std::process::Stdio::piped();
-        let first: Vec<_> = (0..3)
+        let first: Vec<_> = (0..6)
             .map(|_| sh(LOCAL_PREPARE, &["~/.herdr-pool", "k", &src_s, "j1"]).stdout(piped()).stderr(piped()).spawn().unwrap())
             .collect();
         let repos = dir.join(".herdr-pool/repos");
@@ -988,12 +990,16 @@ mod tests {
         }
         let made: Vec<_> = std::fs::read_dir(&repos).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(made, vec![std::ffi::OsString::from("k.git")], "one mirror, no lock or half-made one left");
-        // A lock whose maker died doesn't hold anyone up.
+        // A lock whose maker died doesn't hold anyone up, in either form.
         let dead = Command::new(crate::windows_peer::LOCAL_SHELL).args(["-c", "true"]).spawn().unwrap();
         let pid = dead.id();
         dead.wait_with_output().unwrap();
         std::fs::create_dir_all(repos.join("k2.git.lock")).unwrap();
         std::fs::write(repos.join("k2.git.lock/pid"), pid.to_string()).unwrap();
+        run(LOCAL_PREPARE, &["~/.herdr-pool", "k2", &src_s, "j1"]);
+        assert!(repos.join("k2.git/HEAD").exists() && !repos.join("k2.git.lock").exists());
+        std::fs::remove_dir_all(repos.join("k2.git")).unwrap();
+        std::fs::write(repos.join("k2.git.lock"), pid.to_string()).unwrap();
         run(LOCAL_PREPARE, &["~/.herdr-pool", "k2", &src_s, "j1"]);
         assert!(repos.join("k2.git/HEAD").exists() && !repos.join("k2.git.lock").exists());
 
