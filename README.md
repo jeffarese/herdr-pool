@@ -12,11 +12,18 @@ needs no agent account. [herdr-core](https://github.com/herdrdev/herdr-core)
 herdr-pool run codex "Check the parser"
 ```
 
-**[Live sessions](docs/live-handoff.md#verification-status) remain
-unverified for both Codex and Claude Code.**
-The [three-computer test](docs/three-core-test.md) exercised both layouts
-below with stand-ins, simulated hc, real Git work trees and real check
-processes. Live agent approvals and real hc links still need testing.
+For a specific toolchain, check [host capabilities and device reservations](docs/capabilities.md)
+before launching a job. See [agent logins](docs/sharing.md#agent-readiness)
+for native and Agent Prism (AGP) hosts.
+
+```sh
+herdr-pool capabilities --require android-sdk=35,jdk=17 --json
+herdr-pool test --require ios-sdk --shards 1 -- 'xcrun --sdk iphoneos --show-sdk-version'
+```
+
+The [three-computer test](docs/three-core-test.md) exercises both layouts
+with stand-ins. [Live trials](docs/live-handoff.md#verification-status)
+also depend on whether the agent's shell can reach hc.
 
 ## One login, two ways to start
 
@@ -363,7 +370,8 @@ there: their session logs (`~/.claude/projects/<tree>`) stay unless you add
 |---|---|
 | `panel [--once]` | [See live work](docs/sharing.md#live-pool-panel) and press `e` to [edit roles, pause new work or set limits](docs/sharing.md#edit-one-computer) |
 | `status` | Machine roles, CPU, free memory, live and reserved slots, and current work |
-| `run <prog> [task]` | Start an agent, template or command where there is room (`--on`, `--needs`, `--count N`, `--here`, `--wait-slot`) |
+| `capabilities [--require FEATURE]` | [Check SDKs, tools, devices and resources](docs/capabilities.md) on connected computers |
+| `run <prog> [task]` | Start an agent, template or command where there is room (`--on`, `--needs`, `--require`, `--count N`, `--here`, `--wait-slot`) |
 | `exec -- <cmd> [args...]` | [Run a check](docs/sharing.md#running-a-check) from a shared agent tree with the current edits and working directory |
 | `results [operation]` | [Recover a check](docs/sharing.md#returning-check-results) that couldn't return its changes safely |
 | `ls` | Jobs, trees and addresses, with [activity under each shared agent](docs/sharing.md#following-a-job) |
@@ -371,7 +379,7 @@ there: their session logs (`~/.claude/projects/<tree>`) stay unless you add
 | `diff <job>` / `cat <job> <path>` | Its changes so far, or a file from its tree |
 | `pull <job>` | Its work as branch `pool/<job>`; `--apply` puts it in your work tree |
 | `rm <job...>` | End it and give its tree back. Refuses while it has unpulled work (`--force`) |
-| `test [-- cmd]` | One suite split across machines; a line per shard, failures' tails, exit code |
+| `test [-- cmd]` | Split a suite across eligible machines with `--require` and collect [named artifacts](docs/capabilities.md#save-a-report-or-screenshot) per shard |
 | `each -- <cmd>` | A shell command on every machine at once |
 | `gc` | Give back trees of finished jobs and remove finished terminals (`--purge` deletes free trees) |
 | `repos [rm [repo]]` | What each machine keeps of your repositories; `rm` deletes it (`--all`, `--on`, `--agent-logs`) |
