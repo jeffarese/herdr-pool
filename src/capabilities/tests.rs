@@ -1,0 +1,136 @@
+use super::*;
+
+fn requirements(raw: &str) -> Requirements {
+    Requirements::parse(raw.split(',')).unwrap()
+}
+
+#[test]
+fn rejects_partial_invalid_and_arbitrary_requests() {
+    for s in [
+        "",
+        "ios-simulator=../x",
+        "ios-sdk=1.2.",
+        "cpu=1",
+        "tool=./run",
+        "tool=foo bar",
+        "cores=0",
+        "tool=$(touch)",
+        "os=darwin",
+        "jdk=17,jdk=21",
+        "tool=git,",
+        "mode=idle",
+    ] {
+        assert!(Requirements::parse(s.split(',')).is_err(), "{s}");
+    }
+    assert!(requirements("ios-simulator=27.3,tool=cargo,tool=rustc").device());
+}
+
+#[test]
+fn filters_by_version_resource_floor_and_observation_errors() {
+    let mut inv = Inventory::default();
+    inv.features
+        .insert("android-sdk".into(), ["35".into(), "36".into()].into());
+    inv.metrics.insert("cores".into(), 6);
+    inv.metrics.insert("free-ram-mib".into(), 2048);
+    assert!(inv
+        .check(&requirements("android-sdk=35,cores=6,free-ram-mib=1024"))
+        .is_ok());
+    for req in [
+        "android-sdk=34",
+        "cores=7",
+        "free-ram-mib=2049",
+        "vram-mib=1",
+        "ios-simulator",
+        "tool=python3",
+    ] {
+        assert!(inv.check(&requirements(req)).is_err(), "{req}");
+    }
+    inv.unknown.insert("android-sdk".into());
+    assert!(inv.check(&requirements("android-sdk=35")).is_err());
+}
+
+#[test]
+fn inventory_excludes_private_data_and_rejects_environment_injection() {
+    let mut inv = Inventory::default();
+    inv.devices.push(Device {
+        kind: "android-emulator".into(),
+        version: "35".into(),
+        id: "PRIVATE_ID".into(),
+        key: "a".repeat(64),
+    });
+    inv.env
+        .insert("JAVA_HOME".into(), "/opt/PRIVATE_SDK".into());
+    assert!(inv.validate());
+    assert!(!inv.public().to_string().contains("PRIVATE"));
+    inv.env.insert("BASH_ENV".into(), "/tmp/run".into());
+    assert!(!inv.validate());
+    inv.env.clear();
+    inv.features
+        .insert("secret".into(), ["value".into()].into());
+    assert!(!inv.validate());
+}
+
+#[test]
+fn probe_detects_only_quiescent_devices_and_never_boots_them() {
+    let fixture = r#"
+from tempfile import TemporaryDirectory
+with TemporaryDirectory() as tmp:
+    home = Path(tmp)
+    root = home / "sdk"
+    os.environ["ANDROID_HOME"] = str(root)
+    os.environ["ANDROID_AVD_HOME"] = str(home / "vd")
+    os.environ["DEVELOPER_DIR"] = str(home / "dev")
+    def put(path, data=""):
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text(data)
+        path.chmod(0o700)
+    for p in ["platforms/android-35/android.jar","build-tools/35/d8","build-tools/35/aapt2","platform-tools/adb",
+              "emulator/emulator","system-images/android-35/google_apis/arm64-v8a/system.img"]:
+        put(root/p)
+    put(home/"dev/usr/bin/xcodebuild")
+    put(home/"jdk/bin/java")
+    put(home/"jdk/bin/javac")
+    put(home/"jdk/release",'JAVA_VERSION="17.0.2"')
+    os.environ["JAVA_HOME"] = str(home/"jdk")
+    platform.machine=lambda: "arm64"
+    for name in ("free","busy"):
+        put(home/"vd"/(name+".ini"),"target=android-35")
+        put(home/"vd"/(name+".avd/config.ini"),"image.sysdir.1=system-images/android-35/google_apis/arm64-v8a/")
+    put(home/"vd/busy.avd/hardware-qemu.ini.lock")
+    def fake(*args, **kwargs):
+        if args[-1]=="-accel-check": return "accel:\n0\naccel"
+        if args[-1]=="-list-avds": return "busy\nfree"
+        if args[-1]=="-p": return None
+        if args[-1]=="--show-sdk-version": return "27.3"
+        if args[-1]=="-version": return "Xcode 27.3"
+        if args[-1]=="-checkFirstLaunchStatus": return ""
+        if args[-1]=="--json":
+            rid="com.apple.CoreSimulator.SimRuntime.iOS-27-3"
+            return json.dumps({"runtimes":[dict(identifier=rid,version="27.3",isAvailable=True)],
+              "devices":{rid:[dict(udid="12345678-1234-1234-1234-123456789abc",isAvailable=True,state=s)
+                               for s in ("Shutdown","Booted")]}})
+        raise AssertionError(args)
+    command=fake
+    system="Darwin"
+    probe()
+"#;
+    let code = format!("{}\n{fixture}", SCAN.split_once("if __name__").unwrap().0);
+    let output = std::process::Command::new("python3")
+        .args(["-I", "-S", "-c", &code, "[]"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let inv: Inventory = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(inv.validate());
+    assert_eq!(inv.devices.len(), 2);
+    assert!(inv.devices.iter().any(|d| d.id == "free"));
+    assert!(inv
+        .check(&requirements(
+            "jdk=17,android-sdk=35,ios-simulator=27.3,android-emulator=35"
+        ))
+        .is_ok());
+}

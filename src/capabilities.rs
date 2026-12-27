@@ -1,0 +1,402 @@
+//! Capability checks are explicit. Ordinary placement never launches SDK
+//! tools. Paths and device identities stay out of public reports.
+use crate::args::{self, Args};
+use crate::config;
+use crate::error::{Error, Result};
+use crate::hc::{Deadline, Env, Hc};
+use crate::pool::{self, Machine, World};
+use crate::readiness::{self, Arch, Os, Report};
+use crate::transfer;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+const HELP: &str = "herdr-pool capabilities [--on M,N] [--require FEATURE,...] [--json]
+
+Check the host toolchains and available devices without starting them.
+Repeat --require to combine constraints. Use the same options on run and test.
+  os=macos|linux|wsl  arch=arm64|x86_64  tool=cargo  jdk=17
+  xcode  ios-sdk  ios-runtime  ios-simulator=27.3
+  android-sdk=35  android-image  android-accel  android-emulator=35
+  gpu=nvidia  cuda  cores=4  ram-gib=8  free-ram-mib=1024  disk-gib=10  vram-mib=4096
+Numeric resources are minimums. SDK, simulator and JDK versions are exact.
+Device work needs sharing enabled. Results are observations, not reservations.";
+
+const DEVICE: [&str; 2] = ["ios-simulator", "android-emulator"];
+const VERSION: [&str; 7] = [
+    "jdk",
+    "xcode",
+    "ios-sdk",
+    "ios-runtime",
+    "ios-simulator",
+    "android-sdk",
+    "android-image",
+];
+const METRIC: [&str; 5] = ["cores", "ram-gib", "free-ram-mib", "disk-gib", "vram-mib"];
+const SCAN: &str = include_str!("capabilities/inspect.py");
+
+fn word(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 48
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        && !transfer::sensitive(s)
+}
+
+fn version(s: &str) -> bool {
+    s.len() <= 24
+        && s.split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn valid(name: &str, value: &str) -> bool {
+    match name {
+        "os" => matches!(value, "macos" | "linux" | "wsl"),
+        "arch" => matches!(value, "arm64" | "x86_64"),
+        "tool" => word(value),
+        "gpu" => value == "nvidia",
+        "cuda" | "android-accel" => value == "yes",
+        "android-emulator" => version(value),
+        name if VERSION.contains(&name) => version(value),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Requirements(BTreeSet<String>);
+
+impl Requirements {
+    pub fn from_args(a: &Args) -> Result<Self> {
+        Self::parse(a.values("require").flat_map(|group| group.split(',')))
+    }
+
+    fn parse<'a>(items: impl Iterator<Item = &'a str>) -> Result<Self> {
+        let mut result = BTreeSet::new();
+        let mut unique = BTreeSet::new();
+        for item in items.map(str::trim) {
+            let (name, value) = item
+                .split_once('=')
+                .map_or((item, None), |(n, v)| (n, Some(v)));
+            let ok = match value {
+                None => {
+                    VERSION.contains(&name)
+                        || matches!(name, "android-accel" | "android-emulator" | "cuda" | "gpu")
+                }
+                Some(v) if METRIC.contains(&name) => v.parse::<u32>().is_ok_and(|n| n > 0),
+                Some(v) => valid(name, v),
+            };
+            if !ok || (name != "tool" && !unique.insert(name)) || result.len() >= 32 {
+                return Err(Error::usage(
+                    "invalid or duplicate --require. See herdr-pool capabilities --help",
+                ));
+            }
+            result.insert(item.to_owned());
+        }
+        Ok(Self(result))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn device(&self) -> bool {
+        DEVICE.iter().any(|name| self.has(name))
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.0.iter().any(|s| s.split('=').next() == Some(name))
+    }
+
+    fn expected(&self, name: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .filter_map(|s| s.split_once('='))
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Device {
+    kind: String,
+    version: String,
+    id: String,
+    key: String,
+}
+
+#[derive(Clone, Default, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Inventory {
+    features: BTreeMap<String, BTreeSet<String>>,
+    metrics: BTreeMap<String, u64>,
+    devices: Vec<Device>,
+    env: Env,
+    unknown: BTreeSet<String>,
+}
+
+impl Inventory {
+    fn validate(&self) -> bool {
+        self.features
+            .iter()
+            .all(|(k, values)| !values.is_empty() && values.iter().all(|v| valid(k, v)))
+            && self.metrics.keys().all(|k| METRIC.contains(&k.as_str()))
+            && self.unknown.iter().all(|k| {
+                VERSION.contains(&k.as_str())
+                    || matches!(
+                        k.as_str(),
+                        "android-accel" | "android-emulator" | "gpu" | "vram-mib" | "cuda"
+                    )
+            })
+            && self.env.iter().all(|(k, v)| {
+                matches!(k.as_str(), "ANDROID_HOME" | "DEVELOPER_DIR" | "JAVA_HOME")
+                    && transfer::valid_path(v)
+                    && !v.contains(':')
+                    && !v.split('/').any(|p| p == "..")
+            })
+            && self.devices.len() <= 128
+            && self.devices.iter().all(|d| {
+                DEVICE.contains(&d.kind.as_str())
+                    && version(&d.version)
+                    && d.key.len() == 64
+                    && d.key.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !d.id.is_empty()
+                    && d.id.len() <= 90
+                    && d.id.as_bytes()[0].is_ascii_alphanumeric()
+                    && d.id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+    }
+
+    fn host(&mut self, r: &Report) {
+        for (k, v) in [
+            (
+                "os",
+                match r.os {
+                    Os::MacOs => "macos",
+                    Os::Wsl => "wsl",
+                    Os::Linux => "linux",
+                    Os::Unknown => "",
+                },
+            ),
+            (
+                "arch",
+                match r.arch {
+                    Arch::X86_64 => "x86_64",
+                    Arch::Arm64 => "arm64",
+                    Arch::Unknown => "",
+                },
+            ),
+        ] {
+            if !v.is_empty() {
+                self.features.insert(k.into(), [v.into()].into());
+            }
+        }
+        if let Some(load) = r.fresh_load() {
+            self.metrics.insert("cores".into(), u64::from(load.ncpu));
+            if load.mem_gb > 0.0 {
+                self.metrics.insert("ram-gib".into(), load.mem_gb as u64);
+                self.metrics.insert(
+                    "free-ram-mib".into(),
+                    (load.mem_gb * 1024.0 * f64::from(load.mem_free) / 100.0) as u64,
+                );
+            }
+        }
+    }
+
+    pub fn check(&self, req: &Requirements) -> Result<()> {
+        for item in &req.0 {
+            let (key, value) = item
+                .split_once('=')
+                .map_or((item.as_str(), None), |(k, v)| (k, Some(v)));
+            if self.unknown.contains(key) {
+                fail!("unknown capability {key}");
+            }
+            if METRIC.contains(&key) {
+                let have = self
+                    .metrics
+                    .get(key)
+                    .ok_or_else(|| Error::new(format!("unknown resource {key}")))?;
+                if *have < value.unwrap_or_default().parse::<u64>().unwrap_or(u64::MAX) {
+                    fail!("requires {item} (available {have})");
+                }
+            } else if !self
+                .features
+                .get(key)
+                .is_some_and(|vs| value.is_none_or(|v| vs.contains(v)))
+            {
+                fail!("missing capability {item}");
+            }
+        }
+        if req.device() && self.choices(req).iter().any(Vec::is_empty) {
+            fail!("no available device matches the requested version");
+        }
+        Ok(())
+    }
+
+    pub fn choices(&self, req: &Requirements) -> Vec<Vec<String>> {
+        DEVICE
+            .iter()
+            .filter(|name| req.has(name))
+            .map(|name| {
+                self.devices
+                    .iter()
+                    .filter(|d| {
+                        d.kind == *name && req.expected(name).is_none_or(|v| d.version == v)
+                    })
+                    .map(|d| d.key.clone())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn public(&self) -> Value {
+        let mut available = BTreeMap::new();
+        for device in &self.devices {
+            *available.entry(&device.kind).or_insert(0_u32) += 1;
+        }
+        json!({"features":self.features,"resources":self.metrics,"available_devices":available,"unknown":self.unknown})
+    }
+}
+
+pub(crate) fn deadline(until: Option<Instant>) -> Deadline {
+    let end = Instant::now() + Duration::from_secs(8);
+    Deadline::new(until.unwrap_or(end).min(end))
+}
+
+/// Use the same login path as the launch. All output other than one
+/// bounded, schema-checked JSON document is a failed observation.
+pub(crate) fn inspect(
+    m: &Machine,
+    req: &Requirements,
+    report: &Report,
+    limit: &Deadline,
+) -> Result<Inventory> {
+    if report.core_id != m.id || report.failure.is_some() || !m.reachable() {
+        fail!("host readiness unavailable");
+    }
+    let mut inv = Inventory::default();
+    let simple = !req.is_empty()
+        && req.0.iter().all(|s| {
+            matches!(
+                s.split('=').next(),
+                Some("os" | "arch" | "cores" | "ram-gib" | "free-ram-mib")
+            )
+        });
+    if !simple {
+        let mut hc =
+            Hc::connect_until(limit).map_err(|_| Error::new("capability probe unavailable"))?;
+        let path = pool::env_for(&mut hc, m);
+        let script=concat!(include_str!("readiness/python.sh"),"\nexec 2>/dev/null\nhp_find_python || exit 1\nexec \"$hp_python\" -I -S -c \"$1\" \"$2\" </dev/null");
+        let requested = json!(req.0).to_string();
+        let reply = hc
+            .sh(
+                m.on.as_deref(),
+                script,
+                &[SCAN, &requested],
+                &path,
+                limit.remaining().as_secs_f64(),
+            )
+            .map_err(|_| Error::new("capability probe unavailable"))?;
+        if !reply.ok() || reply.truncated || reply.stdout.len() > 65536 {
+            fail!("capability probe failed (requires Python 3 on the login PATH)");
+        }
+        inv = serde_json::from_slice(&reply.stdout)
+            .map_err(|_| Error::new("invalid capability report"))?;
+        if !inv.validate() {
+            fail!("invalid capability report");
+        }
+    }
+    inv.host(report);
+    Ok(inv)
+}
+
+pub(crate) fn command(argv: &[String]) -> Result<i32> {
+    let args = args::parse(argv, &["json"], &["on", "require"], false)?;
+    if args.flag("help") {
+        println!("{HELP}");
+        return Ok(0);
+    }
+    if !args.rest.is_empty() {
+        return Err(Error::usage(HELP));
+    }
+    let req = Requirements::from_args(&args)?;
+    let cfg = config::load()?;
+    let limit = deadline(None);
+    let world = World::discover(&mut Hc::connect_until(&limit)?, &cfg)?;
+    let machines = crate::fleet::wanted(&world, &args)?;
+    let mut reports = BTreeMap::new();
+    readiness::Cache::default().probe(&machines, &Default::default(), &limit, |m, r| {
+        reports.insert(m.name.clone(), r);
+    });
+    let mut rows = vec![];
+    let mut any = false;
+    for group in machines.chunks(8) {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = group
+                .iter()
+                .map(|&m| {
+                    let r = reports.get(&m.name);
+                    let req = &req;
+                    let limit = &limit;
+                    (
+                        m,
+                        r,
+                        scope.spawn(move || {
+                            let r = r.ok_or("no readiness report")?;
+                            inspect(m, req, r, limit)
+                        }),
+                    )
+                })
+                .collect();
+            for (m, r, h) in handles {
+                let inspected = h.join().unwrap_or_else(|_| Err("probe failed".into()));
+                let reason = match &inspected {
+                    Ok(i) => i.check(&req).err().map(|e| e.msg),
+                    Err(e) => Some(e.msg.clone()),
+                };
+                any |= reason.is_none();
+                let mut row = inspected
+                    .as_ref()
+                    .map(Inventory::public)
+                    .unwrap_or_else(|_| json!({}));
+                row["name"] = json!(m.name);
+                row["state"] = json!(m.state);
+                row["disabled"] = json!(m.conf.disabled);
+                row["matches"] = json!(reason.is_none());
+                row["reason"] = json!(reason);
+                row["age_ms"] = json!(r.map(|r| r.observed_at.elapsed().as_millis()));
+                if !args.flag("json") {
+                    let summary = match inspected {
+                        Ok(inv) => inv
+                            .features
+                            .iter()
+                            .map(|(k, v)| {
+                                format!("{k}={}", v.iter().cloned().collect::<Vec<_>>().join(","))
+                            })
+                            .chain(inv.metrics.iter().map(|(k, v)| format!("{k}={v}")))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        Err(_) => String::new(),
+                    };
+                    println!(
+                        "{}  {}  {summary}",
+                        m.name,
+                        reason.as_deref().unwrap_or("ready")
+                    );
+                }
+                rows.push(row);
+            }
+        });
+    }
+    if args.flag("json") {
+        println!("{}", json!({"machines":rows}));
+    }
+    Ok(i32::from(!req.is_empty() && !any))
+}
+
+#[cfg(test)]
+mod tests;
