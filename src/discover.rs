@@ -20,7 +20,7 @@ pub enum Reach {
     Login(String),
     /// Off, asleep, or not answering.
     Offline(String),
-    /// Not something the pool runs on (Windows, a phone).
+    /// A platform without a supported pool environment.
     Unsupported(String),
 }
 
@@ -375,7 +375,7 @@ pub fn gather(home: &Path, skip: &(dyn Fn(&str, &str) -> bool + Sync)) -> Vec<Ca
     let mut cands: Vec<Candidate> = keep.into_iter().map(|(c, _)| c).collect();
     for c in &mut cands {
         c.found.reach = match c.os.as_deref() {
-            Some(os) if !matches!(os, "macOS" | "linux") => Reach::Unsupported(os.into()),
+            Some(os) if !matches!(os, "macOS" | "linux" | "windows") => Reach::Unsupported(os.into()),
             _ if !c.online => Reach::Offline("offline on Tailscale".into()),
             _ => Reach::Unchecked,
         };
@@ -413,10 +413,16 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<Opt
 /// What a login finds out: one line per fact.
 const SCRIPT: &str = r#"PATH="$PATH:/usr/sbin:/sbin"
 os=$(uname -s 2>/dev/null)
+case $os in MINGW*|MSYS*) os=Windows ;; esac
 echo "os=$os"
 echo "arch=$(uname -m 2>/dev/null)"
 echo "name=$(hostname -s 2>/dev/null || hostname 2>/dev/null)"
 case $os in
+Windows)
+  set -- $(herdr-pool.exe __win-host 2>/dev/null)
+  echo "cpus=$1"
+  echo "mem=$4"
+  command -v herdr-pool.exe >/dev/null 2>&1 || exit 1 ;;
 Darwin)
   echo "cpus=$(sysctl -n hw.ncpu 2>/dev/null)"
   echo "mem=$(sysctl -n hw.memsize 2>/dev/null)"
@@ -439,7 +445,8 @@ command -v git >/dev/null 2>&1 && echo "git=1"
 
 /// This machine, the way `probe` sees another.
 pub fn here() -> Probe {
-    let out = Command::new("sh").args(["-c", SCRIPT]).stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let shell = crate::windows_peer::LOCAL_SHELL;
+    let out = Command::new(shell).args(["-c", SCRIPT]).stdin(Stdio::null()).stderr(Stdio::null()).output();
     let mut p = parse_probe(&out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default());
     p.reach = Reach::Ready;
     p
@@ -448,18 +455,31 @@ pub fn here() -> Probe {
 /// One login to `target`, no questions (BatchMode): what is there, or why
 /// it couldn't get in.
 pub fn probe(target: &str) -> Probe {
+    let first = probe_shell(target, "sh -s");
+    if matches!(&first.reach, Reach::Unsupported(os) if os == "Windows") {
+        // Windows OpenSSH uses cmd.exe by default. Keep exactly the same
+        // host key and batch authentication checks on the second probe.
+        let second = probe_shell(target, r#""C:/Program Files/Git/bin/sh.exe" -s"#);
+        if matches!(second.reach, Reach::Ready) {
+            return second;
+        }
+    }
+    first
+}
+
+fn probe_shell(target: &str, shell: &str) -> Probe {
     let mut cmd = Command::new("ssh");
     // StrictHostKeyChecking=yes: a key ssh doesn't know is never taken on
     // (an `accept-new` in your config would take it without asking).
     cmd.args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=6"])
-        .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", target, "sh -s"]);
+        .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", target, shell]);
     asking(cmd)
 }
 
 /// The same questions through a `--via` command, which takes a shell line
 /// as its last argument the way ssh does (sh reads the command as you wrote it).
 pub fn probe_via(via: &str) -> Probe {
-    let mut cmd = Command::new("sh");
+    let mut cmd = Command::new(crate::windows_peer::LOCAL_SHELL);
     cmd.args(["-c", &format!("{via} 'sh -s'")]);
     asking(cmd)
 }
@@ -516,6 +536,7 @@ fn classify(code: Option<i32>, out: &str, err: &str) -> Probe {
         let mut p = parse_probe(out);
         p.reach = match p.os.as_str() {
             "Darwin" | "Linux" => Reach::Ready,
+            "Windows" if code == Some(0) && p.hc.is_some() && p.git => Reach::Ready,
             "" => Reach::Unsupported("no sh there".into()),
             os => Reach::Unsupported(os.into()),
         };
@@ -643,6 +664,9 @@ mod tests {
 
     #[test]
     fn a_probe_reads_its_facts() {
+        let win = classify(Some(0), "os=Windows\narch=x86_64\ncpus=8\nhc=hc 1.0\ngit=1\n", "");
+        assert_eq!(win.reach, Reach::Ready);
+        assert!(matches!(classify(Some(1), "os=Windows\n", "").reach, Reach::Unsupported(_)));
         let p = classify(
             Some(0),
             "os=Darwin\narch=arm64\nname=Home-MBP\ncpus=12\nmem=34359738368\nmodel=Apple M2 Max\nid=ABC\nhc=hc 0.1.14\ngit=1\nemail=\n",
@@ -664,7 +688,7 @@ mod tests {
     #[test]
     fn this_machine_answers_the_probe() {
         let p = here();
-        assert_eq!(p.os, if cfg!(target_os = "macos") { "Darwin" } else { "Linux" });
+        assert_eq!(p.os, if cfg!(target_os = "macos") { "Darwin" } else if cfg!(windows) { "Windows" } else { "Linux" });
         assert!(p.cpus > 0 && p.mem_gb > 0.0, "cpus={}, mem_gb={}", p.cpus, p.mem_gb);
         assert!(!p.name.is_empty(), "missing machine name");
         assert!(!p.arch.is_empty(), "missing architecture");
