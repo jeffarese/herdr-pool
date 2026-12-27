@@ -13,6 +13,7 @@ use crate::sharing::{self, Route};
 use crate::ui::{self, Tone};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub fn status(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["json"], &[], false)?;
@@ -469,6 +470,10 @@ pub fn health_of<'m>(ms: &[&'m Machine], cfg: &Config, refresh: bool) -> Vec<(&'
     check_health(ms, cfg, refresh, None, false)
 }
 
+/// How long doctor waits for a machine. A launch gives up much sooner
+/// (readiness::BUDGET), but a slow machine isn't a broken one.
+const DOCTOR: Duration = Duration::from_secs(10);
+
 /// Doctor checks each host's installed agents while its connection is open.
 /// One stalled diagnostic must not use up another computer's login budget.
 fn check_health<'m>(
@@ -522,11 +527,11 @@ fn check_health<'m>(
                             request.tools.insert("python3".into());
                         }
                         if !request.agents.is_empty() || !request.tools.is_empty() {
-                            health.readiness = readiness::fresh(&mut hc, m, &request, &env, limit).ok();
+                            health.readiness = readiness::fresh(&mut hc, m, &request, &env, &limit.capped(readiness::BUDGET)).ok();
                         }
                         if let Some(policy) = roles.policy().filter(|_| hosts_agents) {
                             let ids: Vec<_> = policy.helpers.iter().cloned().collect();
-                            health.routes = Some(sharing::routes(m, &ids, limit));
+                            health.routes = Some(sharing::routes(m, &ids, &limit.capped(readiness::BUDGET)));
                         }
                     }
                     Ok(health)
@@ -614,7 +619,7 @@ first on PATH. Use ls --all to see where a check actually ran."
     let s = ui::spin(format!("Checking {}", plural(wanted.len(), "machine")));
     let local_policy = sharing::snapshot(&mut hc, &world.machines[0])?;
     let shared = local_policy.policy().is_some();
-    let reports = check_health(&reachable, &cfg, a.flag("refresh"), Some(&readiness::deadline()), shared);
+    let reports = check_health(&reachable, &cfg, a.flag("refresh"), Some(&readiness::Deadline::new(Instant::now() + DOCTOR)), shared);
     s.clear();
     let need_skill = wanted.iter().any(|m| m.on.is_none())
         && local_policy.policy().is_none_or(|p| p.agents.contains("claude"));

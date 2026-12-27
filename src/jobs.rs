@@ -78,14 +78,14 @@ pub fn run(argv: &[String]) -> Result<i32> {
         _ => None,
     };
     // A template's words are its task, so it can't take Codex's own flag.
-    let codex = resolved.name() == "codex" && !resolved.template;
+    let codex = matches!(resolved.name(), "codex" | "agp-codex") && !resolved.template;
     let kind = resolved.kind;
     if kind == Kind::Job {
         requirements.include_sdk_command(&resolved.executable);
     }
     // Codex's commands otherwise run in its daemon, outside the terminal hc
-    // watches.
-    if codex && !program.iter().any(|w| w == "--no-daemon") {
+    // watches. AGP adds this itself.
+    if resolved.name() == "codex" && codex && !program.iter().any(|w| w == "--no-daemon") {
         program.insert(1, "--no-daemon".into());
     }
     let on = match (a.flag("here"), a.value("on")) {
@@ -335,7 +335,7 @@ impl Launch<'_> {
         });
         let mut argv = self.program.to_vec();
         if let Some((_, _, dir)) = tree.as_ref().filter(|_| self.codex && cfg.defaults.trust) {
-            let at = 1 + usize::from(argv.get(1).is_some_and(|w| w == "--no-daemon"));
+            let at = codex_options(&argv);
             argv.splice(at..at, crate::trust::codex(dir));
         }
         if let Some(i) = task_at(&argv).filter(|_| self.kind == Kind::Agent && self.footer) {
@@ -528,6 +528,26 @@ fn footer(job: &str, machine: &str, snap: Option<&Snap>, reply: Option<&str>) ->
     s
 }
 
+/// Where Codex's own options start: after `codex --no-daemon`, or after AGP's
+/// options in `agp codex`, which only count in front of them.
+fn codex_options(argv: &[String]) -> usize {
+    if basename(&argv[0]) != "agp" {
+        return 1 + usize::from(argv.get(1).is_some_and(|w| w == "--no-daemon"));
+    }
+    let mut at = 2;
+    while let Some(word) = argv.get(at) {
+        let flag = word.split('=').next().unwrap_or_default();
+        match flag {
+            "--" => return at + 1,
+            _ if AGP_OPTIONS.contains(&flag) => at += if word.contains('=') { 1 } else { 2 },
+            _ => break,
+        }
+    }
+    at.min(argv.len())
+}
+
+const AGP_OPTIONS: [&str; 8] = ["--on-limit", "--max-wait", "--dock", "--policy", "--accounts", "--exclude", "--as", "--max-usage"];
+
 /// Keep a footer out of option values even on an interactive launch that
 /// supplies a model, approval mode or sandbox policy but no initial task.
 fn task_at(program: &[String]) -> Option<usize> {
@@ -540,7 +560,7 @@ fn task_at(program: &[String]) -> Option<usize> {
     while let Some((i, word)) = args.next() {
         match word.as_str() {
             "--" => return args.next_back().map(|(i, _)| i).or(task),
-            "--on-limit" | "--max-wait" | "--dock" | "--policy" | "--accounts" | "--exclude" | "--as" | "--max-usage" if agp => { args.next(); }
+            flag if agp && AGP_OPTIONS.contains(&flag) => { args.next(); }
             "exec" | "e" | "resume" | "review" if codex && task.is_none() => {}
             "--effort" | "--model" | "-m" | "--permission-mode" | "--allowedTools" | "--allowed-tools" | "--disallowedTools"
             | "--disallowed-tools" | "--tools" | "--add-dir" | "--append-system-prompt" | "--system-prompt"
@@ -1573,6 +1593,26 @@ mod tests {
         assert_eq!(task_at(&s(&["claude", "-p", "Fix it", "--model", "opus"])), Some(2));
         assert_eq!(task_at(&s(&["codex", "--no-daemon", "--sandbox", "read-only", "-a", "on-request"])), None);
         assert_eq!(task_at(&s(&["codex", "-p", "settings", "Fix it"])), Some(3));
+    }
+
+    #[test]
+    fn codex_options_follow_agps_own() {
+        for (argv, at) in [
+            (&["codex"][..], 1),
+            (&["codex", "--no-daemon", "Fix it"], 2),
+            (&["/opt/bin/agp", "codex"], 2),
+            (&["agp", "codex", "Fix it"], 2),
+            (&["agp", "codex", "exec", "Fix it"], 2),
+            (&["agp", "codex", "--as", "work", "--on-limit=wait", "-m", "gpt", "Fix it"], 5),
+            (&["agp", "codex", "--as", "work", "--", "Fix it"], 5),
+        ] {
+            let mut argv = s(argv);
+            assert_eq!(codex_options(&argv), at, "{argv:?}");
+            // The task stays the task with the option in.
+            let task = task_at(&argv).map(|i| argv[i].clone());
+            argv.splice(at..at, crate::trust::codex("/trees/a/1"));
+            assert_eq!(task_at(&argv).map(|i| argv[i].clone()), task);
+        }
     }
 
     #[test]

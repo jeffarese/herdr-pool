@@ -221,7 +221,7 @@ says which one. With AGP, the accounts that share `~/.claude` and `~/.codex` the
 the files. Windows hosts don't take part yet.
 
 **Codex's folder trust.** Codex asks too, and a trusted folder's settings can run
-code without a model request. When you `run codex` in a pool tree, herdr-pool passes
+code without a model request. When you `run codex` or `run agp codex` in a pool tree, herdr-pool passes
 that one tree as trusted for that run (`-c 'projects={"<tree>"={trust_level="trusted"}}'`).
 Codex's config doesn't change. `trust = false` turns this off too. An hc template that
 starts Codex can't take the flag, so answer it with `hc attach <address>`.
