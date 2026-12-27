@@ -30,14 +30,16 @@ use std::time::{Duration, Instant};
 
 const HELP: &str = "herdr-pool exec -- <command> [args...]
 
-Run an approved check from a shared agent's pool tree. The check sees
-your current edits and working directory. It uses a compatible helper
-when ready, then the agent host if it has compute capacity. Interactive
-commands and piped input stay in the current shell environment.
+Run an approved check from a shared agent's pool tree with its latest edits
+and current working directory. Ordinary checks such as pytest -q can route
+automatically. Only checks with /dev/null as input can use a helper.
+The pool tries a compatible helper with Python 3 and the project tools,
+then the agent host if it has compute capacity. See herdr-pool ls --all.
 
-Checks return source edits even on failure. Declare exact build files in
-.herdr-pool.shared.toml. If the agent edited the tree in the meantime,
-use herdr-pool results to recover the changes separately.";
+Source changes return to the agent tree even on failure. To keep a command
+on the host or return an ignored build file, see herdr-pool help config.
+If edits conflict, use herdr-pool results to recover the held changes.
+For an unknown outcome, check the terminal before considering a retry.";
 
 #[derive(Debug)]
 pub(crate) enum Failure {

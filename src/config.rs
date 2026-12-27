@@ -198,13 +198,15 @@ pub const HELP: &str = "~/.config/herdr-pool/config.toml (all optional):
 
   [defaults]
   max_agents = 8          agents a machine takes at once
-  max_jobs = 2            commands and test shards at once
+  max_jobs = 2            concurrent commands, checks, installs and test lanes
+  min_free_pct = 10       minimum free memory percentage for shared work
+  max_load_per_core = 1.0 maximum one-minute load per logical CPU for compute
   local = true            this machine is part of the pool
   agents = [\"claude\", \"codex\", ...]   programs that are agents
   tail = 30               lines shown from a failed shard
-  trust = true            Claude Code trusts pool trees of repos you run (false: it asks)
+  trust = true            let Claude Code trust pool trees (false to ask)
 
-  [machine.studio]        an hc machine name; `local` is this one
+  [machine.studio]        an hc machine name (`local` is this one)
   max_agents = 12
   max_jobs = 4
   tags = [\"big\"]          run --needs big / test --needs big
@@ -212,10 +214,17 @@ pub const HELP: &str = "~/.config/herdr-pool/config.toml (all optional):
   disabled = true         only with --on
   root = \"~/.herdr-pool\"  where its trees live
 
-  [repo.\"org/repo\"]       by origin path or folder name; also .herdr-pool.toml in the repo
-  setup = \"npm ci\"        default: from the lockfile (npm, pnpm, yarn, bun); \"\" for none
+  [repo.\"org/repo\"]       by origin path or folder name
+  setup = \"npm ci\"        from the lockfile by default, \"\" to disable
   setup_when = [\"package-lock.json\"]
   test = \"npx vitest run --shard={shard}/{total}\"
+
+The four limits can also be set per machine. Shared work uses the stricter
+of these limits and the computer's own settings in herdr-pool panel.
+Repository defaults for setup, setup_when and test go in .herdr-pool.toml.
+In .herdr-pool.shared.toml use local_commands = [\"make\"] to keep make on
+the agent host or local_only = true for all checks. Declare exact files
+with outputs = [\"dist/index.js\"] to return ignored build products.
 ";
 
 #[cfg(test)]

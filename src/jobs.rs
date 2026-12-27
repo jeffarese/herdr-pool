@@ -24,15 +24,15 @@ use std::time::{Duration, Instant};
 
 pub const RUN_HELP: &str = "herdr-pool run [options] <program|template> [task...]
 
-Starts an agent or command on an eligible machine. Shared runs check
-host logins and limits even with --on. In a git repository, the job gets
-a work tree with a snapshot including uncommitted and untracked files.
-Use `pull` to bring the work back.
-Agents get a footer on their task saying where they are and how to report.
-Shared agents can run ordinary checks on approved helpers automatically.
-Use herdr-pool ls --all to see where they ran.
-Claude Code is told to trust the repository's pool trees on that machine
-first, so it doesn't stop to ask (trust = false in the config: it asks).
+Start an agent or command where there is room. In a Git repo the job gets
+a work tree with your uncommitted and untracked files. Use pull to collect it.
+The task footer tells the agent where it runs and how to report to its parent.
+For Claude Code, trust = false lets you answer the folder prompt via hc attach.
+
+After init --share, use run codex or run claude to find a signed-in host.
+Ordinary checks in its pool tree can use approved helpers automatically.
+See herdr-pool ls --all for locations and addresses. Even --on honors limits,
+roles and login checks. See herdr-pool help sharing for a walkthrough.
 
   --name N         job name (shared jobs default to the agent name or job)
   --on M           this machine (`local` is this one)
@@ -832,7 +832,7 @@ pub fn wait(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["any", "json"], &["timeout", "tail"], false)?;
     if a.flag("help") {
         println!(
-            "herdr-pool wait [job...] [--any] [--timeout S] [--tail N]\n\nWaits until the jobs stop working (agents: their turn ends; commands: they exit).\nNo jobs: every live pool job that is not a test shard. Inside an hc terminal,\n`hc wait --children any` does this for your own children."
+            "herdr-pool wait [job...] [--any] [--timeout S] [--tail N] [--json]\n\nWait for agents to finish a turn or commands to exit. With no names, wait\nfor live pool jobs, excluding test shards and checks under a parent job.\nInside an hc terminal, use `hc wait --children any` for your own children."
         );
         return Ok(0);
     }
@@ -1041,7 +1041,7 @@ pub fn pull(argv: &[String]) -> Result<i32> {
 pub fn diff(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["stat"], &["lines"], false)?;
     if a.flag("help") || a.rest.len() != 1 {
-        println!("herdr-pool diff <job> [--stat] [--lines N]: the job's changes so far, committed or not");
+        println!("herdr-pool diff <job> [--stat] [--lines N]\n\nShow committed and uncommitted changes in the job's work tree.");
         return Ok(if a.flag("help") { 0 } else { 2 });
     }
     let cfg = config::load()?;
@@ -1083,7 +1083,7 @@ fn colour_diff(line: &str) -> String {
 pub fn cat(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &[], &[], false)?;
     if a.flag("help") || a.rest.len() != 2 {
-        println!("herdr-pool cat <job> <path>: a file from the job's work tree (a report it wrote, a build output)");
+        println!("herdr-pool cat <job> <path>\n\nRead a file from the job's work tree. Collect ignored build products\nbefore rm, since pull only collects Git changes.");
         return Ok(if a.flag("help") { 0 } else { 2 });
     }
     let cfg = config::load()?;
@@ -1103,7 +1103,7 @@ pub fn rm(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["force", "purge"], &[], false)?;
     if a.flag("help") || a.rest.is_empty() {
         println!(
-            "herdr-pool rm <job...> [--force] [--purge]\n\nEnds the job and gives its tree back (kept warm for the next job; --purge\ndeletes it). Refuses while the tree has work you haven't pulled, unless --force."
+            "herdr-pool rm <job...> [--force] [--purge]\n\nEnd the job and return its tree for reuse. --purge deletes the tree.\nUnpulled changes are protected unless you discard them with --force."
         );
         return Ok(if a.flag("help") { 0 } else { 2 });
     }
