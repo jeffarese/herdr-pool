@@ -35,7 +35,7 @@ pub struct Defaults {
     pub agents: Vec<String>,
     /// Lines of a failed shard or job to show.
     pub tail: usize,
-    /// Let Claude Code agents start in pool trees without asking whether
+    /// Let Claude Code and Codex start in pool trees without asking whether
     /// you trust the folder (see trust.rs): your repositories, your machines.
     pub trust: bool,
 }
@@ -204,7 +204,7 @@ pub const HELP: &str = "~/.config/herdr-pool/config.toml (all optional):
   local = true            this machine is part of the pool
   agents = [\"claude\", \"codex\", ...]   programs that are agents
   tail = 30               lines shown from a failed shard
-  trust = true            let Claude Code trust pool trees (false to ask)
+  trust = true            Claude Code and Codex trust pool trees (false: ask)
 
   [machine.studio]        an hc machine name (`local` is this one)
   max_agents = 12
