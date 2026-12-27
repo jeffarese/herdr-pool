@@ -52,6 +52,15 @@ pub(crate) fn build(args: &[String]) -> bool {
             .enumerate()
             .any(|(i, a)| a == "--noEmit" && args.get(i + 1).is_none_or(|value| value != "false")),
         "go" if verb == "test" => words().any(|a| a == "-c" || a == "-o" || a.starts_with("-o=")),
+        // Xcode defaults to building even without an explicit action.
+        "xcodebuild" => true,
+        "xcrun" => words().any(|w| w == "xcodebuild"),
+        "gradle" | "gradlew" if words().any(|a| {
+            let task = a.rsplit(':').next().unwrap_or_default();
+            ["assemble", "bundle", "package", "publish", "install", "compile", "build"]
+                .iter()
+                .any(|verb| task.strip_prefix(verb).is_some_and(|s| s.is_empty() || s.starts_with(char::is_uppercase)))
+        }) => true,
         "cmake" => words().any(|a| a == "--build" || a == "--install"),
         "python" | "python3" => args.starts_with(&["-m".into(), "build".into()]),
         "cargo" | "go" | "swift" | "dotnet" | "npm" | "pnpm" | "bun" | "yarn" | "npx" | "vite" | "next" | "gradle"

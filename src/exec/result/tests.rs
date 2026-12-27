@@ -11,6 +11,10 @@ fn producers_need_declared_outputs() {
         "npm run build:bundle",
         "yarn build",
         "./gradlew assemble",
+        "./gradlew :app:assembleDebug",
+        "gradle bundleRelease",
+        "xcodebuild -scheme Sample",
+        "xcrun --sdk iphoneos xcodebuild archive",
         "tsc",
         "tsc --noEmit false",
         "pnpm -r build",
@@ -18,7 +22,7 @@ fn producers_need_declared_outputs() {
     ] {
         assert!(build(&argv.split(' ').map(String::from).collect::<Vec<_>>()), "{argv}");
     }
-    for argv in ["npm test", "cargo test -- build", "go test ./...", "make check", "pnpm lint", "tsc --noEmit"] {
+    for argv in ["npm test", "cargo test -- build", "go test ./...", "make check", "pnpm lint", "tsc --noEmit", "./gradlew :app:testDebugUnitTest"] {
         assert!(!build(&argv.split(' ').map(String::from).collect::<Vec<_>>()), "{argv}");
     }
 }
