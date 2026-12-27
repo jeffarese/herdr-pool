@@ -2,16 +2,30 @@
 
 ## Verification status
 
-| CLI | Version in an empty home on macOS | Agent shell and normal permissions | Only login | Automatic handoff |
-| --- | --- | --- | --- | --- |
-| Codex CLI | 0.180.0 | Unobserved | Unknown | **Unverified** |
-| Claude Code | 2.1.358 | Unobserved | Unknown | **Unverified** |
+A signed-in, unpinned `run --raw` on macOS handed off an ordinary
+`make test` to an account-free helper on a second Mac. Each trial used
+private hc 0.1.23 sessions and a synthetic Git repository.
 
-There was no authorized signed-in test environment for either CLI. The
-[scratch probe](handoff-probe.md) found that macOS denied hc server startup
-before it created a socket. No account data was accessed. The versions
-above and hc 0.1.23 came from `--version`. Neither agent's approval prompts,
-tool deadline, shell startup, helper execution or parent reply were observed.
+| Agent on the submitting Mac | Permission setup | Separate helper |
+| --- | --- | --- |
+| Codex CLI 0.180.0 | Workspace-write with on-request approval and auto-review | One execution, exit 0 |
+| Claude Code 2.1.358 | Bash limited to `make test`, no MCP | One execution, exit 0 |
+
+The helper checked an uncommitted edit and wrote a receipt. Each agent
+received the helper marker and one receipt. After `pull`, the receipt was
+on the job branch and the submitting checkout retained its original edits.
+With the helper over its normal load limit, each check ran once on the
+agent host instead. For the remote trial only, the disposable helper
+allowed one lightweight job at higher load. Both sessions were removed.
+
+Socket access matters. An earlier sandboxed Codex attempt without command
+approval timed out contacting hc before Make ran. See the [original scratch
+probe](handoff-probe.md) for a separate startup restriction.
+
+The interactive trial below is still open. The signed-in checks covered a
+successful command with the login on the submitting Mac. They did not test
+a remote agent host, an interactive failure and retry, delivery to a parent
+terminal, or Linux and WSL.
 
 In an account-free rehearsal with simulated hc, real Make and Git exercised
 the [trial project](../tests/live_handoff/). Each stand-in ran once on the

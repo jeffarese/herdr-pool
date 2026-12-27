@@ -32,9 +32,9 @@ parent report and a pull, then cleans up. For both stand-ins, the pause
 editor and shell profiles, run `cargo test --locked --test journey`.
 For result recovery, run `cargo test --locked --test exec recover_interrupted_artifact_transfer`.
 
-**Signed-in Codex and Claude Code both remain unverified.** These demos
-cannot confirm either agent's usual approvals or shell environment.
-See the [verification record for each CLI](../live-handoff.md#verification-status).
+These demos use stand-ins. See the [signed-in trials](../live-handoff.md#verification-status)
+for the permissions used by Codex and Claude Code on two Macs and the
+remaining interactive checks.
 
 ## Native placement video
 

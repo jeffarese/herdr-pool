@@ -21,9 +21,9 @@ private sessions and removes the fixture on exit.
 
 On macOS arm64, Codex CLI 0.180.0, Claude Code 2.1.358 and hc 0.1.23
 answered `--version` with empty homes. Account access was unavailable.
-**Automatic handoff is unverified for both agents.** The following measurements
-come from real shells and Git in the development sandbox, with a stand-in check
-and no agent session.
+The following measurements used real shells and Git with a stand-in check
+and no agent session. See the [later signed-in trials](live-handoff.md#verification-status)
+for automatic handoff between two Macs.
 
 | Shell (each of sh, bash, zsh) | Unique check | First Git on PATH | hc on PATH | External Git metadata | Execution |
 | --- | --- | --- | --- | --- | --- |
@@ -38,9 +38,8 @@ but inside writable temporary storage. A restricted agent may have only read
 access to its real mirror.
 
 The scratch hc core reported `Operation not permitted` during startup. No
-socket appeared and cleanup found no running core. Terminal execution,
-access from the agent to a running core and execution on a helper remain
-unverified. A startup failure tells us nothing about an individual command's
+socket appeared and cleanup found no running core. This probe stopped
+before terminal execution. A startup failure tells us nothing about an individual command's
 permission or whether a request reached a running core.
 
 ## Reproduce without accounts
