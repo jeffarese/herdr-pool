@@ -55,6 +55,9 @@ def rpc(method, args):
         assert labels[pool.HOST] == source + "-id" and labels[pool.JOB] == "check-" + labels[pool.OP]
         with pool.state() as s:
             fault = s.pop("fault", None)
+        if fault == "late_deny":
+            time.sleep(2.8)  # longer than the ordinary admission and reporting clocks
+            raise pool.Refused("permission_denied")
         if fault == "deny":
             raise pool.Refused("permission_denied")
         params = dict(args, on="mini")
@@ -71,9 +74,12 @@ def rpc(method, args):
         argv = args["argv"]
         if '"$hp_python" -I -S -c "$@"' in argv[2] and argv[5] == "stage":
             with pool.state() as s:
+                slow = s.pop("slow_stage", False)
                 if s.pop("edit_in_transfer", False):
                     agent, = [r for r in s["runs"] if r["labels"][pool.KIND] == "agent"]
                     (Path(agent["cwd"]) / "src.txt").write_text("newer snapshot\n")
+            if slow:
+                time.sleep(2.8)
         if '"$hp_python" -I -S -c "$@"' in argv[2] and argv[5] == "read":
             with pool.state() as s:
                 s["reads"] = s.get("reads", 0) + 1
@@ -719,6 +725,23 @@ def collection(host):
     print("ok  compute freed on exit, separate tree during collection, failing work returned, gc preserves exit evidence")
 
 
+def late(host):
+    launch(host, "--no-setup")
+    with pool.state() as s:
+        s.update(edit_in_transfer=True, slow_stage=True)
+    command = 'echo once >> "$HOME/starts"; cat src.txt'
+    assert finish(start(host, "sh", "-ec", command)) == (b"newer snapshot\n", b"")
+    assert entries(host)[-1]["reason"] == "snapshot_changed" and not checks()
+    idle(host)
+    with pool.state() as s:
+        s["fault"] = "late_deny"
+    out, err = finish(start(host, "sh", "-ec", command), 1)
+    assert not out and b"permission denied" in err
+    assert entries(host)[-1]["state"] == "never_started" and entries(host)[-1]["reason"] == "denied"
+    assert (pool.root / "studio/starts").read_text() == "once\n" and not checks()
+    idle(host)
+
+
 def revalidation(host):
     launch(host, "--no-setup")
     with pool.state() as s:
@@ -743,7 +766,7 @@ def fixture(binary, scenario):
     with prepare.cluster(binary, Controller) as host:
         setup(host)
         try:
-            scenarios = (streams, concurrent, deadline, reporting, local_owner, cancel, faults, installer, aged, revalidation,
+            scenarios = (streams, concurrent, deadline, reporting, local_owner, cancel, faults, installer, aged, late, revalidation,
                          native, long_run, watchdog, watchdog_real, disconnect, collection, fidelity)
             case = scenario if callable(scenario) else next(case for case in scenarios if case.__name__ == scenario)
             case(host)

@@ -23,12 +23,12 @@ fn outcome(status: ExitStatus) -> Outcome {
 }
 
 impl Call<'_> {
-    pub(super) fn local(&self, mut permit: Permit, why: Reason, project: &Project) -> std::result::Result<Outcome, Failure> {
+    pub(super) fn local(&self, mut permit: Permit, why: Reason, project: &Project, limit: &Deadline) -> std::result::Result<Outcome, Failure> {
         if let Err(reason) = self.revalidate(project) {
             release(&mut permit, self.host);
             return Err(self.stopped(reason));
         }
-        let left = self.budget.admission.remaining();
+        let left = limit.remaining();
         if left.is_zero() {
             release(&mut permit, self.host);
             return Err(self.stopped(Reason::TimedOut));
