@@ -223,8 +223,12 @@ pub fn safe_origin(url: &str) -> bool {
 
 /// A local hardlinked mirror records the caller's absolute path.
 pub fn display_origin(url: &str) -> bool {
-    safe_origin(url) || (url.starts_with('/') && !url.contains(['@', '?', '#', '%', ':'])
-        && !url.chars().any(char::is_control) && !crate::transfer::sensitive(url))
+    let local = match url.as_bytes() {
+        [drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => &url[2..],
+        _ => url,
+    };
+    safe_origin(url) || (local.starts_with('/') && !local.contains(['@', '?', '#', '%', ':', '\\'])
+        && !local.chars().any(char::is_control) && !crate::transfer::sensitive(url))
 }
 
 /// `git@github.com:Acme/web.git`, `https://github.com/Acme/web` ->
@@ -295,6 +299,8 @@ mod tests {
         ] {
             assert!(!safe_origin(url) && !display_origin(url), "{url}");
         }
+        assert!(!safe_origin("C:/dev/project") && display_origin("C:/dev/project"));
+        assert!(!display_origin("C:/dev/secret/project") && !display_origin("C:/dev/project:stream"));
         assert!(!safe_origin("/tmp/local") && display_origin("/tmp/local"));
         let name = origin_path("https://me:opaque@host/org/repo.git?auth=SYNTHETIC_SECRET");
         assert_eq!(name.as_deref(), Some("org/repo"));
@@ -309,7 +315,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let sh = |cwd: &Path, script: &str| {
-            let ok = Command::new("sh")
+            let ok = Command::new(crate::windows_peer::LOCAL_SHELL)
                 .args(["-c", script])
                 .current_dir(cwd)
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
