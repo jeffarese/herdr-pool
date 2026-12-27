@@ -146,16 +146,15 @@ def in_use(lock):
             return False
         # The others name their owner and survive a crash or a reboot.
         pid = int(lock.read_text().strip("\0 \n"))
-        if pid <= 0:
-            return True
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except (OSError, ValueError, OverflowError):
+    except (OSError, ValueError):
         return True
-    # That PID may belong to something else by now.
-    name = command("ps", "-o", "comm=", "-p", str(pid))
-    return not name or re.search("qemu|emulator", name) is not None
+    # That PID may belong to something else by now. Look it up in the full
+    # list: on Linux a signal or ps -p can't tell a reused thread ID apart.
+    rows = command("ps", "-A", "-o", "pid=,comm=")
+    if pid <= 0 or not rows:
+        return True
+    owner = re.search(rf"(?m)^\s*{pid}\s+(.*)$", rows)
+    return bool(owner and re.search("qemu|emulator", owner[1]))
 
 
 def android():
