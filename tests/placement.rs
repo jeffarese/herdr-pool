@@ -33,3 +33,8 @@ fn competing_processes_and_cancellation() {
 fn agents_and_stalled_peer() {
     exercise("compatibility");
 }
+
+#[test]
+fn verified_device_placement_and_rechecks() {
+    exercise("capabilities");
+}

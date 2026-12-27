@@ -134,3 +134,34 @@ with TemporaryDirectory() as tmp:
         ))
         .is_ok());
 }
+
+#[test]
+fn jobs_bind_only_the_reserved_device_and_setup_hashes_the_sdk() {
+    let mut inv = Inventory::default();
+    let req = requirements("ios-simulator=27.3");
+    inv.features
+        .insert("ios-simulator".into(), ["27.3".into()].into());
+    inv.features.insert("xcode".into(), ["27.3".into()].into());
+    inv.env
+        .insert("DEVELOPER_DIR".into(), "/Xcode's Beta".into());
+    for id in ["one", "two"] {
+        inv.devices.push(Device {
+            kind: "ios-simulator".into(),
+            version: "27.3".into(),
+            id: id.into(),
+            key: id.into(),
+        });
+    }
+    let held = ["two".into()].into();
+    let b = inv.bind(&req, &held).unwrap();
+    let mut launch = json!({"env":{"PATH":"/usr/bin"}});
+    b.export(&mut launch).unwrap();
+    assert_eq!(launch["env"]["HERDR_POOL_IOS_UDID"], "two");
+    assert_eq!(launch["env"]["DEVELOPER_DIR"], "/Xcode's Beta");
+    let setup = b.setup("true");
+    assert!(!setup.contains("two"));
+    inv.features.insert("xcode".into(), ["27.4".into()].into());
+    assert_ne!(inv.bind(&req, &held).unwrap().setup("true"), setup);
+    inv.devices.pop();
+    assert!(inv.bind(&req, &held).is_err());
+}

@@ -34,6 +34,7 @@ exits 1 if any failed.
   --each           the whole command once on every machine (an OS matrix)
   --on M,N         only these machines
   --needs T        only machines tagged T (repeatable)
+  --require F      require a verified capability for every lane
   --timeout S      end a shard after S seconds
   --tail N         lines shown from a failed shard (default 30)
   --clean          snapshot HEAD only
@@ -43,11 +44,12 @@ exits 1 if any failed.
 
 pub fn test(argv: &[String]) -> Result<i32> {
     let flags = ["each", "clean", "fresh", "no-setup", "json"];
-    let a = args::parse(argv, &flags, &["shards", "on", "needs", "timeout", "tail"], true)?;
+    let a = args::parse(argv, &flags, &["shards", "on", "needs", "timeout", "tail", "require"], true)?;
     if a.flag("help") {
         println!("{HELP}");
         return Ok(0);
     }
+    let requirements = crate::capabilities::Requirements::from_args(&a)?;
     let repo = Repo::find(&std::env::current_dir()?).ok_or("run test inside a repository: shards run on a snapshot of it")?;
     signal::install(); // from here, Ctrl-C ends what this run started instead of orphaning it
     let cfg = config::load()?;
@@ -69,6 +71,7 @@ pub fn test(argv: &[String]) -> Result<i32> {
     let tail = a.num::<usize>("tail")?.unwrap_or(cfg.defaults.tail);
     let source = Source { repo: Some(&repo), fresh: a.flag("fresh"), setup: !a.flag("no-setup") };
     let mut planner = Planner::new(&cfg, None, &on, &needs, source, None);
+    planner.requirements = requirements;
     let mut lanes = planner.select(&world, count, each, false)?;
     let total = count.unwrap_or(lanes.len()).max(1);
     let command = match each {
