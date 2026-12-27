@@ -220,7 +220,7 @@ impl Task {
         let limit = if all { usize::MAX } else { self.activity.iter().filter(|a| !a.entry.state.complete()).count().max(3) };
         let mut lines: Vec<_> = self.activity.iter().take(limit).map(Activity::describe).collect();
         if !all && self.activity.len() > limit {
-            lines.push(ui::dim(format!("{} earlier · herdr-pool ls --all", self.activity.len() - limit)));
+            lines.push(ui::dim(format!("{} earlier · hp ls --all", self.activity.len() - limit)));
         }
         if self.activity_known == Some(false) {
             lines.push(ui::warn("Local activity unknown"));

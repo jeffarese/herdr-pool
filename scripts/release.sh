@@ -56,6 +56,8 @@ gh release view "$tag" -R "$repo" >/dev/null 2>&1 ||
 brew tap jeffarese/tap >/dev/null
 brew trust --formula "$formula" >/dev/null
 git -C "$(brew --repository jeffarese/tap)" pull -q --ff-only
+grep -q '"hp"' "$(brew --repository jeffarese/tap)/Formula/herdr-pool.rb" ||
+  die "the formula doesn't install hp; add: bin.install_symlink \"herdr-pool\" => \"hp\""
 HOMEBREW_GITHUB_API_TOKEN=${HOMEBREW_GITHUB_API_TOKEN:-$(gh auth token)}
 export HOMEBREW_GITHUB_API_TOKEN
 brew bump-formula-pr --no-browse --no-fork --strict \

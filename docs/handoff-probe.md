@@ -79,7 +79,7 @@ to the host's resolved PATH only for the agent's hc terminal. Keep the existing
 agent argv, template delivery and approval UI. Check actual precedence in
 the target shell, including login startup. Job-only Bash and zsh startup
 files handle ordinary PATH additions. A shadowed wrapper leaves the native
-command in control. Use `herdr-pool doctor --checks` in the agent's shell.
+command in control. Use `hp doctor --checks` in the agent's shell.
 
 1. Require setup consent for the specific trusted helpers, command forms,
    code, edits and outputs that can travel. A repository can narrow the

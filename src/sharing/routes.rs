@@ -74,9 +74,9 @@ impl Route {
             Self::NeedsLogin => format!("on {host} use hc machine ls to find {helper}'s name there, then hc machine login <name>"),
             Self::Offline => format!("on {host} check hc machine ls and reconnect {helper}"),
             Self::Version => format!("compare hc --version on {host} and {helper}, then update the older hc with doctor --fix"),
-            Self::MissingGit => format!("install git on {helper} and run herdr-pool refresh --on {helper}"),
+            Self::MissingGit => format!("install git on {helper} and run hp refresh --on {helper}"),
             Self::Unknown => format!("on {host} check hc machine ls and access to {helper}, then retry"),
-            Self::NotLending => format!("include --helper {helper} when you run herdr-pool init --share"),
+            Self::NotLending => format!("include --helper {helper} when you run hp init --share"),
             Self::Paused => format!("resume {helper} to accept new work"),
             Self::Direct => String::new(),
         }

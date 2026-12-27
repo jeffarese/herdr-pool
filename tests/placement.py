@@ -718,7 +718,7 @@ def races():
     full = cli("run", "--wait-slot=1", "--name", "lint", "cargo", "clippy", expected=1)
     assert 0.9 < time.monotonic() - began < 1.5
     assert "timed out" in full and all(name + "  job limit" in full for name in ("studio", "mini")), full
-    assert "connection" not in full and "herdr-pool ls" in full and len(snapshot()["runs"]) == 2, full
+    assert "connection" not in full and "hp ls" in full and len(snapshot()["runs"]) == 2, full
     cli("rm", "busy")
     cli("rm", "build")
     before_lane = len(snapshot()["runs"])

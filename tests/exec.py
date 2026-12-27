@@ -335,7 +335,7 @@ def concurrent(host):
     out, err = finish(children[0], 1)
     op = held[files[0]]["operation"]
     assert out == b"0\n" and b"check passed" in err and b"kept on workhorse" in err
-    assert ("herdr-pool results " + op).encode() in err, err
+    assert ("hp results " + op).encode() in err, err
     assert sum(r["reason"] == "result_pending" for r in entries(host)) == 1
     assert all(r["outcome"] == {"exit": 0} for r in entries(host))
     idle(host, 1)

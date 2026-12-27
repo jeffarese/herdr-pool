@@ -37,25 +37,25 @@ Sign in on the agent host only. Use the same herdr-pool build there and on
 the laptop. The host needs a direct hc link to each helper. Match OS, CPU
 architecture and project tools. Helpers need Git and Python 3 for checks.
 
-  herdr-pool init --share      # choose local or studio as host, mini as helper
-  herdr-pool doctor --refresh  # check sign-in and direct connections
-  herdr-pool run --name parser codex \"Check the parser\"
-  herdr-pool panel             # see where checks run, e to pause or edit
-  herdr-pool ls --all          # find the agent address for hc attach
-  herdr-pool wait parser --tail 20
-  herdr-pool diff parser --stat
-  herdr-pool pull parser       # collect branch pool/parser on the laptop
-  herdr-pool rm parser         # release the tree after collecting the work
+  hp init --share      # choose local or studio as host, mini as helper
+  hp doctor --refresh  # check sign-in and direct connections
+  hp run --name parser codex \"Check the parser\"
+  hp panel             # see where checks run, e to pause or edit
+  hp ls --all          # find the agent address for hc attach
+  hp wait parser --tail 20
+  hp diff parser --stat
+  hp pull parser       # collect branch pool/parser on the laptop
+  hp rm parser         # release the tree after collecting the work
 
 In the agent tree, an approved check like pytest -q can use mini automatically.
-Check the shell's PATH with herdr-pool doctor --checks. See help config to
-keep checks local. Use herdr-pool results for changes held on a helper.
+Check the shell's PATH with hp doctor --checks. See help config to
+keep checks local. Use hp results for changes held on a helper.
 For scripts see init --help and panel --json. To restore native launches,
-use herdr-pool init --unshare. Existing copies and hc links remain.";
+use hp init --unshare. Existing copies and hc links remain.";
 
-pub(crate) const HELP: &str = "herdr-pool init --share [--host MACHINE=AGENTS ...] [--helper MACHINE ...]
-                        [--require TOOL ...] [--yes]
-herdr-pool init --unshare [--on MACHINE,...] [--yes]
+pub(crate) const HELP: &str = "hp init --share [--host MACHINE=AGENTS ...] [--helper MACHINE ...]
+                [--require TOOL ...] [--yes]
+hp init --unshare [--on MACHINE,...] [--yes]
 
 Use existing hc connections. Run init --share at a terminal to pick hosts
 and trusted helpers. To script the same setup, name them explicitly.
@@ -75,9 +75,9 @@ Helpers without working Python 3 can run commands and test lanes only.
 Use --require python3 to stop setup if a helper cannot take agent checks.
 
 Choose the line matching your login. The host needs a direct hc link to mini.
-  herdr-pool init --share --host local=codex --helper mini --yes
-  herdr-pool init --share --host studio=codex --helper mini --yes
-See herdr-pool help sharing for requirements and a first run.";
+  hp init --share --host local=codex --helper mini --yes
+  hp init --share --host studio=codex --helper mini --yes
+See hp help sharing for requirements and a first run.";
 
 pub(crate) fn snapshot(hc: &mut impl Documents, m: &Machine) -> Result<Snapshot> {
     Snapshot::read(hc, m).map_err(|e| {
@@ -167,7 +167,7 @@ fn guided(hc: &mut Hc, world: &World, cfg: &Config) -> Result<Selection> {
         let m = &world.machines[i];
         let Some(report) = reports.get(&m.id) else { continue };
         if report.failure.is_some() {
-            ui::step(Tone::Warn, &format!("Couldn't check {}", m.name), &["herdr-pool doctor --refresh".into()]);
+            ui::step(Tone::Warn, &format!("Couldn't check {}", m.name), &["hp doctor --refresh".into()]);
             continue;
         }
         for program in &request.agents {
@@ -230,7 +230,7 @@ pub(crate) fn prerequisites(m: &Machine, mut request: Request, helper: bool, cal
         };
         fail!("{} has a different hc version. {fix} and retry", m.name);
     }
-    let check = || Error::new(format!("couldn't check {}. Run herdr-pool doctor --refresh --on {}", m.name, m.name));
+    let check = || Error::new(format!("couldn't check {}. Run hp doctor --refresh --on {}", m.name, m.name));
     let mut hc = Hc::connect_until(limit).map_err(|_| check())?;
     // Implicit checks can be unavailable on a commands-only helper. An
     // explicit --require python3 is a prerequisite for the whole plan.
@@ -259,7 +259,7 @@ pub(crate) fn prerequisites(m: &Machine, mut request: Request, helper: bool, cal
         let state = report.agent(program);
         let name = readiness::basename(program);
         if state == AgentState::Missing {
-            fail!("{name} is missing on {}. Install {name} on its login PATH, then run herdr-pool doctor --refresh", m.name);
+            fail!("{name} is missing on {}. Install {name} on its login PATH, then run hp doctor --refresh", m.name);
         }
         if !usable(program, state) {
             fail!("{name} on {} is {}. {}", m.name, state.label(), login_fix(name));
@@ -391,7 +391,7 @@ pub(crate) fn configure(hc: &mut Hc, world: &World, cfg: &Config, args: Option<&
         let m = change.machine;
         let templates = templates.get_or_insert_with(fleet::local_templates);
         let message = fleet::prepare_for(hc, &world.machines[0], m, templates, change.after.as_ref())
-            .map_err(|_| Error::new(format!("participation saved. Retry templates with herdr-pool refresh --on {}", m.name)))?;
+            .map_err(|_| Error::new(format!("participation saved. Retry templates with hp refresh --on {}", m.name)))?;
         ui::done(&format!("{} · {message}", m.name));
     }
     Ok(())

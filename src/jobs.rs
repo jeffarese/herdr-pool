@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-pub const RUN_HELP: &str = "herdr-pool run [options] <program|template> [task...]
+pub const RUN_HELP: &str = "hp run [options] <program|template> [task...]
 
 Start an agent or command where there is room. In a Git repo the job gets
 a work tree with your uncommitted and untracked files. Use pull to collect it.
@@ -33,8 +33,8 @@ folder prompt via hc attach.
 
 After init --share, use run codex or run claude to find a signed-in host.
 Ordinary checks in its pool tree can use approved helpers automatically.
-See herdr-pool ls --all for locations and addresses. Even --on honors limits,
-roles and login checks. See herdr-pool help sharing for a walkthrough.
+See hp ls --all for locations and addresses. Even --on honors limits,
+roles and login checks. See hp help sharing for a walkthrough.
 
   --name N         job name (shared jobs default to the agent name or job)
   --on M           this machine (`local` is this one)
@@ -341,7 +341,7 @@ impl Launch<'_> {
         if let Some(i) = task_at(&argv).filter(|_| self.kind == Kind::Agent && self.footer) {
             argv[i] += &footer(self.job, &m.name, self.snap.filter(|_| tree.is_some()), reply.as_deref());
             if wrapped.is_some() {
-                argv[i] += " Run checks normally. Supported checks use herdr-pool exec under your usual permissions. Check shell lookup with herdr-pool doctor --checks.";
+                argv[i] += " Run checks normally. Supported checks use hp exec under your usual permissions. Check shell lookup with hp doctor --checks.";
             }
         }
         let mut params = json!({
@@ -496,9 +496,9 @@ impl Started {
             rows.push(("task", ui::warn(format!("not sent ({why}): answer it with hc attach {}, then send the task", self.address))));
         }
         rows.push(("watch", ui::accent(format!("hc attach {}", self.address))));
-        rows.push(("wait", ui::accent(format!("herdr-pool wait {}", self.job))));
+        rows.push(("wait", ui::accent(format!("hp wait {}", self.job))));
         if self.base.is_some() && kind == Kind::Agent {
-            rows.push(("bring", ui::accent(format!("herdr-pool pull {}", self.job))));
+            rows.push(("bring", ui::accent(format!("hp pull {}", self.job))));
         }
         for (k, v) in rows {
             println!("  {}  {v}", ui::dim(format!("{k:<7}")));
@@ -623,7 +623,7 @@ impl JobRef {
     pub fn tree(&self) -> Result<&TreeRef> {
         match (&self.tree, self.gave_back) {
             (Some(tree), _) => Ok(tree),
-            (None, true) => Err(Error::new(format!("{} gave its work tree back already (herdr-pool rm or gc)", self.job))),
+            (None, true) => Err(Error::new(format!("{} gave its work tree back already (hp rm or gc)", self.job))),
             (None, false) => Err(Error::new(format!("{} ran without a work tree", self.job))),
         }
     }
@@ -679,7 +679,7 @@ pub fn find(hc: &mut Hc, world: &World, name: &str) -> Result<JobRef> {
             }
         }
     }
-    Err(Error::new(format!("no job {name:?} (herdr-pool ls lists them)")))
+    Err(Error::new(format!("no job {name:?} (hp ls lists them)")))
 }
 
 fn nested_lease(lease: &Lease) -> bool {
@@ -689,7 +689,7 @@ fn nested_lease(lease: &Lease) -> bool {
 pub fn ls(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["all", "json"], &[], false)?;
     if a.flag("help") {
-        println!("herdr-pool ls [--all] [--json]\n\nList agents with their checks, commands and test lanes. Include finished jobs\nand earlier activity with --all.");
+        println!("hp ls [--all] [--json]\n\nList agents with their checks, commands and test lanes. Include finished jobs\nand earlier activity with --all.");
         return Ok(0);
     }
     let cfg = config::load()?;
@@ -810,7 +810,7 @@ fn ls_pretty(json_rows: &[Value], rows: &[Vec<String>], all: bool, view: &activi
     if json_rows.is_empty() {
         let more = if all { String::new() } else { ui::dim(" (--all shows finished ones)") };
         println!("{} No pool jobs running{more}", ui::dim(ui::g().ring));
-        println!("  {} {}", ui::accent(ui::g().arrow), ui::dim("herdr-pool run claude \"<task>\""));
+        println!("  {} {}", ui::accent(ui::g().arrow), ui::dim("hp run claude \"<task>\""));
         return;
     }
     let mut t = ui::Table { flex: Some(6), ..ui::Table::default() };
@@ -845,7 +845,7 @@ fn ls_pretty(json_rows: &[Value], rows: &[Vec<String>], all: bool, view: &activi
     }
     let live = json_rows.iter().filter(|j| j["live"] == true && j["stale"] != true).count();
     let sep = ui::g().sep;
-    let hint = format!("{} live {sep} hc attach <address> {sep} herdr-pool pull <job>", out::plural(live, "job"));
+    let hint = format!("{} live {sep} hc attach <address> {sep} hp pull <job>", out::plural(live, "job"));
     for line in ui::wrap(&hint, ui::columns().saturating_sub(3)) {
         println!("  {}", ui::dim(line));
     }
@@ -880,7 +880,7 @@ pub fn wait(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["any", "json"], &["timeout", "tail"], false)?;
     if a.flag("help") {
         println!(
-            "herdr-pool wait [job...] [--any] [--timeout S] [--tail N] [--json]\n\nWait for agents to finish a turn or commands to exit. With no names, wait\nfor live pool jobs, excluding test shards and checks under a parent job.\nInside an hc terminal, use `hc wait --children any` for your own children."
+            "hp wait [job...] [--any] [--timeout S] [--tail N] [--json]\n\nWait for agents to finish a turn or commands to exit. With no names, wait\nfor live pool jobs, excluding test shards and checks under a parent job.\nInside an hc terminal, use `hc wait --children any` for your own children."
         );
         return Ok(0);
     }
@@ -1029,7 +1029,7 @@ pub fn pull(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["apply", "force"], &["branch"], false)?;
     if a.flag("help") || a.rest.len() != 1 {
         println!(
-            "herdr-pool pull <job> [--apply] [--branch NAME] [--force]\n\nBrings the job's work (commits and uncommitted changes) back as branch\npool/<job>. --apply also applies it to your work tree. --force moves an\nexisting branch that has diverged."
+            "hp pull <job> [--apply] [--branch NAME] [--force]\n\nBrings the job's work (commits and uncommitted changes) back as branch\npool/<job>. --apply also applies it to your work tree. --force moves an\nexisting branch that has diverged."
         );
         return Ok(if a.flag("help") { 0 } else { 2 });
     }
@@ -1068,7 +1068,7 @@ pub fn pull(argv: &[String]) -> Result<i32> {
         println!("{branch}  {summary}  (from {}, base {})", m.name, out::short(&base));
         match a.flag("apply") {
             true => println!("{}", repo.apply(&base, &res)?),
-            false => println!("next: git diff {}..{branch}  ·  herdr-pool pull {} --apply", out::short(&base), j.job),
+            false => println!("next: git diff {}..{branch}  ·  hp pull {} --apply", out::short(&base), j.job),
         }
         return Ok(0);
     }
@@ -1078,10 +1078,10 @@ pub fn pull(argv: &[String]) -> Result<i32> {
     if a.flag("apply") {
         let applied = repo.apply(&base, &res)?;
         println!("{} {applied}", ui::good(g.ok));
-        println!("  {} {}  {}", ui::accent(g.arrow), ui::accent("git diff"), ui::dim(format!("then herdr-pool rm {}", j.job)));
+        println!("  {} {}  {}", ui::accent(g.arrow), ui::accent("git diff"), ui::dim(format!("then hp rm {}", j.job)));
     } else {
         println!("  {} {}", ui::accent(g.arrow), ui::accent(format!("git diff {}..{branch}", out::short(&base))));
-        println!("  {} {}  {}", ui::accent(g.arrow), ui::accent(format!("herdr-pool pull {} --apply", j.job)), ui::dim("into your work tree"));
+        println!("  {} {}  {}", ui::accent(g.arrow), ui::accent(format!("hp pull {} --apply", j.job)), ui::dim("into your work tree"));
     }
     Ok(0)
 }
@@ -1089,7 +1089,7 @@ pub fn pull(argv: &[String]) -> Result<i32> {
 pub fn diff(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["stat"], &["lines"], false)?;
     if a.flag("help") || a.rest.len() != 1 {
-        println!("herdr-pool diff <job> [--stat] [--lines N]\n\nShow committed and uncommitted changes in the job's work tree.");
+        println!("hp diff <job> [--stat] [--lines N]\n\nShow committed and uncommitted changes in the job's work tree.");
         return Ok(if a.flag("help") { 0 } else { 2 });
     }
     let cfg = config::load()?;
@@ -1112,7 +1112,7 @@ pub fn diff(argv: &[String]) -> Result<i32> {
             false => println!("{shown}"),
         }
         if cut {
-            println!("[the diff goes on past 8 MB; herdr-pool pull {} brings all of it]", j.job);
+            println!("[the diff goes on past 8 MB; hp pull {} brings all of it]", j.job);
         }
     }
     Ok(0)
@@ -1131,7 +1131,7 @@ fn colour_diff(line: &str) -> String {
 pub fn cat(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &[], &[], false)?;
     if a.flag("help") || a.rest.len() != 2 {
-        println!("herdr-pool cat <job> <path>\n\nRead a file from the job's work tree. Collect ignored build products\nbefore rm, since pull only collects Git changes.");
+        println!("hp cat <job> <path>\n\nRead a file from the job's work tree. Collect ignored build products\nbefore rm, since pull only collects Git changes.");
         return Ok(if a.flag("help") { 0 } else { 2 });
     }
     let cfg = config::load()?;
@@ -1151,7 +1151,7 @@ pub fn rm(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["force", "purge"], &[], false)?;
     if a.flag("help") || a.rest.is_empty() {
         println!(
-            "herdr-pool rm <job...> [--force] [--purge]\n\nEnd the job and return its tree for reuse. --purge deletes the tree.\nUnpulled changes are protected unless you discard them with --force."
+            "hp rm <job...> [--force] [--purge]\n\nEnd the job and return its tree for reuse. --purge deletes the tree.\nUnpulled changes are protected unless you discard them with --force."
         );
         return Ok(if a.flag("help") { 0 } else { 2 });
     }
@@ -1200,7 +1200,7 @@ fn remove(hc: &mut Hc, world: &World, here: Option<&Repo>, name: &str, force: bo
     if let Some(op) = tree.lease.operation.as_deref() {
         let owns_terminal = terminals.iter().any(|t| pool::label(t, pool::OPERATION) == Some(op));
         if !owns_terminal && protected(hc, m, &tree.lease)? {
-            fail!("{} may still be starting or installing dependencies. Check herdr-pool ls before removing it", j.job);
+            fail!("{} may still be starting or installing dependencies. Check hp ls before removing it", j.job);
         }
     }
     let env = pool::env_for(hc, m);
@@ -1208,7 +1208,7 @@ fn remove(hc: &mut Hc, world: &World, here: Option<&Repo>, name: &str, force: bo
         let state = sync::bring_back(hc, m, None, &tree.key, tree.slot, &j.job, &tree.base, "", false, &env)?;
         if let Outcome::Changed(res) = state {
             if tree.lease.pulled.as_deref() != Some(res.as_str()) {
-                fail!("{} has work you haven't pulled: herdr-pool pull {} (or rm --force to drop it)", j.job, j.job);
+                fail!("{} has work you haven't pulled: hp pull {} (or rm --force to drop it)", j.job, j.job);
             }
         }
     }
@@ -1216,7 +1216,7 @@ fn remove(hc: &mut Hc, world: &World, here: Option<&Repo>, name: &str, force: bo
     // new job checks out into it until it is given back.
     let me = sync::cleaner(&tree.lease, &world.me.id);
     if !sync::swap(hc, m, &tree.key, tree.slot, Some(&j.job), Then::Held(&me))? {
-        fail!("{}'s tree changed hands just now (another rm or gc?): herdr-pool ls", j.job);
+        fail!("{}'s tree changed hands just now (another rm or gc?): hp ls", j.job);
     }
     if let Err(e) = end(hc, world, &terminals) {
         let _ = sync::swap(hc, m, &tree.key, tree.slot, Some(&me.job), Then::Held(&tree.lease));
@@ -1275,7 +1275,7 @@ pub fn gc(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["force", "purge"], &[], false)?;
     if a.flag("help") {
         println!(
-            "herdr-pool gc [--force] [--purge]\n\nGives back trees of jobs that ended and whose work is pulled or empty, and\nremoves finished pool terminals. --force also drops unpulled work; --purge\nalso deletes free trees (their dependencies with them) to free disk. The\nrepositories' mirrors stay. Use herdr-pool repos rm to delete those.\nPending check results stay protected even with --force."
+            "hp gc [--force] [--purge]\n\nGives back trees of jobs that ended and whose work is pulled or empty, and\nremoves finished pool terminals. --force also drops unpulled work; --purge\nalso deletes free trees (their dependencies with them) to free disk. The\nrepositories' mirrors stay. Use hp repos rm to delete those.\nPending check results stay protected even with --force."
         );
         return Ok(0);
     }
@@ -1349,10 +1349,10 @@ pub fn gc(argv: &[String]) -> Result<i32> {
         s.clear();
         println!("{msg}");
         if !pending.is_empty() {
-            println!("kept pending check results for {}. Recover with herdr-pool results", pending.join(", "));
+            println!("kept pending check results for {}. Recover with hp results", pending.join(", "));
         }
         if !kept.is_empty() {
-            println!("kept, with unpulled work: {} (herdr-pool pull <job>, or gc --force)", kept.join(", "));
+            println!("kept, with unpulled work: {} (hp pull <job>, or gc --force)", kept.join(", "));
         }
         if !unsure.is_empty() {
             println!("kept, couldn't look for unpulled work: {} (gc --force drops them)", unsure.join("; "));
@@ -1367,11 +1367,11 @@ pub fn gc(argv: &[String]) -> Result<i32> {
     }
     println!("{} {}", ui::good(g.ok), capitalised(&parts.join(&format!(" {} ", g.sep))));
     if !pending.is_empty() {
-        println!("{} Kept pending check results for {}. Recover with herdr-pool results", ui::warn(g.warn), pending.join(", "));
+        println!("{} Kept pending check results for {}. Recover with hp results", ui::warn(g.warn), pending.join(", "));
     }
     if !kept.is_empty() {
         println!("{} Kept, with work you haven't pulled: {}", ui::warn(g.warn), kept.join(", "));
-        println!("  {} {}  {}", ui::accent(g.arrow), ui::accent("herdr-pool pull <job>"), ui::dim("or gc --force to drop it"));
+        println!("  {} {}  {}", ui::accent(g.arrow), ui::accent("hp pull <job>"), ui::dim("or gc --force to drop it"));
     }
     if !unsure.is_empty() {
         println!("{} Kept, couldn't look for unpulled work: {}", ui::warn(g.warn), unsure.join("; "));

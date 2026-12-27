@@ -26,7 +26,7 @@ fn status(row: &Value, req: &Requirements) -> (&'static str, Tone, String) {
         return match row["assessment"].as_str() {
             Some("missing" | "insufficient") => ("No match", Dim, reason.replace("missing capability ", "Missing ")),
             _ if reason == "host readiness unavailable" => {
-                ("Unknown", Warn, "No host report. Try herdr-pool doctor".into())
+                ("Unknown", Warn, "No host report. Try hp doctor".into())
             }
             _ => ("Unknown", Warn, reason.into()),
         };
@@ -478,7 +478,7 @@ pub(super) fn snapshot(rows: &[Value], req: &Requirements, width: usize, details
         }
         lines.push(String::new());
         let hint = if width >= 68 {
-            "Browse   herdr-pool capabilities --tui     All versions   --details"
+            "Browse   hp capabilities --tui     All versions   --details"
         } else {
             "--tui  Browse    --details  All versions"
         };

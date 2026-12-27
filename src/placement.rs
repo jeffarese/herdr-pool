@@ -462,13 +462,13 @@ impl<'a> Planner<'a> {
             )
         });
         let hint = match self.program {
-            Some(p) if login && p.name() == "codex" => "On the host, run codex login. Then run herdr-pool doctor --refresh.",
-            Some(p) if login && p.name() == "claude" => "On the host, run claude auth login. Then run herdr-pool doctor --refresh.",
+            Some(p) if login && p.name() == "codex" => "On the host, run codex login. Then run hp doctor --refresh.",
+            Some(p) if login && p.name() == "claude" => "On the host, run claude auth login. Then run hp doctor --refresh.",
             Some(_) if reasons.iter().any(|(_, s)| s.ends_with("limit reached")) => {
-                "Use --wait-slot to wait for room or herdr-pool ls to see active work."
+                "Use --wait-slot to wait for room or hp ls to see active work."
             }
-            Some(p) if p.kind == Kind::Agent => "Check the selected agent and its hosts with herdr-pool doctor --refresh.",
-            _ => "Check herdr-pool status and the sharing limits.",
+            Some(p) if p.kind == Kind::Agent => "Check the selected agent and its hosts with hp doctor --refresh.",
+            _ => "Check hp status and the sharing limits.",
         };
         Error::new(format!("{message}\n{hint}"))
     }

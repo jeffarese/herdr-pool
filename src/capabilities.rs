@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 mod browser;
 mod display;
 
-const HELP: &str = "herdr-pool capabilities [--on M,N] [--require FEATURE,...]
-                        [--tui | --details | --json]
+const HELP: &str = "hp capabilities [--on M,N] [--require FEATURE,...]
+                [--tui | --details | --json]
 
 Compare computers in a terminal. Select one with --on for its full inventory.
   --tui        browse with arrows, Enter for details, / to find, r to refresh
@@ -104,7 +104,7 @@ impl Requirements {
             };
             if !ok || (name != "tool" && !unique.insert(name)) || result.len() >= 32 {
                 return Err(Error::usage(
-                    "invalid or duplicate --require. See herdr-pool capabilities --help",
+                    "invalid or duplicate --require. See hp capabilities --help",
                 ));
             }
             result.insert(item.to_owned());

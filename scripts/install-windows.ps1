@@ -55,6 +55,13 @@ try {
         [IO.File]::Move($temp, $exe)
     }
     & $exe --version
+    # The short name, unless another program has it.
+    $short = Join-Path $bin 'hp.exe'
+    if (!(Test-Path -LiteralPath $short) -or "$(& $short --version)" -like 'herdr-pool *') {
+        Copy-Item -LiteralPath $exe -Destination $short -Force
+    } else {
+        Write-Warning "$short is another program; use herdr-pool where the help says hp."
+    }
     if (($env:PATH -split ';') -notcontains $bin) { Write-Warning "Add $bin to the user PATH and open a new terminal." }
 } finally {
     if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp }

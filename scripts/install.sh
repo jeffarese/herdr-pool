@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs herdr-pool as ~/.local/bin/herdr-pool (or $HERDR_POOL_INSTALL_DIR),
-# installs the agent skill (every ~/.claude*/skills, and ~/.agents/skills for Codex), and
+# with its short name hp beside it, installs the agent skill (every ~/.claude*/skills, and ~/.agents/skills for Codex), and
 # offers the guided setup. Run it again to update.
 #
 # From a checkout it builds with Cargo:
@@ -84,6 +84,13 @@ else
   mv -f "$bin/herdr-pool.new" "$bin/herdr-pool"
 fi
 
+# The short name, unless another program has it.
+if [ "$(readlink "$bin/hp" 2>/dev/null)" = herdr-pool ] || { [ ! -e "$bin/hp" ] && [ ! -L "$bin/hp" ]; }; then
+  ln -sf herdr-pool "$bin/hp"
+else
+  say "$bin/hp is another program; use herdr-pool where the help says hp"
+fi
+
 say "installed $bin/herdr-pool ($("$bin/herdr-pool" --version))"
 "$bin/herdr-pool" skill install
 case ":$PATH:" in
@@ -93,10 +100,10 @@ esac
 # At a terminal, offer the guided setup (it asks before changing anything).
 # Piped from curl, stdin is the script: ask on the terminal instead.
 if [ -t 1 ] && (: < /dev/tty) 2>/dev/null; then
-  printf 'herdr-pool: set up your machines now (herdr-pool init)? [Y/n] '
+  printf 'herdr-pool: set up your machines now (hp init)? [Y/n] '
   read -r answer < /dev/tty || answer=n
   case $answer in
     "" | [Yy]*) exec "$bin/herdr-pool" init < /dev/tty ;;
   esac
 fi
-say "next, herdr-pool init"
+say "next, hp init"

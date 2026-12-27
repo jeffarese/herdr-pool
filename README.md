@@ -9,16 +9,18 @@ needs no agent account. [herdr-core](https://github.com/herdrdev/herdr-core)
 (`hc`) keeps the terminals alive and carries messages between them.
 
 ```sh
-herdr-pool run codex "Check the parser"
+hp run codex "Check the parser"
 ```
+
+`hp` is the short name of `herdr-pool`. Both work everywhere.
 
 For a specific toolchain, check [host capabilities and device reservations](docs/capabilities.md)
 before launching a job. See [agent logins](docs/sharing.md#agent-readiness)
 for native and Agent Prism (AGP) hosts.
 
 ```sh
-herdr-pool capabilities --require android-sdk=35,jdk=17 --json
-herdr-pool test --require ios-sdk --shards 1 -- 'xcrun --sdk iphoneos --show-sdk-version'
+hp capabilities --require android-sdk=35,jdk=17 --json
+hp test --require ios-sdk --shards 1 -- 'xcrun --sdk iphoneos --show-sdk-version'
 ```
 
 The [three-computer test](docs/three-core-test.md) exercises both layouts
@@ -28,8 +30,8 @@ also depend on whether the agent's shell can reach hc.
 ## One login, two ways to start
 
 [Install](#install) the same herdr-pool build on the laptop and any remote
-agent host. Connect trusted computers with `herdr-pool init`. For an
-existing pool, `herdr-pool init --share` lets you pick roles. Choose only
+agent host. Connect trusted computers with `hp init`. For an
+existing pool, `hp init --share` lets you pick roles. Choose only
 agents already signed in on the host.
 
 **Before sharing**, review [what the computers keep](#what-your-machines-keep).
@@ -39,8 +41,8 @@ and output. Agent logins and profiles stay on the host.
 
 | Where you're signed in | What to choose | Script after connecting with hc |
 | --- | --- | --- |
-| Laptop | Host Codex here. Lend compute on `mini`. | `herdr-pool init --share --host local=codex --helper mini --yes` |
-| Desktop | Host Codex on `studio`. Lend compute on `mini`. The laptop just sends work. | `herdr-pool init --share --host studio=codex --helper mini --yes` |
+| Laptop | Host Codex here. Lend compute on `mini`. | `hp init --share --host local=codex --helper mini --yes` |
+| Desktop | Host Codex on `studio`. Lend compute on `mini`. The laptop just sends work. | `hp init --share --host studio=codex --helper mini --yes` |
 
 For Claude Code, use `claude` in place of `codex`. To host both on the
 desktop, use `--host studio=codex,claude`. In a script, omit `--yes` to
@@ -55,7 +57,7 @@ helper needs [Python 3](docs/sharing.md#setup-from-the-laptop).
 
 The host needs **its own hc link to the helper**. If only the laptop can
 reach `mini`, run `hc machine add --name mini user@mini` on `studio`
-with the correct SSH target before sharing. Run `herdr-pool doctor --refresh`
+with the correct SSH target before sharing. Run `hp doctor --refresh`
 from the laptop to check sign-in and links.
 
 ### Run and follow a task
@@ -64,8 +66,8 @@ From a Git repository on the laptop, start a task as usual. Here
 `--name` just gives the job a stable name for collection.
 
 ```sh
-herdr-pool run --name parser-codex codex "Check the parser"
-herdr-pool panel
+hp run --name parser-codex codex "Check the parser"
+hp panel
 ```
 
 When the agent runs an approved check like `pytest -q`, it can use `mini`
@@ -80,10 +82,10 @@ to refresh and **q** to quit.
 stand-in. Both simulated logins are on `studio`. The check process
 independently confirmed it ran on `mini`.*
 
-For scripts use `herdr-pool panel --once` or `herdr-pool panel --json`.
+For scripts use `hp panel --once` or `hp panel --json`.
 
-Use `herdr-pool ls --all` to check actual placement and past results.
-In the agent shell, `herdr-pool doctor --checks` shows which tools find
+Use `hp ls --all` to check actual placement and past results.
+In the agent shell, `hp doctor --checks` shows which tools find
 the job wrapper first. Private Bash and zsh startup files handle common
 PATH additions such as `~/.cargo/bin` without editing profiles. Aliases,
 functions and a shell that replaces PATH can still keep checks local.
@@ -92,16 +94,16 @@ verify execution on the helper and the host's choice of tool for fallback.
 
 ### Collect the work
 
-Use the agent's **ADDRESS** from `herdr-pool ls --all` to watch or steer
+Use the agent's **ADDRESS** from `hp ls --all` to watch or steer
 it. In the example above, `hc attach studio/t4` opens the agent terminal.
 `Ctrl+\` detaches and leaves it running. Back on the laptop, use the job
 name to collect its work.
 
 ```sh
-herdr-pool wait parser-codex --tail 20
-herdr-pool diff parser-codex --stat
-herdr-pool pull parser-codex
-herdr-pool rm parser-codex
+hp wait parser-codex --tail 20
+hp diff parser-codex --stat
+hp pull parser-codex
+hp rm parser-codex
 ```
 
 `pull` creates the branch `pool/parser-codex` and leaves your checkout
@@ -113,15 +115,15 @@ You can use `hc wait --children any` there. See [working with hc](#working-with-
 
 - Output streams back to the agent. If the starting snapshot still matches,
   source changes return to the **agent's tree** even on failure. A later
-  `herdr-pool pull` brings them to the laptop.
+  `hp pull` brings them to the laptop.
 - To keep Make on the agent host, set `local_commands = ["make"]` in
   `.herdr-pool.shared.toml`. Use `local_only = true` for all checks.
 - Recognized builds need declared outputs to use a helper. For example,
   `outputs = ["dist/index.js"]` lets a newly built ignored file return to
-  the agent. `herdr-pool pull` skips ignored files. Read one with
-  `herdr-pool cat parser-codex dist/index.js` before `rm`.
-- If newer edits prevent collection, `herdr-pool results` lists held
-  changes. `herdr-pool results <operation>` saves a private patch for
+  the agent. `hp pull` skips ignored files. Read one with
+  `hp cat parser-codex dist/index.js` before `rm`.
+- If newer edits prevent collection, `hp results` lists held
+  changes. `hp results <operation>` saves a private patch for
   [recovery](docs/sharing.md#returning-check-results) without applying it
   or repeating the check. For a lost reply, inspect the terminal before
   retrying.
@@ -132,11 +134,11 @@ For [native Windows x64](#native-windows-x64), use the PowerShell installer in t
 
 ```sh
 brew install jeffarese/tap/herdr-pool
-herdr-pool init          # connect machines and choose roles
+hp init          # connect machines and choose roles
 ```
 
-`brew upgrade herdr-pool` updates it; then `herdr-pool skill install` refreshes the
-agent skill (`herdr-pool doctor` says when it is out of date). Apple silicon
+`brew upgrade herdr-pool` updates it; then `hp skill install` refreshes the
+agent skill (`hp doctor` says when it is out of date). Apple silicon
 Macs and Linux get a prebuilt binary; Intel Macs build from source (Homebrew
 fetches Rust for that).
 
@@ -172,19 +174,19 @@ doesn't shadow the new one.
 5. **Choose roles.** You can keep native launches or pick signed-in agent
    hosts and trusted helpers before templates are copied. The sharing plan
    shows what can travel and asks you to confirm.
-6. **Check the pool.** Run `herdr-pool doctor` to see each agent's login,
+6. **Check the pool.** Run `hp doctor` to see each agent's login,
    direct helper connections and any fixes. Compute-only helpers need hc,
    Git and the tools for their work. [Agent checks](docs/sharing.md#running-a-check)
    also use Python 3 on the helper. Only agent hosts need agent logins.
 
-One machine at a time: `herdr-pool add` (pick from what was found),
-`herdr-pool add user@host`, or `herdr-pool add --via '<command>' --name N` for
+One machine at a time: `hp add` (pick from what was found),
+`hp add user@host`, or `hp add --via '<command>' --name N` for
 machines you reach some other way (`fly ssh console -a app --pty=false -C`).
 For a new helper, use `add --defer user@host` to connect first and choose
 roles later. Without a terminal, `add` asks nothing and needs `--yes` to
 install hc. Neither `add --yes` nor `init --yes` enables sharing on its own.
 
-Already connected? Run `herdr-pool init --share` on your laptop. See
+Already connected? Run `hp init --share` on your laptop. See
 [sharing setup](docs/sharing.md#setup-from-the-laptop) for the scripted
 equivalent, direct connection checks and how to opt out.
 
@@ -209,7 +211,7 @@ follow them:
 mirror = ["~/.claude/CLAUDE.md", "~/.codex/AGENTS.md", "~/.claude/skills/review"]
 ```
 
-Before an agent starts on a host, and on `herdr-pool refresh`, the same paths there are
+Before an agent starts on a host, and on `hp refresh`, the same paths there are
 brought up to date. This computer's copy wins. A different file there is kept in
 `~/.local/state/herdr-pool/mirror-saved`, and a host that links the path to its own
 dotfiles keeps its link. A file you take off the list is removed from the host, unless
@@ -230,7 +232,7 @@ This earlier synthetic session shows native placement and sharded tests.
 It uses a scripted agent on two different computers with sharing off.
 
 <p align="center">
-  <img src="docs/media/demo.gif" width="960" alt="A terminal session. herdr-pool status shows three machines with very different room: this laptop at 38% CPU, an idle studio and a busy mini. Two Claude Code agents start, one on studio and one on the laptop. hc attach shows one of them at work on studio. A test suite runs as six shards over studio and the laptop and passes in 5 seconds. herdr-pool wait sees both agents finish, diff shows what one changed, and pull --apply brings it into the work tree.">
+  <img src="docs/media/demo.gif" width="960" alt="A terminal session. hp status shows three machines with very different room: this laptop at 38% CPU, an idle studio and a busy mini. Two Claude Code agents start, one on studio and one on the laptop. hc attach shows one of them at work on studio. A test suite runs as six shards over studio and the laptop and passes in 5 seconds. hp wait sees both agents finish, diff shows what one changed, and pull --apply brings it into the work tree.">
 </p>
 <p align="center"><sub>
   64 seconds, unedited (<a href="docs/media/demo.mp4">MP4</a>). The machines, their hardware and load, the
@@ -244,14 +246,14 @@ its CPU and memory are, and how many pool agents and jobs it runs against its ca
 Here the laptop you type on is at 38%, the studio is nearly idle and tagged `big`,
 and a small mini is busy with somebody's dev servers:
 
-![herdr-pool status: local, this laptop, an M3 Pro with 12 cores and 36 GB at 38% CPU; studio, an M2 Ultra with 24 cores and 192 GB, tagged big, at 6%; mini, an M4 with 10 cores and 16 GB, at 81%](docs/media/status.png)
+![hp status: local, this laptop, an M3 Pro with 12 cores and 36 GB at 38% CPU; studio, an M2 Ultra with 24 cores and 192 GB, tagged big, at 6%; mini, an M4 with 10 cores and 16 GB, at 81%](docs/media/status.png)
 
 **Hand out work.** `run` takes a snapshot of your work tree with your uncommitted
 changes, sends the machine only what it lacks of it (480 bytes here), gives the job
 a work tree of its own there with its dependencies installed, and starts the agent
 on its task. It ends with what to do next:
 
-![herdr-pool run --name retries claude "Add retries to the webhook client": the snapshot, sent to studio, a work tree there, dependencies already installed, Claude Code told to trust the trees, and a card with the commands to watch it, wait for it and bring its work back](docs/media/run.png)
+![hp run --name retries claude "Add retries to the webhook client": the snapshot, sent to studio, a work tree there, dependencies already installed, Claude Code told to trust the trees, and a card with the commands to watch it, wait for it and bring its work back](docs/media/run.png)
 
 The first agent went to the idle studio. The second, started the same way, went to
 the laptop: studio already ran one, and the mini is busy.
@@ -261,7 +263,7 @@ takes. `hc attach studio/retries` (a job's name works as well as its address) pu
 your terminal on the agent's, on the other machine; `ctrl+\` comes back and leaves
 it running:
 
-![herdr-pool ls: prices working on local at address t3, retries working on studio at studio/t6](docs/media/ls.png)
+![hp ls: prices working on local at address t3, retries working on studio at studio/t6](docs/media/ls.png)
 
 ![The agent's screen through hc attach: it has read the webhook client and its tests, said what it will change, and is editing src/webhooks.ts](docs/media/attach.png)
 
@@ -281,9 +283,9 @@ mini, at 81% CPU, would have been next.
 one changed, and `pull --apply` brings its work back as branch `pool/retries` and
 applies it to your work tree, beside your own uncommitted change:
 
-![herdr-pool wait sees both agents done; diff --stat shows two files; pull --apply brings them back as pool/retries and applies them; git status shows them modified beside README.md](docs/media/pull.png)
+![hp wait sees both agents done; diff --stat shows two files; pull --apply brings them back as pool/retries and applies them; git status shows them modified beside README.md](docs/media/pull.png)
 
-`herdr-pool rm retries` then ends the job and gives its tree back. With the skill
+`hp rm retries` then ends the job and gives its tree back. With the skill
 installed, Claude Code does the same on its own: it starts jobs with `run`, waits
 for them and pulls their work ([For agents](#for-agents)).
 
@@ -298,7 +300,7 @@ on the caller and destination apply.
   and enough free memory (`min_free_pct`, default 10%). Idle pool agents
   count toward the cap. Manual agents count while working. Codex and Claude need a
   confirmed login. If it expires, sign in again on the host with
-  `codex login` or `claude auth login` and run `herdr-pool doctor --refresh`.
+  `codex login` or `claude auth login` and run `hp doctor --refresh`.
 - **Compute** uses `max_jobs` (default 2) for commands, checks, installs and
   test lanes. The memory floor also applies. One-minute load per logical CPU
   above `max_load_per_core` (default 1.0) stops new compute. A busy laptop
@@ -312,12 +314,12 @@ on the caller and destination apply.
   non-start and normal approval. Never repeat an uncertain launch.
   See [which checks qualify](docs/sharing.md#running-a-check).
 
-In `herdr-pool panel` select a computer, press **e**, then **Space** on
+In `hp panel` select a computer, press **e**, then **Space** on
 **Pause new work**, **s** to review and **Enter** to save. Current work
 continues. Repeat to resume. The [editor](docs/sharing.md#edit-one-computer)
 also sets roles, trusted helpers and limits for everyone using that computer.
 
-To return to native placement, use `herdr-pool init --unshare --yes`.
+To return to native placement, use `hp init --unshare --yes`.
 This clears participation across the pool. Add `--on studio,mini` to
 select specific peers. Existing work, hc links and repository copies remain.
 Use pause to stop new starts. Explicit maintenance through `each` still
@@ -379,10 +381,10 @@ build output. `rm` and `gc` give trees back but keep them warm, `gc --purge`
 deletes the free ones, and the mirror stays until you delete it:
 
 ```sh
-herdr-pool repos                          # what each machine keeps: size, trees, jobs, origin
-herdr-pool repos rm                       # this repository's copies, on every machine
-herdr-pool repos rm org/api --on studio   # a named one, on some machines
-herdr-pool repos rm --all                 # every repository's, and the pool's folder with them
+hp repos                          # what each machine keeps: size, trees, jobs, origin
+hp repos rm                       # this repository's copies, on every machine
+hp repos rm org/api --on studio   # a named one, on some machines
+hp repos rm --all                 # every repository's, and the pool's folder with them
 ```
 
 A copy stays where a job still runs in it, or where a job left work you haven't
@@ -416,7 +418,7 @@ there: their session logs (`~/.claude/projects/<tree>`) stay unless you add
 | `refresh` | Read each login PATH again and copy eligible hc templates to agent hosts |
 | `skill [install]` | The agent skill: print it, or install it in every `~/.claude*/skills` and, for Codex, `~/.agents/skills` |
 
-Use `herdr-pool help sharing` for a walkthrough and `<command> --help`
+Use `hp help sharing` for a walkthrough and `<command> --help`
 for flags. `run`, `panel`, `status`, `ls` and `wait` support `--json`. Use
 `ls --all` to include earlier checks. `run --raw` omits the task footer,
 `--clean` starts from HEAD and `--no-setup` skips installs on both hops.
@@ -431,11 +433,11 @@ to it. Every job is an hc terminal, and the ADDRESS column of `ls` (`t3`, or
 its own.
 
 ```sh
-herdr-pool run --name fix-the-flaky claude "Fix the flaky test"
+hp run --name fix-the-flaky claude "Fix the flaky test"
 hc attach t3                                 # watch or take over; ctrl+\ detaches
 hc send t3 "now add a test for it"           # a prompt, without attaching
-herdr-pool pull fix-the-flaky                # its work, as branch pool/fix-the-flaky
-herdr-pool rm fix-the-flaky                  # end it and give its tree back
+hp pull fix-the-flaky                # its work, as branch pool/fix-the-flaky
+hp rm fix-the-flaky                  # end it and give its tree back
 ```
 
 | | herdr-pool (job names) | hc (addresses) |
@@ -470,8 +472,8 @@ its own when you want to watch it:
 
 ```sh
 rex split -- hc attach studio/retries                   # the agent on studio, beside you
-rex run --split=below --ratio 35 -- herdr-pool test     # a test run in a block underneath
-herdr-pool run --keep --on studio --name dev -- npm run dev
+rex run --split=below --ratio 35 -- hp test     # a test run in a block underneath
+hp run --keep --on studio --name dev -- npm run dev
 rex run -- hc attach studio/dev                         # that server, in a window of its own
 ```
 
@@ -484,14 +486,14 @@ where you are.
 
 **Agents outside hc.** Claude Code in a Rex block, or anywhere outside an hc
 terminal, uses the pool through the skill all the same. hc can only type an
-agent's report into an hc terminal, so it waits with `herdr-pool wait <job>
+agent's report into an hc terminal, so it waits with `hp wait <job>
 --tail 20` instead of `hc wait --children`, and the footer on the job's task asks
 that agent to end with a short summary.
 
 ## For agents
 
 [The shipped skill](skills/herdr-pool/SKILL.md) covers placement, checks
-and collecting work. `herdr-pool --skill` prints it. Automatic check
+and collecting work. `hp --skill` prints it. Automatic check
 routing works independently of the skill.
 
 - **Short output.** Captured `run` prints a summary per job. `test` prints a line per shard and
@@ -499,7 +501,7 @@ routing works independently of the skill.
   when a person is at a terminal. Captured output, which is what agents see, stays plain
   and stable (`HERDR_POOL_PLAIN=1` forces plain; `NO_COLOR` drops colour).
 - **No polling.** In hc, agents receive reports and can wait with
-  `hc wait --children any`. Outside hc use `herdr-pool wait <job> --tail 20`.
+  `hc wait --children any`. Outside hc use `hp wait <job> --tail 20`.
 - **Clear failures.** A full pool, a busy tree, unpulled work or a template that
   never got its task each comes back as one line that says what to do next.
 
@@ -527,7 +529,7 @@ routing works independently of the skill.
 
 ## Config
 
-`~/.config/herdr-pool/config.toml` is optional. Run `herdr-pool help config`
+`~/.config/herdr-pool/config.toml` is optional. Run `hp help config`
 for the available fields.
 
 ```toml
@@ -573,10 +575,10 @@ PowerShell as the Windows user who runs hc.
 
 ```powershell
 .\scripts\install-windows.ps1
-herdr-pool capabilities --on local
+hp capabilities --on local
 ```
 
-The installer builds `herdr-pool.exe` under `$HOME\.local\bin`. Keep that
+The installer builds `herdr-pool.exe` under `$HOME\.local\bin`. `hp.exe` is a copy of it. Keep that
 folder on the user's PATH. Use `-Update` to replace an earlier build.
 A checksummed, private [embedded Python](https://www.python.org/downloads/release/python-31411/)
 under `$HOME\.local\share\herdr-pool` handles inventory, account status
@@ -589,11 +591,11 @@ named `desktop`, these commands check the connection, ship the current
 repository, run a test and bring changes back.
 
 ```sh
-herdr-pool capabilities --on desktop --require os=windows
-herdr-pool run --on desktop --name platform node -p process.platform
-herdr-pool wait platform
-herdr-pool pull platform
-herdr-pool test --on desktop --shards 1 -- 'git status --short'
+hp capabilities --on desktop --require os=windows
+hp run --on desktop --name platform node -p process.platform
+hp wait platform
+hp pull platform
+hp test --on desktop --shards 1 -- 'git status --short'
 ```
 
 To host agents, install the native clients on the PC and sign in there.
@@ -629,7 +631,7 @@ sign in to agents there only if WSL hosts them.
   `/mnt/c/...`: snapshots, work trees and installs are much faster there.
 - **A WSL as another machine.** To give a Windows PC's WSL jobs, other
   machines need ssh into WSL itself. Run `sshd` in WSL and reach it through
-  Tailscale in WSL or WSL's mirrored networking, then `herdr-pool add` it
+  Tailscale in WSL or WSL's mirrored networking, then `hp add` it
   like any Linux box. A [native Windows](#native-windows-x64) worker is a
   separate target.
 

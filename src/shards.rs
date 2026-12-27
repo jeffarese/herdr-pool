@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 mod artifacts;
 use artifacts::{Artifacts, Folder};
 
-pub const HELP: &str = "herdr-pool test [options] [--] [command]
+pub const HELP: &str = "hp test [options] [--] [command]
 
 Runs the command on a snapshot of this repository (uncommitted changes
 included), split into shards over the machines with room. vitest, jest,
@@ -63,7 +63,7 @@ pub fn test(argv: &[String]) -> Result<i32> {
     let cfg = config::load()?;
     let conf = cfg.repo(&repo.names, &repo.root);
     let command = match a.rest.len() {
-        0 => conf.test.clone().ok_or("no command: herdr-pool test -- <command>, or set `test` in .herdr-pool.toml")?,
+        0 => conf.test.clone().ok_or("no command: hp test -- <command>, or set `test` in .herdr-pool.toml")?,
         1 => a.rest[0].clone(),
         _ => out::shell_join(&a.rest),
     };
@@ -288,7 +288,7 @@ pub fn test(argv: &[String]) -> Result<i32> {
             let list: Vec<String> = not_run.iter().map(|s| s.to_string()).collect();
             println!("FAILED: {} of {total} shard(s) in {took}; never ran: {}", failed, list.join(", "));
         }
-        _ => println!("FAILED: {failed} of {total} shard(s) in {took}; failed shards stay for hc read until herdr-pool gc"),
+        _ => println!("FAILED: {failed} of {total} shard(s) in {took}; failed shards stay for hc read until hp gc"),
     }
     Ok(if failed == 0 { 0 } else { 1 })
 }
@@ -422,7 +422,7 @@ fn report(results: &[Shard], errors: &[String], not_run: &[usize], total: usize,
         0 => println!("{} {}  {}", ui::good(g.ok), ui::good(format!("{total} of {total} passed")), ui::dim(format!("in {took}"))),
         n => {
             println!("{} {}  {}", ui::bad(g.bad), ui::bad(format!("{n} of {total} failed")), ui::dim(format!("in {took}")));
-            println!("  {} {}", ui::accent(g.arrow), ui::dim(format!("failed shards stay for hc read until herdr-pool gc (or rm {run})")));
+            println!("  {} {}", ui::accent(g.arrow), ui::dim(format!("failed shards stay for hc read until hp gc (or rm {run})")));
         }
     }
 }

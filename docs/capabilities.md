@@ -4,23 +4,23 @@ Ask the pool which computers have the right tools before sending a checkout.
 Discovery runs on demand. A plain `run` or `test` skips the SDK probes.
 
 ```sh
-herdr-pool capabilities
-herdr-pool capabilities --tui
-herdr-pool capabilities --on studio
-herdr-pool capabilities --details
-herdr-pool capabilities --on studio,mini --require android-sdk=35,jdk=17 --json
-herdr-pool run --require jdk=17 java -version
-herdr-pool test --require ios-sdk --shards 1 -- 'xcrun --sdk iphoneos --show-sdk-version'
+hp capabilities
+hp capabilities --tui
+hp capabilities --on studio
+hp capabilities --details
+hp capabilities --on studio,mini --require android-sdk=35,jdk=17 --json
+hp run --require jdk=17 java -version
+hp test --require ios-sdk --shards 1 -- 'xcrun --sdk iphoneos --show-sdk-version'
 ```
 
 With a Git checkout, the pool sends the current snapshot including local edits
 and untracked files. Use `--clean` for HEAD. For an agent or long-running job,
-`herdr-pool pull JOB` retrieves changes on a separate branch. Tests return their
+`hp pull JOB` retrieves changes on a separate branch. Tests return their
 status, failure output and any explicitly requested artifacts below.
 
 ## Compare computers
 
-In a terminal, `herdr-pool capabilities` prints a comparison and returns.
+In a terminal, `hp capabilities` prints a comparison and returns.
 The table shows sharing per computer, free RAM against total RAM, free
 disk space on the home filesystem and free GPU memory. Narrow screens
 show additional lines under each computer. Open the full inventory for
@@ -39,7 +39,7 @@ work. The comparison never reserves a device or checks agent logins.
 
 ### Browse with the keyboard
 
-Run `herdr-pool capabilities --tui`. Move with the arrows or `j` and `k`.
+Run `hp capabilities --tui`. Move with the arrows or `j` and `k`.
 Press `/` to find computers by name, status, tool or platform and Enter to
 apply the search. Enter opens the selected computer. Scroll with the arrows
 or Page Up and Page Down. Left and Right switch computers in the detail view.
@@ -118,9 +118,9 @@ clients can reject a capacity record while someone holds a device.
 Manual commands outside the pool and `each` do not participate in this lock.
 
 ```sh
-herdr-pool test --require ios-simulator=27.3 --shards 1 -- \
+hp test --require ios-simulator=27.3 --shards 1 -- \
   'xcodebuild test -scheme App -destination "id=$HERDR_POOL_IOS_UDID"'
-herdr-pool test --require android-sdk=35,jdk=17,android-emulator=35 --shards 1 -- \
+hp test --require android-sdk=35,jdk=17,android-emulator=35 --shards 1 -- \
   './scripts/test-avd "$HERDR_POOL_ANDROID_AVD"'
 ```
 
@@ -128,7 +128,7 @@ On a real device, `ANDROID_SERIAL` (and `HERDR_POOL_ANDROID_SERIAL`) names the
 reserved one, so adb and Gradle use it without more options:
 
 ```sh
-herdr-pool test --require android-device,android-sdk=36 --shards 1 -- './gradlew connectedDebugAndroidTest'
+hp test --require android-device,android-sdk=36 --shards 1 -- './gradlew connectedDebugAndroidTest'
 ```
 
 The host needs a running adb server (`adb devices` starts one) and a device that
@@ -143,7 +143,7 @@ can keep the device it booted between shards. Its test script is responsible
 for waiting for readiness and shutting it down after use. The pool won't
 erase or shut down an existing device. A missing device or changed toolchain
 blocks the next launch. Losing confirmation of an earlier start retains the
-reservation until exit can be established. Check `herdr-pool ls` before retrying.
+reservation until exit can be established. Check `hp ls` before retrying.
 
 A macOS agent can explicitly start a Linux test with `test --require os=linux`.
 Automatic check forwarding stays within a matching operating system and CPU
@@ -152,7 +152,7 @@ architecture. Use the explicit job for simulator control or platform changes.
 ## Save a report or screenshot
 
 ```sh
-herdr-pool test --shards 1 --artifact junit.xml --artifacts-dir ./trial-reports -- \
+hp test --shards 1 --artifact junit.xml --artifacts-dir ./trial-reports -- \
   'pytest --junitxml="$HERDR_POOL_ARTIFACTS/junit.xml"'
 ```
 

@@ -31,17 +31,17 @@ use std::time::{Duration, Instant};
 
 pub(crate) use crate::activity::MAX_ADMISSION_MS;
 
-const HELP: &str = "herdr-pool exec -- <command> [args...]
+const HELP: &str = "hp exec -- <command> [args...]
 
 Run an approved check from a shared agent's pool tree with its latest edits
 and current working directory. Ordinary checks such as pytest -q can route
 automatically. Only checks with /dev/null as input can use a helper.
 The pool tries a compatible helper with Python 3 and the project tools,
-then the agent host if it has compute capacity. See herdr-pool ls --all.
+then the agent host if it has compute capacity. See hp ls --all.
 
 Source changes return to the agent tree even on failure. To keep a command
-on the host or return an ignored build file, see herdr-pool help config.
-If edits conflict, use herdr-pool results to recover the held changes.
+on the host or return an ignored build file, see hp help config.
+If edits conflict, use hp results to recover the held changes.
 For an unknown outcome, check the terminal before considering a retry.";
 
 #[derive(Debug)]
@@ -204,7 +204,7 @@ impl Call<'_> {
     fn unknown(&self, machine: &Machine) -> Failure {
         let _ = self.entry(State::Unknown).because(Reason::LostReply).record();
         Error::new(format!(
-            "check outcome unknown on {}. Check herdr-pool ls before retrying. The pool did not repeat the command",
+            "check outcome unknown on {}. Check hp ls before retrying. The pool did not repeat the command",
             crate::activity::name(&machine.name)
         ))
         .into()
@@ -214,7 +214,7 @@ impl Call<'_> {
 fn never(reason: Reason) -> Error {
     let hint = match reason {
         Reason::TimedOut => "no slot became available before the admission deadline",
-        Reason::NoCapacity | Reason::HelperBusy => "no eligible compute slot is free. Check herdr-pool status",
+        Reason::NoCapacity | Reason::HelperBusy => "no eligible compute slot is free. Check hp status",
         Reason::Denied => "permission denied or this terminal no longer owns its shared tree",
         Reason::Disconnected => "the pool could not confirm the connection",
         other => other.label(),

@@ -25,7 +25,7 @@ const HOST: &str = include_str!("readiness/host.sh");
 const AUTH: &str = include_str!("readiness/auth.sh");
 const PYTHON: &str = include_str!("readiness/python.sh");
 const RUNTIME: &str = include_str!("readiness/runtime.sh");
-pub const PYTHON_HINT: &str = "Install Python 3 on the login PATH for agent checks. Run herdr-pool doctor --refresh.";
+pub const PYTHON_HINT: &str = "Install Python 3 on the login PATH for agent checks. Run hp doctor --refresh.";
 
 pub fn deadline() -> Deadline {
     Deadline::new(Instant::now() + BUDGET)

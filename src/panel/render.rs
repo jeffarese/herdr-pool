@@ -244,13 +244,13 @@ fn resources(row: &Computer<'_>, width: usize, expanded: bool) -> Vec<String> {
         wrap(&mut lines, &ui::warn(format!("{note}. Press r to retry.")), width, 0);
     }
     if !row.info.capacity_known {
-        wrap(&mut lines, &ui::warn("Capacity unknown. Check hc machine ls and herdr-pool doctor."), width, 0);
+        wrap(&mut lines, &ui::warn("Capacity unknown. Check hc machine ls and hp doctor."), width, 0);
         return lines;
     }
     let limits = row.info.limits;
     if row.python == Some(false) {
         wrap(&mut lines, &ui::warn("Install Python 3 for agent checks."), width, 0);
-        wrap(&mut lines, "Run herdr-pool doctor --refresh", width, 0);
+        wrap(&mut lines, "Run hp doctor --refresh", width, 0);
     }
     if expanded {
         lines.push(String::new());
@@ -277,7 +277,7 @@ fn resources(row: &Computer<'_>, width: usize, expanded: bool) -> Vec<String> {
     } else if row.info.role == "coordinator" {
         wrap(&mut lines, "This computer only sends work.", width, 0);
     } else if matches!(row.info.role, "native" | "not enrolled") {
-        wrap(&mut lines, "Set up sharing with herdr-pool init --share.", width, 0);
+        wrap(&mut lines, "Set up sharing with hp init --share.", width, 0);
     } else if row.load.is_some() {
         let mut reasons = Vec::new();
         for (agents, issue) in [(true, &row.info.agent_unavailable), (false, &row.info.compute_unavailable)] {
@@ -340,7 +340,7 @@ fn logins(row: &Computer<'_>, width: usize, expanded: bool) -> Vec<String> {
                 wrap(&mut lines, &format!("{} Install {name} on {} or check its login PATH.", ui::g().arrow, row.name), width, 0);
                 continue;
             }
-            AgentState::Unverified if readiness::has_login_check(name) => "herdr-pool doctor --refresh".into(),
+            AgentState::Unverified if readiness::has_login_check(name) => "hp doctor --refresh".into(),
             _ => continue,
         };
         wrap(&mut lines, &format!("{} On {} run {fix}", ui::g().arrow, row.name), width, 0);
@@ -360,7 +360,7 @@ fn work(row: &Computer<'_>, computers: &[Computer<'_>], width: usize, full: bool
         };
         lines.push(ui::dim(note));
         if row.machine.on.is_none() && computers.len() == 1 {
-            wrap(&mut lines, "Connect a computer with herdr-pool init.", width, 0);
+            wrap(&mut lines, "Connect a computer with hp init.", width, 0);
         }
         return lines;
     }
@@ -399,9 +399,9 @@ fn work(row: &Computer<'_>, computers: &[Computer<'_>], width: usize, full: bool
             lines.push(ui::accent(format!("Follow {}", task.job)));
             wrap(&mut lines, &format!("Watch     {command}"), width, 0);
             if matches!(task.kind.as_str(), "agent" | "cmd") && task.job != "unknown" {
-                wrap(&mut lines, &format!("Wait      herdr-pool wait {}", task.job), width, 0);
+                wrap(&mut lines, &format!("Wait      hp wait {}", task.job), width, 0);
             }
-            wrap(&mut lines, "History   herdr-pool ls --all", width, 0);
+            wrap(&mut lines, "History   hp ls --all", width, 0);
         } else {
             wrap(&mut lines, &ui::dim(format!("Watch with {command}")), width, 0);
         }
@@ -489,8 +489,8 @@ fn help(width: usize) -> Vec<String> {
         "CPU is one-minute load per core. The CPU limit applies to jobs.",
         "Both agents and jobs need enough free RAM. ? means unknown.",
         "An unverified custom agent needs an explicitly selected host.",
-        "Use hc machine ls for connections and herdr-pool doctor --refresh for logins.",
-        "Use herdr-pool ls --all for earlier results and hc attach <address> to watch.",
+        "Use hc machine ls for connections and hp doctor --refresh for logins.",
+        "Use hp ls --all for earlier results and hc attach <address> to watch.",
     ] {
         wrap(&mut lines, line, width, 0);
     }
@@ -636,7 +636,7 @@ pub(super) fn snapshot(p: &Panel, json: bool) -> Result<()> {
             writeln!(out, "  No visible pool tasks.")?;
         }
         if rows.len() == 1 {
-            writeln!(out, "  Connect a computer with herdr-pool init.")?;
+            writeln!(out, "  Connect a computer with hp init.")?;
         }
     }
     Ok(())
