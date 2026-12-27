@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs herdr-pool as ~/.local/bin/herdr-pool (or $HERDR_POOL_INSTALL_DIR),
-# installs the agent skill for Claude Code (every ~/.claude*/skills), and
+# installs the agent skill (every ~/.claude*/skills, and ~/.agents/skills for Codex), and
 # offers the guided setup. Run it again to update.
 #
 # From a checkout it builds with Cargo:

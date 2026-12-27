@@ -12,7 +12,7 @@ use crate::readiness::{self, AgentState};
 use crate::sharing::{self, Route};
 use crate::ui::{self, Tone};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn status(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["json"], &[], false)?;
@@ -587,7 +587,7 @@ herdr-pool doctor --checks
 
 Check roles, hc, Git, disk, agent logins, helper Python 3 and direct links.
 --refresh reads the login PATH again. --fix offers to update hc, repair hc
-logins, set Git identities and install the Claude Code skill. Scripts need
+logins, set Git identities and install the agent skill. Scripts need
 --yes for changes. Sign in to agents on their hosts.
 
 In the agent shell, --checks reports which tools find the job wrapper
@@ -808,7 +808,7 @@ first on PATH. Use ls --all to see where a check actually ran."
     // This machine's own part: the skill, the config.
     let mut here = Vec::new();
     if !skills.is_empty() {
-        here.push(format!("agent skill in {}", plural(skills.len(), "Claude Code folder")));
+        here.push(format!("agent skill in {}", plural(skills.len(), "folder")));
     }
     here.push(format!("config {}", crate::onboard::tilde(&config::path().to_string_lossy())));
     println!();
@@ -1026,8 +1026,20 @@ pub fn claude_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// `~/.agents/skills`, which Codex and other agents read. Only when it is
+/// there already or Codex is set up: the pool doesn't make it for nobody.
+fn shared_dir(home: &Path) -> Option<PathBuf> {
+    let dir = home.join(".agents/skills");
+    (dir.is_dir() || home.join(".codex").is_dir()).then_some(dir)
+}
+
+/// Every folder the skill belongs in.
+pub fn skill_dirs() -> Vec<PathBuf> {
+    claude_dirs().into_iter().chain(shared_dir(&config::home())).collect()
+}
+
 pub fn installed_skills() -> Vec<PathBuf> {
-    claude_dirs().into_iter().map(|d| d.join("herdr-pool/SKILL.md")).filter(|p| p.is_file()).collect()
+    skill_dirs().into_iter().map(|d| d.join("herdr-pool/SKILL.md")).filter(|p| p.is_file()).collect()
 }
 
 pub fn skill(argv: &[String]) -> Result<i32> {
@@ -1040,7 +1052,7 @@ pub fn skill(argv: &[String]) -> Result<i32> {
         Some("install") => {
             let mut dirs: Vec<PathBuf> = a.list("dir").into_iter().map(PathBuf::from).collect();
             if dirs.is_empty() {
-                dirs = claude_dirs();
+                dirs = skill_dirs();
             }
             if dirs.is_empty() {
                 dirs.push(config::home().join(".claude/skills"));
@@ -1058,7 +1070,7 @@ pub fn skill(argv: &[String]) -> Result<i32> {
         }
         _ => {
             println!(
-                "herdr-pool skill            print the agent skill (also: herdr-pool --skill)\nherdr-pool skill install    install it for Claude Code in every ~/.claude*/skills (or --dir D)"
+                "herdr-pool skill            print the agent skill (also: herdr-pool --skill)\nherdr-pool skill install    install it in every ~/.claude*/skills and, for Codex, in\n                            ~/.agents/skills (or --dir D)"
             );
             Ok(if a.flag("help") { 0 } else { 2 })
         }
@@ -1102,6 +1114,19 @@ mod tests {
         let h = parse_health(&String::from_utf8_lossy(&out.stdout));
         assert_eq!(h.os, if cfg!(target_os = "macos") { "Darwin" } else if cfg!(windows) { "Windows" } else { "Linux" });
         assert!(h.has_git() && h.disk_gb.is_some(), "{}", String::from_utf8_lossy(&out.stdout));
+    }
+
+    #[test]
+    fn the_shared_skill_folder_needs_an_agent_that_reads_it() {
+        let home = std::env::temp_dir().join(format!("herdr-skills-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(shared_dir(&home), None);
+        std::fs::create_dir(home.join(".codex")).unwrap();
+        assert_eq!(shared_dir(&home), Some(home.join(".agents/skills")));
+        std::fs::remove_dir(home.join(".codex")).unwrap();
+        std::fs::create_dir_all(home.join(".agents/skills")).unwrap();
+        assert_eq!(shared_dir(&home), Some(home.join(".agents/skills")));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
