@@ -158,8 +158,6 @@ fn emulator_locks_count_only_while_an_emulator_holds_them() {
     let fixture = r#"
 import fcntl
 from tempfile import TemporaryDirectory
-gone = subprocess.Popen(["true"])
-gone.wait()
 with TemporaryDirectory() as tmp:
     multi, owner = Path(tmp, "multiinstance.lock"), Path(tmp, "hardware-qemu.ini.lock")
     multi.touch()
@@ -169,14 +167,17 @@ with TemporaryDirectory() as tmp:
             fcntl.flock(emulator, mode)
             assert in_use(multi), mode
         assert not in_use(multi), mode
-    owner.write_bytes(b"%d\0" % gone.pid)
-    assert not in_use(owner), "left behind by a crash"
     owner.write_bytes(b"%d\0" % os.getpid())
-    for name, held in (("qemu-system-x86", True), ("/sdk/emulator/qemu/qemu-system-aarch64", True),
-                       (None, True), ("python3", False)):
-        command = lambda *args, **kwargs: name
-        assert in_use(owner) is held, name
-    for unknown_owner in (b"", b"someone", b"0", b"-1", b"9" * 40):
+    assert not in_use(owner), "reused by this process"
+    owner.write_bytes(b"4321\0")
+    for rows, held in (("    1 init\n 4321 qemu-system-x86", True),
+                       ("4321 /sdk/emulator/qemu/qemu-system-aarch64\n14321 sh", True),
+                       ("4321 python3\n 5 qemu-system-x86", False),
+                       ("14321 qemu-system-x86\n43210 qemu-system-x86", False), (None, True)):
+        command = lambda *args, **kwargs: rows
+        assert in_use(owner) is held, rows
+    command = lambda *args, **kwargs: "1 init"
+    for unknown_owner in (b"", b"someone", b"0", b"-1"):
         owner.write_bytes(unknown_owner)
         assert in_use(owner), unknown_owner
     owner.unlink()
