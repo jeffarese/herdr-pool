@@ -95,7 +95,9 @@ while [ "$#" -ge 2 ]; do
   mode=$1
   program=$2
   shift 2
-  if ! find_program "$program"; then
+  hp_executable=$program
+  case ${program##*/} in agp-codex) hp_executable=${program%-codex} ;; esac
+  if ! find_program "$hp_executable"; then
     echo missing
   elif [ "$mode" = tool ] && [ "$program" = python3 ]; then
     if hp_agent_runtime; then echo installed; else echo missing; fi
@@ -103,6 +105,8 @@ while [ "$#" -ge 2 ]; do
     echo installed
   else
     case ${program##*/} in
+      agp) agp_status "$found" claude ;;
+      agp-codex) agp_status "$found" codex ;;
       codex) codex_status "$found" ;;
       claude) claude_status "$found" ;;
       *) echo unverified ;;

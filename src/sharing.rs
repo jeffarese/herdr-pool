@@ -120,6 +120,7 @@ pub fn cold_install_note(policy: &Policy, max_jobs: u32) -> Option<&'static str>
 
 pub fn login_fix(agent: &str) -> String {
     match readiness::basename(agent) {
+        "agp" | "agp-codex" => "check the selected provider in agp status on the host".into(),
         "codex" => "sign in on that computer with codex login".into(),
         "claude" => "sign in on that computer with claude auth login".into(),
         _ => "check that agent's login on that computer".into(),

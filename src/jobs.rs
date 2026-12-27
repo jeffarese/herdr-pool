@@ -66,7 +66,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
         (world, templates)
     };
     let mut program = a.rest.clone();
-    let resolved = Program::resolve(&program[0], &templates, &cfg.defaults);
+    let resolved = Program::launch(&program, &templates, &cfg.defaults)?;
     // Claude Code, which asks before working in a folder it hasn't seen.
     let claude = resolved.name() == "claude";
     let kind = resolved.kind;
@@ -498,13 +498,18 @@ fn footer(job: &str, machine: &str, snap: Option<&Snap>, reply: Option<&str>) ->
 /// Keep a footer out of option values even on an interactive launch that
 /// supplies a model, approval mode or sandbox policy but no initial task.
 fn task_at(program: &[String]) -> Option<usize> {
-    let codex = basename(program.first()?) == "codex";
-    let mut args = program.iter().enumerate().skip(1);
+    let launcher = basename(program.first()?);
+    let agp = launcher == "agp";
+    let agp_codex = agp && program.get(1).is_some_and(|word| word == "codex");
+    let codex = launcher == "codex" || agp_codex;
+    let mut args = program.iter().enumerate().skip(1 + usize::from(agp_codex));
     let mut task = None;
     while let Some((i, word)) = args.next() {
         match word.as_str() {
             "--" => return args.next_back().map(|(i, _)| i).or(task),
-            "--model" | "-m" | "--permission-mode" | "--allowedTools" | "--allowed-tools" | "--disallowedTools"
+            "--on-limit" | "--max-wait" | "--dock" | "--policy" | "--accounts" | "--exclude" | "--as" | "--max-usage" if agp => { args.next(); }
+            "exec" | "e" | "resume" | "review" if codex && task.is_none() => {}
+            "--effort" | "--model" | "-m" | "--permission-mode" | "--allowedTools" | "--allowed-tools" | "--disallowedTools"
             | "--disallowed-tools" | "--tools" | "--add-dir" | "--append-system-prompt" | "--system-prompt"
             | "--settings" | "--mcp-config" | "--agent" | "--sandbox" | "--ask-for-approval" | "--profile"
             | "--config" | "--cd" => { args.next(); }
@@ -1521,6 +1526,10 @@ mod tests {
 
     #[test]
     fn the_task_is_the_last_word_that_is_not_a_flag() {
+        assert_eq!(task_at(&s(&["agp", "codex"])), None);
+        assert_eq!(task_at(&s(&["agp", "codex", "--dock", "hidden", "exec"])), None);
+        assert_eq!(task_at(&s(&["agp", "codex", "exec", "Fix it"])), Some(3));
+        assert_eq!(task_at(&s(&["agp", "--on-limit", "wait", "-p", "Fix it"])), Some(4));
         assert_eq!(task_at(&s(&["claude", "Fix it", "--verbose"])), Some(1));
         assert_eq!(task_at(&s(&["claude", "--model", "opus", "Fix it"])), Some(3));
         assert_eq!(task_at(&s(&["claude"])), None);
