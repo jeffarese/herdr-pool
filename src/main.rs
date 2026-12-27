@@ -9,6 +9,7 @@
 mod error;
 pub mod activity;
 mod args;
+mod capabilities;
 pub mod capacity;
 mod config;
 pub mod context;
@@ -76,7 +77,8 @@ const GROUPS: &[(&str, &[Command])] = &[
         &[
             ("panel", "[--once]", "see work, edit roles, pause starts and set limits"),
             ("init", "[--share]", "connect machines and choose agent hosts and helpers"),
-            ("status", "", "work, free slots, CPU and memory on each computer"),
+            ("capabilities", "", "check SDKs, toolchains and available devices"),
+        ("status", "", "work, free slots, CPU and memory on each computer"),
             ("add", "[ssh-target]", "add a machine (no target: pick from those found)"),
             ("doctor", "[--fix]", "check tools, agent logins and helper connections"),
             ("refresh", "", "refresh login PATHs and agent host templates"),
@@ -161,6 +163,7 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
         "__sharing-check" => sharing::check_here(rest),
         "init" => onboard::init(rest),
         "panel" => panel::run(rest),
+        "capabilities" => capabilities::command(rest),
         "status" | "st" => fleet::status(rest),
         "run" => jobs::run(rest),
         "exec" => exec::command(rest),

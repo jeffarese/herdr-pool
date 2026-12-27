@@ -1,0 +1,211 @@
+"""Read-only inventory on the candidate. Never start devices or query accounts."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+
+home = Path.home()
+request = json.loads(sys.argv[1])
+all_facts = not request
+wanted = {s.split("=")[0] for s in request}
+features, metrics, devices, env, unknown = {}, {}, [], {}, set()
+system = platform.system()
+
+
+def want(*names):
+    return all_facts or bool(wanted.intersection(names))
+
+
+def add(name, value="yes"):
+    value = str(value)
+    if re.fullmatch(r"[a-zA-Z0-9._+-]{1,48}", value):
+        features.setdefault(name, set()).add(value)
+
+
+def command(*args, environment=None, timeout=1.1):
+    try:
+        # Never pass machine or account details to the coordinator.
+        p = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=timeout, env=environment)
+        if p.returncode == 0 and len(p.stdout) <= 4 * 1024 * 1024:
+            return p.stdout.decode("utf-8", "replace").strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def version(text):
+    match = re.search(r"\b(?:v)?(\d+(?:\.\d+){0,3})\b", text or "")
+    return match.group(1) if match else None
+
+
+def device(kind, release, ident):
+    # Documents only carry opaque keys. Never output identifiers in diagnostics.
+    key = hashlib.sha256((kind + ":" + ident).encode()).hexdigest()
+    devices.append(dict(kind=kind, version=release, id=ident, key=key))
+    add(kind, release)
+
+
+def ios():
+    if system != "Darwin":
+        return
+    paths = [os.getenv("DEVELOPER_DIR"), command("xcode-select", "-p"),
+             "/Applications/Xcode.app/Contents/Developer"]
+    developer = next((p for p in paths if p and Path(p, "usr/bin/xcodebuild").is_file()), None)
+    if not developer:
+        return
+    xenv = dict(os.environ, DEVELOPER_DIR=developer)
+    sdk = command("xcrun", "--sdk", "iphoneos", "--show-sdk-version", environment=xenv)
+    build = command("xcodebuild", "-version", environment=xenv, timeout=2.0)
+    if not sdk or not version(build) or command("xcodebuild", "-checkFirstLaunchStatus", environment=xenv, timeout=2.0) is None:
+        unknown.update(("xcode", "ios-sdk", "ios-simulator"))
+        return
+    add("ios-sdk", sdk)
+    add("xcode", version(build))
+    env["DEVELOPER_DIR"] = developer
+    if not want("ios-simulator", "ios-runtime"):
+        return
+    if not command("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version", environment=xenv):
+        unknown.add("ios-simulator")
+        return
+    raw = command("xcrun", "simctl", "list", "--json", environment=xenv, timeout=2.5)
+    result = json.loads(raw or "{}")
+    for item in result["runtimes"]:
+        rid = item["identifier"]
+        if item.get("isAvailable") is not True or not rid.startswith("com.apple.CoreSimulator.SimRuntime.iOS-"):
+            continue
+        release = item["version"]
+        add("ios-runtime", release)
+        for target in result["devices"].get(rid, []):
+            if target.get("isAvailable") is True and target.get("state") == "Shutdown":
+                ident = target["udid"]
+                if re.fullmatch("[0-9a-fA-F-]{36}", ident):
+                    device("ios-simulator", release, ident.upper())
+
+
+def jdk():
+    candidates = [os.getenv("JAVA_HOME")]
+    javac = shutil.which("javac")
+    if javac and not (system == "Darwin" and javac == "/usr/bin/javac"):
+        candidates.append(Path(javac).resolve().parent.parent)
+    for pattern in ("/opt/homebrew/opt/openjdk*/libexec/openjdk.jdk/Contents/Home",
+                    "/Library/Java/JavaVirtualMachines/*/Contents/Home", "/usr/lib/jvm/*"):
+        candidates.extend(sorted(Path("/").glob(pattern[1:])))
+    expected = next((x.partition("=")[2] for x in request if x.startswith("jdk=")), "")
+    versions = {}
+    for folder in filter(None, candidates):
+        folder = Path(folder)
+        release = folder / "release"
+        if not (release.is_file() and os.access(folder / "bin/javac", os.X_OK)
+                and os.access(folder / "bin/java", os.X_OK)):
+            continue
+        found = re.search(r'^JAVA_VERSION="(\d+)', release.read_text()[:16384], re.M)
+        if found:
+            major = found.group(1)
+            versions.setdefault(major, str(folder))
+            add("jdk", major)
+    if versions:
+        preferred = expected or ("17" if "17" in versions else next(iter(versions)))
+        if preferred in versions:
+            env["JAVA_HOME"] = versions[preferred]
+
+
+def android():
+    roots = [os.getenv("ANDROID_HOME"), os.getenv("ANDROID_SDK_ROOT"), home / "Library/Android/sdk",
+             home / "Android/Sdk", home / "Android/sdk", "/opt/homebrew/share/android-commandlinetools",
+             "/usr/local/share/android-commandlinetools", "/opt/android-sdk", "/usr/lib/android-sdk"]
+    root = next((Path(p) for p in roots if p and (Path(p) / "platforms").is_dir()), None)
+    if not root:
+        return
+    env["ANDROID_HOME"] = str(root)
+    builds = [p for p in (root / "build-tools").glob("*") if
+              all(os.access(p / t, os.X_OK) for t in ("aapt2", "d8"))]
+    if builds and "JAVA_HOME" in env:
+        for folder in (root / "platforms").glob("android-*"):
+            if (folder / "android.jar").is_file():
+                add("android-sdk", folder.name[8:])
+    for image in (root / "system-images").glob("android-*/*/*/system.img"):
+        add("android-image", image.parts[-4][8:])
+    if not want("android-emulator", "android-accel"):
+        return
+    emulator = root / "emulator/emulator"
+    if not os.access(emulator, os.X_OK):
+        return
+    aenv = dict(os.environ, ANDROID_HOME=str(root), ANDROID_SDK_ROOT=str(root))
+    result = command(emulator, "-accel-check", environment=aenv)
+    if result is None:
+        unknown.add("android-accel")
+        unknown.add("android-emulator")
+        return
+    if not re.search(r"(?m)^\s*0\s*$", result):
+        return
+    add("android-accel")
+    if not os.access(root / "platform-tools/adb", os.X_OK):
+        return
+    names = command(emulator, "-list-avds", environment=aenv)
+    if names is None:
+        unknown.add("android-emulator")
+        return
+    user = Path(os.getenv("ANDROID_EMULATOR_HOME") or os.getenv("ANDROID_USER_HOME") or home / ".android")
+    avds = Path(os.getenv("ANDROID_AVD_HOME") or user / "avd")
+    for name in names.splitlines():
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,89}", name):
+            continue
+        ini = avds / (name + ".ini")
+        if not ini.is_file():
+            continue
+        settings = dict(line.split("=", 1) for line in ini.read_text().splitlines() if "=" in line)
+        path = Path(settings.get("path", avds / (name + ".avd")))
+        config = path / "config.ini"
+        if not path.is_absolute() or not config.is_file() or any(path.glob("*.lock")):
+            continue
+        match = re.search(r"^image\.sysdir\.1\s*=\s*(system-images/android-([0-9.]+)/[\w.-]+/([\w-]+))/?\s*$",
+                          config.read_text(), re.M)
+        if match and (root / match[1] / "system.img").is_file():
+            if match[3] in {"arm64": ["arm64-v8a"], "aarch64": ["arm64-v8a"],
+                            "x86_64": ["x86_64", "x86"]}.get(platform.machine(), []):
+                device("android-emulator", match[2], name)
+
+
+def graphics():
+    if shutil.which("nvidia-smi"):
+        sizes = command("nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits")
+        if sizes and all(n.strip().isdigit() for n in sizes.splitlines()):
+            add("gpu", "nvidia")
+            metrics["vram-mib"] = max(int(n) for n in sizes.splitlines())
+            if shutil.which("nvcc"):
+                add("cuda")
+        else:
+            unknown.update(("gpu", "vram-mib", "cuda"))
+
+
+def probe():
+    tools = {"git", "python3", "node", "npm", "pnpm", "bun", "go", "cargo", "rustc", "dotnet",
+             "make", "cmake", "gradle", "adb", "docker", "flutter", "swift", "playwright"}
+    tools.update(q[5:] for q in request if q.startswith("tool="))
+    for tool in sorted(tools):
+        if shutil.which(tool):
+            add("tool", tool)
+    metrics["disk-gib"] = shutil.disk_usage(home).free // (1024 ** 3)
+    for names, check in [
+        (("jdk", "android-sdk"), jdk),
+        (("android-sdk", "android-image", "android-accel", "android-emulator"), android),
+        (("ios-sdk", "ios-simulator", "ios-runtime", "xcode"), ios),
+        (("gpu", "cuda", "vram-mib"), graphics),
+    ]:
+        if want(*names):
+            try:
+                check()
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                unknown.update(names)
+    print(json.dumps(dict(features={k: sorted(v) for k, v in features.items()}, metrics=metrics,
+                          devices=devices[:128], env=env, unknown=sorted(unknown)), separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    probe()
