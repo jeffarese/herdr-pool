@@ -425,6 +425,10 @@ machine's system.
 
 ## Development
 
+The [three-core workflow test](docs/three-core-test.md) covers shared
+placement and the live panel with stand-in agents. Use
+`sh tests/integration.sh --fixture` after a release build to run it without hc.
+
 ```sh
 cargo test                                       # unit tests, real git included
 cargo build --release && sh tests/integration.sh  # end to end with real hc
