@@ -156,6 +156,11 @@ pub struct Report {
 }
 
 impl Report {
+    /// Leave room in the five-second load TTL for scoring and reservation.
+    pub(crate) fn refresh_after_discovery(&self) -> bool {
+        self.observed_at.elapsed() >= Duration::from_secs(3)
+    }
+
     /// Admission reuses the original observation time across CAS retries.
     pub fn fresh_load(&self) -> Option<&Load> {
         self.load.as_ref().filter(|_| {

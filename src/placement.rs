@@ -269,7 +269,7 @@ impl<'a> Planner<'a> {
                 .iter()
                 .flatten()
                 .filter_map(|c| c.report.as_ref())
-                .any(|r| r.observed_at.elapsed() >= Duration::from_secs(3))
+                .any(|r| r.refresh_after_discovery())
             {
                 self.probe_candidates(world, &mut candidates, &budget(self.until), true);
                 for c in candidates.iter_mut().flatten() {

@@ -178,8 +178,11 @@ def rpc(method, p):
             with state() as s:
                 checks = s.setdefault("inventory", [])
                 checks.append(name)
+                delayed = case == "slow-inventory" and name == "mini" and checks.count(name) == 2
                 missing = case == "lost-device" and checks.count(name) > 1
                 busy = bool(s["runs"]) or case == "already-busy"
+            if delayed:
+                time.sleep(5.5)
             devices = [] if name != "mini" or missing else [
                 dict(kind="android-emulator", id="Pixel_35", version="35", key="a"*64,
                      idle=not (busy and case in ("already-busy", "booted")))]
@@ -588,7 +591,11 @@ def capabilities():
     assert "missing capability" in cli("run", "--on", "studio", "--require", "os=macos", "true", expected=1)
     assert "requires cores=5" in cli("test", "--on", "mini", "--require", "cores=5", "true", tree=True, expected=1)
     assert not snapshot()["ships"] and not snapshot()["runs"]
-    req = ["--require", "android-emulator=35", "--require", "jdk=17"]
+    req = ["--require", "android-emulator=35,cores=4", "--require", "jdk=17"]
+    rows = json.loads(cli("capabilities", "--on", "mini,studio", *req, "--json", case="slow-inventory"))["machines"]
+    phone, = [r for r in rows if r["name"] == "mini"]
+    assert phone["matches"] and phone["compute"]["ready"] and phone["age_ms"] < 5000, phone
+    reset()
     with state() as s:
         policy(s, "mini")["limits"]["max_jobs"] = 2
     job, = json.loads(cli("run", "--json", *req, "java", case="slow-inventory"))
