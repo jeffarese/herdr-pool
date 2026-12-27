@@ -488,6 +488,26 @@ def sharing():
     assert not reservations(snapshot(), "mini")
 
 
+def providers():
+    reset()
+    with state() as s:
+        policy(s, "studio")["agents"] = ["agp", "agp-codex"]
+        s["logins"]["studio"] = "signed_in"
+    cli("run", "--on", "studio", "agp", "codex")
+    s = snapshot()
+    assert s["runs"][0]["argv"] == ["agp", "codex"]
+    assert s["probes"] == [["studio", "agent", "agp-codex"]] * 2
+    assert "limit reached" in cli("run", "--on", "studio", "agp", "-p", "check", expected=1)
+    assert snapshot()["probes"] == s["probes"]
+    reset()
+    with state() as s:
+        policy(s, "studio")["agents"] = ["agp"]
+        s["logins"]["studio"] = "signed_in"
+    assert "does not host" in cli("run", "agp", "codex", expected=1)
+    assert "no longer" in cli("run", "agp", "-p", "check", case="login-lost", expected=1)
+    assert not snapshot()["runs"] and not reservations(snapshot(), "studio")
+
+
 def capabilities():
     reset()
     assert "missing capability" in cli("run", "--on", "studio", "--require", "os=macos", "true", expected=1)
@@ -649,7 +669,7 @@ if __name__ == "__main__":
             repo, cfg, env, processes = root / "orchard", root / "config.toml", {}, []
             setup()
             try:
-                for test in (routing, sharing, lanes, races, compatibility, capabilities):
+                for test in (routing, sharing, lanes, races, compatibility, capabilities, providers):
                     if len(sys.argv) == 2 or test.__name__ in sys.argv[2:]:
                         test()
                         print("ok", test.__name__, flush=True)

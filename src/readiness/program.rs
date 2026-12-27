@@ -66,7 +66,8 @@ impl Program {
                         if !word.contains('=') { args.next(); }
                     }
                     "exec" if codex => break,
-                    "setup" | "add" | "adopt" | "settings" | "exec" | "reset" | "resets" | "dashboard" | "hook"
+                    "status" | "pick" | "doctor" | "learn" | "_learn" | "_nudge" | "help" | "--help" | "-h" | "--version" | "-V"
+                    | "setup" | "add" | "adopt" | "settings" | "exec" | "reset" | "resets" | "dashboard" | "hook"
                     | "herdr" | "skill" | "bg" | "--bg" | "login" | "logout" => fail!("run AGP management commands on the host"),
                     _ => break,
                 }

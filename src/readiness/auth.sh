@@ -68,7 +68,7 @@ agp_status() {
   hp_find_python || { echo unverified; return; }
   case "$1" in /*) ;; *) echo unverified; return ;; esac
   "$hp_python" -I -S -c '
-import json, os, shutil, subprocess, sys
+import json, os, shutil, subprocess, sys, time
 def check():
     provider = sys.argv[2]
     if not shutil.which(provider):
@@ -98,7 +98,10 @@ def check():
         return "expired" if isinstance(token, dict) and "Expired" in token else "unverified"
     if selected["usable"] is not True or selected["limited"] is not None:
         return "unverified"
-    return "signed_in" if type(token["Valid"]["expires_at"]) is int else "unverified"
+    expiry = token["Valid"]["expires_at"]
+    if type(expiry) is not int:
+        return "unverified"
+    return "signed_in" if expiry > time.time() else "expired"
 try:
     result = check()
 except Exception:
