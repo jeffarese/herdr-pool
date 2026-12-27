@@ -56,7 +56,7 @@ const GROUPS: &[(&str, &[Command])] = &[
     (
         "Follow it",
         &[
-            ("ls", "", "jobs on every machine"),
+            ("ls", "[--all]", "job addresses, checks and earlier results"),
             ("wait", "[job...]", "until jobs stop working"),
             ("diff", "<job>", "its changes so far"),
             ("cat", "<job> <path>", "a file from its work tree"),
@@ -65,7 +65,7 @@ const GROUPS: &[(&str, &[Command])] = &[
     (
         "Bring it back",
         &[
-            ("pull", "<job>", "its work as branch pool/<job> (--apply: into your tree)"),
+            ("pull", "<job>", "collect branch pool/<job> and optionally apply it"),
             ("results", "[operation]", "list held check results or save one as a patch"),
             ("rm", "<job...>", "end it and give its tree back"),
             ("gc", "", "clean up finished work"),
@@ -74,14 +74,14 @@ const GROUPS: &[(&str, &[Command])] = &[
     (
         "Machines",
         &[
-            ("panel", "[--once]", "live computers, agent readiness and work"),
+            ("panel", "[--once]", "see work, edit roles, pause starts and set limits"),
             ("init", "[--share]", "connect machines and choose agent hosts and helpers"),
-            ("status", "", "every machine: room, CPU, memory"),
+            ("status", "", "work, free slots, CPU and memory on each computer"),
             ("add", "[ssh-target]", "add a machine (no target: pick from those found)"),
             ("doctor", "[--fix]", "check tools, agent logins and helper connections"),
             ("refresh", "", "refresh login PATHs and agent host templates"),
-            ("repos", "[rm [repo]]", "what each machine keeps of your repositories; rm deletes it"),
-            ("skill", "[install]", "the agent skill: print it, or install it for Claude Code"),
+            ("repos", "[rm [repo]]", "list or remove retained copies of repositories"),
+            ("skill", "[install]", "print the agent skill or install it for Claude Code"),
         ],
     ),
 ];
@@ -93,9 +93,9 @@ fn usage() -> String {
         true => format!(
             "\n{}  {}\n",
             ui::paint(ui::Tone::Badge, " herdr-pool "),
-            ui::dim("your machines as one pool for coding agents and test runs, on herdr-core")
+            ui::dim("one pool for coding agents and test runs on herdr-core")
         ),
-        false => "herdr-pool: your machines as one pool for coding agents and test runs (on herdr-core)\n".into(),
+        false => "herdr-pool  one pool for coding agents and test runs on herdr-core\n".into(),
     };
     for (group, cmds) in GROUPS {
         out += &format!("\n{}\n", if pretty { ui::bold(group) } else { group.to_string() });
@@ -108,8 +108,9 @@ fn usage() -> String {
             out += &format!("  {shown}{}  {what}\n", " ".repeat(width.saturating_sub(call.len())));
         }
     }
-    let foot = "<command> --help: its options · help config: the config file · --skill: what agents read";
-    out += &format!("\n{}\n", if pretty { ui::dim(foot) } else { foot.to_string() });
+    out += "\nRun herdr-pool help sharing to use one agent login with compute helpers.\n";
+    let foot = "<command> --help  ·  help config  ·  --skill";
+    out += &format!("{}\n", if pretty { ui::dim(foot) } else { foot.to_string() });
     if !config::path().exists() {
         let new = "New here? herdr-pool init sets the pool up.";
         out += &match pretty {
@@ -183,6 +184,10 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
         }
         "help" if rest.first().map(String::as_str) == Some("config") => {
             println!("{}", config::HELP);
+            Ok(0)
+        }
+        "help" if rest.first().map(String::as_str) == Some("sharing") => {
+            println!("{}", sharing::WALKTHROUGH);
             Ok(0)
         }
         "help" | "--help" | "-h" => {

@@ -191,7 +191,7 @@ class Task:
               " parent report, protected diff and pull", flush=True)
 
 
-def workflow(c):
+def setup_workflow(c):
     c.share(AGENTS)
     if c.host == "laptop":
         # Seed the ready tree before applying CPU pressure. The agent runs
@@ -200,6 +200,10 @@ def workflow(c):
         finished(c, "seed")
         c.cli("rm", "seed")
         (c.homes["laptop"] / "load").write_text("12.8\n")
+
+
+def workflow(c):
+    setup_workflow(c)
     for agent in AGENTS:
         task = Task(c, agent)
         task.ordinary(1, 80)

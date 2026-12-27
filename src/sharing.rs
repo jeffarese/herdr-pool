@@ -29,13 +29,38 @@ pub const DISCLOSURE: &[&str] = &[
     "Only hosts get templates. Logins and profiles stay on the signed-in host.",
 ];
 
-pub(crate) const HELP: &str = "herdr-pool init --share [--host MACHINE=AGENTS ...] [--helper MACHINE ...] [--require TOOL ...] [--yes]
+pub(crate) const WALKTHROUGH: &str = "One agent login, extra computers for checks
+Live signed-in Codex and Claude Code sessions remain unverified.
+
+Connect trusted computers with hc. They can keep Git history, edits and builds.
+Sign in on the agent host only. Use the same herdr-pool build there and on
+the laptop. The host needs a direct hc link to each helper. Match OS, CPU
+architecture and project tools. Helpers need Git and Python 3 for checks.
+
+  herdr-pool init --share      # choose local or studio as host, mini as helper
+  herdr-pool doctor --refresh  # check sign-in and direct connections
+  herdr-pool run --name parser codex \"Check the parser\"
+  herdr-pool panel             # see where checks run, e to pause or edit
+  herdr-pool ls --all          # find the agent address for hc attach
+  herdr-pool wait parser --tail 20
+  herdr-pool diff parser --stat
+  herdr-pool pull parser       # collect branch pool/parser on the laptop
+  herdr-pool rm parser         # release the tree after collecting the work
+
+In the agent tree, an approved check like pytest -q can use mini automatically.
+Shell startup or interactive input can keep it on the host. See help config
+to keep checks local. Use herdr-pool results for changes held on a helper.
+For scripts see init --help and panel --json. To restore native launches,
+use herdr-pool init --unshare. Existing copies and hc links remain.";
+
+pub(crate) const HELP: &str = "herdr-pool init --share [--host MACHINE=AGENTS ...] [--helper MACHINE ...]
+                        [--require TOOL ...] [--yes]
 herdr-pool init --unshare [--on MACHINE,...] [--yes]
 
 Use existing hc connections. Run init --share at a terminal to pick hosts
 and trusted helpers. To script the same setup, name them explicitly.
 
-  --host studio=codex,claude   host these agents, or use local for this laptop
+  --host studio=codex,claude   run signed-in agents here, or use local
   --helper mini                lend compute and approve it for the named hosts
   --require cargo              check a tool on all named helpers before saving
   --unshare                    restore native launches on all or --on machines
@@ -45,7 +70,12 @@ A new host also takes compute for installs, local checks and direct pool
 commands. Repeating --host preserves saved compute opt-outs, pauses and
 limits. To grant compute explicitly, also pass --helper for that host.
 The laptop coordinates unless you select it. Other unnamed peers keep
-their policies. Without --yes a script previews the plan without saving.";
+their policies. Without --yes a script previews changes and exits 2.
+
+Choose the line matching your login. The host needs a direct hc link to mini.
+  herdr-pool init --share --host local=codex --helper mini --yes
+  herdr-pool init --share --host studio=codex --helper mini --yes
+See herdr-pool help sharing for requirements and a first run.";
 
 pub(crate) fn snapshot(hc: &mut impl Documents, m: &Machine) -> Result<Snapshot> {
     Snapshot::read(hc, m).map_err(|e| {

@@ -1,14 +1,53 @@
-# The README's demo
+# Reproduce the synthetic demos
 
-The [video](../media/demo.mp4) and stills on the [README](../../README.md) are one real run of herdr-pool
-against a pool that is synthetic from end to end. Nothing in them comes from a real machine, repository or
-person.
+## One-login panel
 
-**Real:** herdr-pool (this repository's release build) and hc, and everything they do: placing jobs,
-snapshots of the work tree, bundles, mirrors and work trees, dependency installs, the test shards and their
-vitest runs, the agents' edits and test runs in their trees, `diff` and `pull`.
+The [panel in the README](../../README.md#run-and-follow-a-task) shows
+`parser-codex` running on `studio`. Its ordinary `pytest -q` check runs
+on `mini`. The laptop can send work without hosting an agent or taking
+checks. The second example hosts the agent on the laptop, where CPU
+pressure blocks new compute but the agent's work tree is ready.
 
-**Synthetic:**
+From the checkout, use Git, Bash, Python 3.9 or later and Rust 1.85 or
+later. Run these commands without signing in to an agent or starting hc.
+
+```sh
+cargo build --locked
+python3 -I -S docs/demo/panel.py target/debug/herdr-pool
+python3 -I -S docs/demo/panel.py target/debug/herdr-pool --host laptop
+```
+
+[The driver](panel.py) prints the live panel at 80×24 and 120×36 in
+plain text. Use a wide terminal to avoid wrapping. Both views show the
+same check. Look under **Work** for the agent and check addresses. Use
+the addresses printed in your own session for `hc attach`. These demo
+terminals are gone when the script finishes.
+
+The [three-computer fixture](../three-core-test.md) creates private homes,
+a Git repo, synthetic logins and a Codex stand-in. It simulates hc and
+load readings. The real pool binary runs in a pseudo-terminal. The test
+process identifies which computer received the edit, independently of
+the panel. The driver releases the check, verifies a passing result, a
+parent report and a pull, then cleans up. For both stand-ins, the pause
+editor and shell profiles, run `cargo test --locked --test journey`.
+For result recovery, run `cargo test --locked --test exec recover_interrupted_artifact_transfer`.
+
+**Signed-in Codex and Claude Code both remain unverified.** These demos
+cannot confirm either agent's usual approvals or shell environment.
+See the [verification record for each CLI](../live-handoff.md#verification-status).
+
+## Native placement video
+
+The [video](../media/demo.mp4) and stills in [A session](../../README.md#a-session)
+show the earlier workflow with sharing off. Two machines can each start
+a scripted agent. This recording uses real hc with a synthetic repository,
+agents and load readings. It is independent of the one-login panel above.
+
+The release build of herdr-pool and hc place the jobs, ship snapshots,
+create work trees, install dependencies, split and run the Vitest suite,
+then show the diff and bring the work back with `pull`.
+
+### How the video is staged
 
 - **The machines.** laptop, studio and mini are three hc cores on one Mac, like the integration suite's, each
   with its own home folder and core name. herdr-pool asks a machine for its cores, memory, chip and load with
@@ -28,7 +67,7 @@ vitest runs, the agents' edits and test runs in their trees, `diff` and `pull`.
 hc, herdr-pool, git, npm and Claude Code's config all live in one folder under `/tmp`: nothing of yours is
 read or written, and your own hc sessions don't show.
 
-## Record it again
+### Record it again
 
 ```sh
 brew install vhs          # it also needs ffmpeg; and node, and python3 with Pillow
@@ -42,7 +81,7 @@ pool in use has. It records [demo.tape](demo.tape) with [VHS](https://github.com
 screenshots into `docs/media` with [stills.py](stills.py), and stops the pool. The tape's first lines end
 its shell if the demo's environment isn't in place, so a take can never reach your own machines.
 
-## Look around
+### Look around
 
 In a shell you can close afterwards (`env.sh` changes its HOME and PATH):
 

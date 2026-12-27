@@ -26,7 +26,8 @@ Git identities and the Claude Code skill. Run again to check the pool.
   --yes    add only the machines named and fix what can be fixed
            sharing still needs an explicit --share and named hosts";
 
-pub const ADD_HELP: &str = "herdr-pool add [ssh-target] [--name N] [--tags a,b] [--max-agents N] [--max-jobs N]
+pub const ADD_HELP: &str = "herdr-pool add [ssh-target] [--name N] [--tags a,b] [--defer] [--yes]
+               [--max-agents N] [--max-jobs N]
 herdr-pool add --via '<command>' --name N ... [--defer] [--yes]
 
 Connect one computer and record its pool settings. With no target at a
@@ -881,7 +882,7 @@ pub fn skill(yes: bool) -> Result<()> {
     }
     let where_: Vec<String> = missing.iter().map(|d| tilde(&d.to_string_lossy())).collect();
     let q = format!("Install the herdr-pool skill for Claude Code ({})?", where_.join(", "));
-    let about = "it teaches agents the pool: about 700 tokens, read only when a task calls for it";
+    let about = "it teaches agents how to start, follow and collect work when a task calls for it";
     let go = match yes {
         true => had_claude,
         false => agree(false, &q, about, "herdr-pool skill install")?,
