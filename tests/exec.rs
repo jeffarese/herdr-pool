@@ -96,6 +96,11 @@ fn exit_releases_compute_before_collection() {
 }
 
 #[test]
+fn slow_staging_preserves_one_fallback_and_records_late_denial() {
+    exercise(0, "late");
+}
+
+#[test]
 fn edit_during_transfer_and_ownership_loss() {
     exercise(1, "revalidation");
 }

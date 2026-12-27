@@ -173,7 +173,7 @@ impl Call<'_> {
     }
 
     fn during_admission(&self, entry: Entry) {
-        if let Ok(mut hc) = Hc::connect_until(&self.budget.admission.capped(Duration::from_millis(180))) {
+        if let Ok(mut hc) = Hc::connect_until(&self.budget.admission.capped(Duration::from_millis(400))) {
             let _ = entry.record_with(&mut hc);
         }
     }
@@ -187,9 +187,9 @@ impl Call<'_> {
             reason
         };
         let entry = self.entry(State::NeverStarted).because(reason);
-        // Reconnect once for bookkeeping only, under the original clock.
+        // Both bookkeeping attempts share one short window, including after a slow checkout.
+        let limit = &self.budget.reporting();
         for _ in 0..2 {
-            let limit = &self.budget.report;
             if limit.remaining().is_zero()
                 || Hc::connect_until(limit).and_then(|mut hc| entry.record_with(&mut hc)).is_ok()
             {

@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 pub(super) struct Budget {
     pub admission: Deadline,
-    pub report: Deadline,
     pub start: Option<Deadline>,
     queue: bool,
 }
@@ -28,10 +27,23 @@ impl Budget {
         });
         Self {
             admission: Deadline::new(now + admission),
-            report: Deadline::new(now + admission + timeout.map_or(Duration::from_millis(200), |_| margin / 2)),
             start: end.map(|limit| Deadline::new(limit - margin / 2)),
             queue: timeout.is_some(),
         }
+    }
+
+    // Staging is outside the queueing window. A confirmed non-start can
+    // still require a local launch or a final activity write. Neither may
+    // extend the caller's deadline or reopen the helper queue.
+    fn remaining_phase(&self, allowance: Duration) -> Deadline {
+        match &self.start {
+            Some(end) => end.capped(allowance),
+            None => Deadline::new(Instant::now() + allowance),
+        }
+    }
+
+    pub(super) fn reporting(&self) -> Deadline {
+        self.remaining_phase(Duration::from_millis(500))
     }
 
     pub fn transport(&self) -> Result<Hc> {
@@ -86,8 +98,7 @@ impl Call<'_> {
         Ok(Snapshot { sha, plan, outputs })
     }
 
-    fn local_permit(&self) -> std::result::Result<Permit, Reason> {
-        let limit = &self.budget.admission;
+    fn local_permit(&self, limit: &Deadline) -> std::result::Result<Permit, Reason> {
         let mut hc = Hc::connect_until(limit).map_err(|_| Reason::TimedOut)?;
         let report = readiness::fresh(&mut hc, self.host, &readiness::Request::default(), &Env::new(), limit)
             .map_err(|_| Reason::Disconnected)?;
@@ -100,7 +111,7 @@ impl Call<'_> {
         };
         capacity::reserve(&mut hc, self.host, &self.job, request).map_err(|_| {
             if hc.disconnected() {
-                if let Ok(mut hc) = Hc::connect_until(&self.budget.report) {
+                if let Ok(mut hc) = Hc::connect_until(&self.budget.reporting()) {
                     let _ = capacity::abandon_unsent(&mut hc, self.host, &self.job);
                 }
                 Reason::LostReply
@@ -119,6 +130,7 @@ impl Call<'_> {
                 return Err(self.stopped(Reason::TimedOut));
             }
             self.parent.check().map_err(|r| self.stopped(r))?;
+            let mut unsent = false;
             let reason = match self.snapshot(project) {
                 Ok(snapshot) => {
                     let mut targets = self.job.clone();
@@ -140,7 +152,14 @@ impl Call<'_> {
                         targets.targets.remove(&dest.machine.id);
                         match self.remote(project, &snapshot, dest)? {
                             super::remote::Attempt::Done(outcome) => return Ok(outcome),
-                            super::remote::Attempt::Unavailable(r) => why = r,
+                            super::remote::Attempt::Unavailable(r) => {
+                                // Only returned after abandon_unsent and before terminal.run.
+                                unsent = true;
+                                why = r;
+                                if limit.remaining().is_zero() {
+                                    break;
+                                }
+                            }
                         }
                     }
                     why
@@ -153,8 +172,15 @@ impl Call<'_> {
             if signal::stopped() {
                 return Err(self.stopped(Reason::Cancelled));
             }
-            match self.local_permit() {
-                Ok(permit) => return self.local(permit, reason, project),
+            let fallback;
+            let local = if unsent && limit.remaining() < Duration::from_millis(1200) {
+                fallback = self.budget.remaining_phase(Duration::from_millis(1200));
+                &fallback
+            } else {
+                limit
+            };
+            match self.local_permit(local) {
+                Ok(permit) => return self.local(permit, reason, project, local),
                 Err(Reason::NoCapacity) => {}
                 Err(why) => return Err(self.stopped(why)),
             }
