@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
-const BUDGET: Duration = Duration::from_millis(2400);
+pub const BUDGET: Duration = Duration::from_millis(2400);
 const TTL: Duration = Duration::from_secs(5);
 const MAX_WORKERS: usize = 8;
 const HOST: &str = include_str!("readiness/host.sh");
