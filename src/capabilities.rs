@@ -1,6 +1,7 @@
 //! Capability checks are explicit. Ordinary placement never launches SDK
 //! tools. Paths and device identities stay out of public reports.
 use crate::args::{self, Args};
+use crate::capacity::{self, Capacity};
 use crate::config;
 use crate::error::{Error, Result};
 use crate::hc::{Deadline, Env, Hc};
@@ -212,34 +213,44 @@ impl Inventory {
         }
     }
 
-    pub fn check(&self, req: &Requirements) -> Result<()> {
+    fn evaluate(&self, req: &Requirements) -> std::result::Result<(), (&'static str, String)> {
         for item in &req.0 {
             let (key, value) = item
                 .split_once('=')
                 .map_or((item.as_str(), None), |(k, v)| (k, Some(v)));
             if self.unknown.contains(key) {
-                fail!("unknown capability {key}");
+                return Err(("unknown", format!("unknown capability {key}")));
             }
             if METRIC.contains(&key) {
                 let have = self
                     .metrics
                     .get(key)
-                    .ok_or_else(|| Error::new(format!("unknown resource {key}")))?;
+                    .ok_or_else(|| ("unknown", format!("unknown resource {key}")))?;
                 if *have < value.unwrap_or_default().parse::<u64>().unwrap_or(u64::MAX) {
-                    fail!("requires {item} (available {have})");
+                    return Err((
+                        "insufficient",
+                        format!("requires {item} (available {have})"),
+                    ));
                 }
             } else if !self
                 .features
                 .get(key)
                 .is_some_and(|vs| value.is_none_or(|v| vs.contains(v)))
             {
-                fail!("missing capability {item}");
+                return Err(("missing", format!("missing capability {item}")));
             }
         }
         if req.device() && self.choices(req).iter().any(Vec::is_empty) {
-            fail!("no available device matches the requested version");
+            return Err((
+                "missing",
+                "no available device matches the requested version".into(),
+            ));
         }
         Ok(())
+    }
+
+    pub fn check(&self, req: &Requirements) -> Result<()> {
+        self.evaluate(req).map_err(|(_, msg)| Error::new(msg))
     }
 
     pub fn choices(&self, req: &Requirements) -> Vec<Vec<String>> {
@@ -258,12 +269,32 @@ impl Inventory {
             .collect()
     }
 
-    fn public(&self) -> Value {
+    pub fn busy(&self, req: &Requirements, cap: &Capacity) -> bool {
+        self.choices(req)
+            .iter()
+            .any(|keys| keys.iter().all(|key| cap.devices.contains(key)))
+    }
+
+    pub fn assessment(&self, req: &Requirements, capacity: Option<&Capacity>) -> &'static str {
+        match self.evaluate(req) {
+            Err((code, _)) => code,
+            Ok(()) if capacity.is_some_and(|c| self.busy(req, c)) => "reserved",
+            Ok(()) => "ready",
+        }
+    }
+
+    fn public(&self, cap: Option<&Capacity>) -> Value {
         let mut available = BTreeMap::new();
+        let mut free = BTreeMap::new();
         for device in &self.devices {
             *available.entry(&device.kind).or_insert(0_u32) += 1;
+            if let Some(c) = cap.filter(|c| c.policy.is_some()) {
+                let count = free.entry(&device.kind).or_insert(0_u32);
+                *count += u32::from(!c.devices.contains(&device.key));
+            }
         }
-        json!({"features":self.features,"resources":self.metrics,"available_devices":available,"unknown":self.unknown})
+        json!({"features":self.features,"resources":self.metrics,"available_devices":available,
+            "unreserved_devices":cap.and_then(|c|c.policy.as_ref()).map(|_|free),"unknown":self.unknown})
     }
 }
 
@@ -339,6 +370,7 @@ pub(crate) fn command(argv: &[String]) -> Result<i32> {
     });
     let mut rows = vec![];
     let mut any = false;
+    let world = &world;
     for group in machines.chunks(8) {
         std::thread::scope(|scope| {
             let handles: Vec<_> = group
@@ -351,14 +383,30 @@ pub(crate) fn command(argv: &[String]) -> Result<i32> {
                         m,
                         r,
                         scope.spawn(move || {
-                            let r = r.ok_or("no readiness report")?;
-                            inspect(m, req, r, limit)
+                            let inspected = r
+                                .ok_or_else(|| Error::new("no readiness report"))
+                                .and_then(|r| inspect(m, req, r, limit));
+                            // Read-only. Reconciliation belongs to the scheduler.
+                            let cap = m
+                                .reachable()
+                                .then(|| {
+                                    let snap = crate::sharing::snapshot(
+                                        &mut Hc::connect_until(limit).ok()?,
+                                        m,
+                                    )
+                                    .ok()?;
+                                    capacity::inspect(world, m, &snap).ok()
+                                })
+                                .flatten();
+                            (inspected, cap)
                         }),
                     )
                 })
                 .collect();
             for (m, r, h) in handles {
-                let inspected = h.join().unwrap_or_else(|_| Err("probe failed".into()));
+                let (inspected, cap) = h
+                    .join()
+                    .unwrap_or_else(|_| (Err("probe failed".into()), None));
                 let reason = match &inspected {
                     Ok(i) => i.check(&req).err().map(|e| e.msg),
                     Err(e) => Some(e.msg.clone()),
@@ -366,13 +414,40 @@ pub(crate) fn command(argv: &[String]) -> Result<i32> {
                 any |= reason.is_none();
                 let mut row = inspected
                     .as_ref()
-                    .map(Inventory::public)
+                    .map(|inv| inv.public(cap.as_ref()))
                     .unwrap_or_else(|_| json!({}));
                 row["name"] = json!(m.name);
                 row["state"] = json!(m.state);
                 row["disabled"] = json!(m.conf.disabled);
                 row["matches"] = json!(reason.is_none());
                 row["reason"] = json!(reason);
+                row["assessment"] = json!(inspected
+                    .as_ref()
+                    .map_or("unknown", |inv| inv.assessment(&req, cap.as_ref())));
+                row["sharing"] = json!(cap.as_ref().map(|c| c.policy.is_some()));
+                row["compute"] = match (&cap, r) {
+                    (Some(c), Some(report)) if c.policy.is_some() => {
+                        let caller = crate::policy::Limits::for_caller(&cfg.defaults, &m.conf);
+                        let request = capacity::Request {
+                            work: crate::policy::Work::Compute,
+                            report,
+                            caller,
+                            needs: &[],
+                            pinned: args.value("on").is_some(),
+                        };
+                        let blocked = c
+                            .score(m, request)
+                            .err()
+                            .map(|e| e.msg)
+                            .or_else(|| {
+                                (row["assessment"] == "reserved")
+                                    .then(|| "matching devices reserved".into())
+                            })
+                            .or_else(|| reason.clone());
+                        json!({"ready":blocked.is_none(),"reason":blocked,"jobs":c.jobs.used(),"agents":c.agents.used()})
+                    }
+                    _ => Value::Null,
+                };
                 row["age_ms"] = json!(r.map(|r| r.observed_at.elapsed().as_millis()));
                 if !args.flag("json") {
                     let summary = match inspected {
@@ -390,7 +465,14 @@ pub(crate) fn command(argv: &[String]) -> Result<i32> {
                     println!(
                         "{}  {}  {summary}",
                         m.name,
-                        reason.as_deref().unwrap_or("ready")
+                        reason
+                            .as_deref()
+                            .or_else(|| row["compute"]["reason"].as_str())
+                            .unwrap_or(if req.device() && row["sharing"] != true {
+                                "device work needs sharing"
+                            } else {
+                                "ready"
+                            })
                     );
                 }
                 rows.push(row);

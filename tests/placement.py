@@ -523,6 +523,14 @@ def capabilities():
     assert launch["env"]["ANDROID_SDK_ROOT"] == "/sdk" and launch["env"]["JAVA_HOME"] == "/opt/java"
     assert "Pixel_35" not in json.dumps(snapshot()["docs"])
     assert "reserved" in cli("run", "--on", "mini", *req, "true", expected=1)
+    row, = json.loads(cli("capabilities", "--on", "mini", *req, "--json"))["machines"]
+    assert row["matches"] and row["assessment"] == "reserved" and not row["compute"]["ready"]
+    assert row["available_devices"]["android-emulator"] == 1 and row["unreserved_devices"]["android-emulator"] == 0
+    assert "Pixel_35" not in json.dumps(row)
+    out, _ = finish(start("run", "--on", "mini", *req, "--json", "true"), 1)
+    assert json.loads(out)["excluded"][0]["capabilities"] == "reserved"
+    out, _ = finish(start("test", "--on", "studio", *req, "--json", "true", tree=True), 1)
+    assert json.loads(out)["excluded"][0]["capabilities"] == "missing"
     assert len(snapshot()["runs"]) == 1
     reset()
     fail = cli("run", "--on", "mini", *req, "true", expected=1, case="lost-device")
