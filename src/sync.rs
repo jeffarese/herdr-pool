@@ -392,7 +392,7 @@ if [ "$mode" = patch ] || [ "$mode" = before ]; then
 fi
 cd "$root/trees/$key/$slot"
 i=$(mktemp)
-cp "$(git rev-parse --git-path index)" "$i" 2>/dev/null || :
+cp -p "$(git rev-parse --git-path index)" "$i" 2>/dev/null || : # git needs its time (git.rs, copy_index)
 GIT_INDEX_FILE="$i" git add -A
 t=$(GIT_INDEX_FILE="$i" git write-tree)
 rm -f "$i"
@@ -421,7 +421,7 @@ const CHUNK: &str = r#"dd if="$1" bs=1048576 skip="$2" count="$3" 2>/dev/null"#;
 const DIFF: &str = r#"slot=$3 base=$4 stat=$5
 cd "$root/trees/$key/$slot"
 i=$(mktemp)
-cp "$(git rev-parse --git-path index)" "$i" 2>/dev/null || :
+cp -p "$(git rev-parse --git-path index)" "$i" 2>/dev/null || : # git needs its time (git.rs, copy_index)
 GIT_INDEX_FILE="$i" git add -A
 if [ "$stat" = 1 ]; then GIT_INDEX_FILE="$i" git diff --cached --no-color --stat "$base"
 else GIT_INDEX_FILE="$i" git diff --cached --no-color "$base"; fi
