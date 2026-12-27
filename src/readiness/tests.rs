@@ -9,6 +9,29 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
+fn nested_container_limits_use_actual_headroom() {
+    let dir = Fixture::new();
+    let child = dir.0.join("child");
+    fs::create_dir(&child).unwrap();
+    fs::write(dir.0.join("cpu.max"), "600000 100000\n").unwrap();
+    fs::write(child.join("cpu.max"), "max 100000\n").unwrap();
+    fs::write(dir.0.join("memory.max"), "8589934592\n").unwrap();
+    fs::write(dir.0.join("memory.current"), "6442450944\n").unwrap();
+    let check = || {
+        let script = format!(
+            "{}\ncpus=18; bytes=68719476736; available=60000000000; hp_limits \"$1\" \"$1/child\"; echo \"$cpus $bytes $free\"",
+            HOST.split_once("# Run on the candidate").unwrap().0
+        );
+        Command::new("sh").args(["-c", &script, "sh"]).arg(&dir.0).output().unwrap().stdout
+    };
+    assert_eq!(check(), b"6 8589934592 25\n");
+    fs::write(child.join("cpu.max"), "50000 100000\n").unwrap();
+    fs::write(child.join("memory.max"), "4294967296\n").unwrap();
+    fs::write(child.join("memory.current"), "4300000000\n").unwrap();
+    assert_eq!(check(), b"1 4294967296 0\n");
+}
+
+#[test]
 fn invalid_load_is_not_idle() {
     for input in ["0 1 50", "2 NaN 50", "2 inf 50", "2 -1 50", "2 1 101", "1 - 50"] {
         assert!(pool::parse_load(input).is_none());
