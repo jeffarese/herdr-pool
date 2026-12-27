@@ -682,3 +682,42 @@ fn shared_install_rpc() {
         }
     }
 }
+
+#[test]
+fn device_claim_is_atomic_across_aliases_and_held_until_a_proven_exit() {
+    let (mut client, m) = Client::new(4);
+    client.first = Some(Arc::new(Barrier::new(2)));
+    let choices = vec![vec!["a".repeat(64), "b".repeat(64)]];
+    let mut winners = std::thread::scope(|s| {
+        let handles = ["studio", "office"].map(|alias| {
+            let mut hc = client.clone();
+            let choices = &choices;
+            s.spawn(move || {
+                let m = machine(alias, "destination");
+                reserve_devices(&mut hc, &m, &job(&m, alias), request(COMPUTE, &ready(&m.id)), choices).unwrap()
+            })
+        });
+        handles.map(|h| h.join().unwrap())
+    });
+    client.first = None;
+    assert_ne!(winners[0].devices(), winners[1].devices());
+    assert_eq!(client.core().conflicts, 1);
+    let req = ready(&m.id);
+    let conflict = |client:&mut Client| {
+        reserve_devices(client, &m, &job(&m,"third"), request(AGENT, &req), &choices)
+    };
+    assert!(conflict(&mut client).unwrap_err().msg.contains("reserved"));
+    let mut labels = json!({JOB:"device", KIND:"cmd"});
+    winners[0].dispatch(&mut client, &m, &mut labels, AfterExit::Hold).unwrap();
+    // A caller cannot release a lost start by waiting or seeing an empty list.
+    assert_eq!(refresh(&mut client, &m).unwrap().devices.len(), 2);
+    assert!(conflict(&mut client).is_err());
+    winners[0].finish(&mut client, &m, Confirmed::NeverStarted).unwrap();
+    let mut replacement = conflict(&mut client).unwrap();
+    assert_eq!(replacement.devices(),winners[0].devices());
+    replacement.cancel(&mut client,&m).unwrap();
+    winners[1].cancel(&mut client,&m).unwrap();
+    let mut plain = reserve(&mut client,&m,&job(&m,"plain"),request(COMPUTE,&req)).unwrap();
+    assert!(!client.core().doc.to_string().contains("devices"));
+    plain.cancel(&mut client,&m).unwrap();
+}
