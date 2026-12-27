@@ -3,9 +3,12 @@
 use std::sync::Mutex;
 
 static CLUSTERS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
+/// These measure deadlines of a few seconds or less. Nothing runs beside them.
+const TIMED: &[&str] = &["saturation"];
 
 fn exercise(index: usize, scenario: &str) {
-    let _cluster = CLUSTERS[index].lock().unwrap_or_else(|e| e.into_inner());
+    let needed = if TIMED.contains(&scenario) { 0..=1 } else { index..=index };
+    let _clusters: Vec<_> = needed.map(|i| CLUSTERS[i].lock().unwrap_or_else(|e| e.into_inner())).collect();
     let result = std::process::Command::new("python3")
         .args(["-I", "-S", "tests/wrappers.py", env!("CARGO_BIN_EXE_herdr-pool"), scenario])
         .status();
