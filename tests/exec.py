@@ -119,6 +119,13 @@ def rpc(method, args):
                 lease = s["docs"]["mini"][pool.JOB]["value"]["trees"][argv[5]][argv[6]]
                 assert lease["job"] == argv[10] and lease["operation"] in pool.reservations(s, "mini")
     result = prepare.rpc(method, args)
+    if (method == "doc.set" and args["name"] == pool.CAP and "on" not in args
+            and (pool.root / "stall-local-release").exists()
+            and not any(r["kind"] == "job" for r in args["value"]["reservations"].values())):
+        # The local supervisor released the slot but the reply was lost.
+        (pool.root / "stall-local-release").unlink()
+        sys.stdin.read()
+        sys.exit(0)
     if method == "terminal.wait" and args["terminal"].startswith("workhorse/") and result["reason"] == "exit":
         with pool.state() as s:
             hold = s.pop("hold_exit", False)
@@ -782,6 +789,20 @@ def late(host):
     assert not pool.reservations(pool.snapshot(), "mini") and not (pool.root / "stall-after-denial").exists()
 
 
+def local_cleanup(host):
+    launch(host, "--no-setup")
+    with pool.state() as s:
+        pool.policy(s, "mini")["paused"] = True
+    stalled = pool.root / "stall-local-release"
+    stalled.touch()
+    before = time.monotonic()
+    out, err = finish(start(host, "no-such-pool-program", timeout=2100), 127)
+    assert time.monotonic() - before < 2.1 and not out and b"never ran" in err, err
+    assert not stalled.exists() and not checks()
+    assert entries(host)[-1]["state"] == "never_started" and entries(host)[-1]["reason"] == "missing_tool"
+    idle(host)
+
+
 def revalidation(host):
     launch(host, "--no-setup")
     with pool.state() as s:
@@ -806,7 +827,7 @@ def fixture(binary, scenario):
     with prepare.cluster(binary, Controller) as host:
         setup(host)
         try:
-            scenarios = (streams, concurrent, deadline, reporting, local_owner, cancel, faults, installer, aged, late, revalidation,
+            scenarios = (streams, concurrent, deadline, reporting, local_owner, cancel, faults, installer, aged, late, local_cleanup, revalidation,
                          native, long_run, watchdog, watchdog_real, disconnect, collection, fidelity)
             case = scenario if callable(scenario) else next(case for case in scenarios if case.__name__ == scenario)
             case(host)
