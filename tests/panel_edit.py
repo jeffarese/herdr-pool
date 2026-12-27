@@ -141,8 +141,7 @@ def pause_and_move():
             pool.reservations(s, "mini")[pending] = record
             s["docs"]["mini"][pool.CAP]["version"] += 1
             keep = pool.reservations(s, "mini").copy()
-        pos = len(term.data)
-        term.send(b"\r", "Saved on mini")
+        pos = term.send(b"\r", "Saved on mini")
         term.until("Live", pos)
         done = pool.snapshot()
         assert pool.policy(done, "mini")["paused"] and pool.reservations(done, "mini") == keep
@@ -198,8 +197,7 @@ def conflicts():
         term.send(b"l", "latest saved settings")
         with pool.state() as s:
             s["fault"] = "race"
-        pos = len(term.data)
-        term.send(b" s\r", "Capacity changed during save")
+        pos = term.send(b" s\r", "Capacity changed during save")
         term.until("Live", pos)
         assert pool.policy(pool.snapshot(), "mini")["limits"]["max_jobs"] == 6
         term.send(b"l", "latest saved settings")
@@ -212,8 +210,7 @@ def conflicts():
         with pool.state() as s:
             s["fault"] = "reject"
         term.send(b"r", "2 running")
-        pos = len(term.data)
-        term.send(b"s\r", "Save failed")
+        pos = term.send(b"s\r", "Save failed")
         term.until("Live", pos)
         after = pool.snapshot()
         assert after["writes"] == ["mini", "mini"] and not pool.policy(after, "mini")["paused"]
@@ -251,8 +248,7 @@ def concurrent_edits():
         term.send(b"r", "Settings changed elsewhere")
         term.send(b"l", "latest saved settings")
         term.send(b"s", "No changes to save")
-        pos = len(term.data)
-        term.send(b" s\r", "Saved on mini")
+        pos = term.send(b" s\r", "Saved on mini")
         term.until("Live", pos)
         with pool.state() as s:
             assert s["writes"] == ["mini", "mini"] and not pool.policy(s, "mini")["paused"]
@@ -288,13 +284,11 @@ def roles():
         # A broken link and login cannot prevent revoking helper access.
         term.send(b"ejjj\r \rs", "Enter save")
         assert b"What you share" not in term.data
-        pos = len(term.data)
-        term.send(b"\r", "Saved on studio")
+        pos = term.send(b"\r", "Saved on studio")
         term.until("Live", pos)
         assert pool.policy(pool.snapshot(), "studio")["helpers"] == ["mini-id"]
         term.send(b"ejjj\r \rs", "What you share")
-        pos = len(term.data)
-        term.send(b"\x1b[Fy", "no direct link")
+        pos = term.send(b"\x1b[Fy", "no direct link")
         term.until("Live", pos)
         assert pool.snapshot()["writes"] == ["local", "studio"]
         with pool.state() as s:
@@ -317,24 +311,20 @@ def promote_helper():
         assert not before.get("writes") and not any(p[0] == "mini" and p[1] == "agent" for p in before["probes"])
         with pool.state() as s:
             s["consented"] = "mini"
-        pos = len(term.data)
-        term.send(b"sy", "codex login")
+        pos = term.send(b"sy", "codex login")
         term.until("Live", pos)
         assert not pool.snapshot().get("writes")
         with pool.state() as s:
             s["logins"]["mini"] = "signed_in"
-        pos = len(term.data)
-        term.send(b"sy", "Saved on mini")
+        pos = term.send(b"sy", "Saved on mini")
         term.until("Live", pos)
         assert pool.policy(pool.snapshot(), "mini")["agents"] == ["codex"]
         # A saved opt-out remains off even when another agent is added.
-        pos = len(term.data)
-        term.send(b"ejj s\r", "Saved on mini")
+        pos = term.send(b"ejj s\r", "Saved on mini")
         term.until("Live", pos)
         assert not pool.policy(pool.snapshot(), "mini")["lend_compute"]
-        pos = len(term.data)
         term.send(b"ej\rj \rs", "What you share")
-        term.send(b"\x1b[Fy", "Saved on mini")
+        pos = term.send(b"\x1b[Fy", "Saved on mini")
         term.until("Live", pos)
         assert not pool.policy(pool.snapshot(), "mini")["lend_compute"]
         term.send(b"ejj s", "What you share")
