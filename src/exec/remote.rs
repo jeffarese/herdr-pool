@@ -3,7 +3,7 @@
 use super::admit::Snapshot;
 use super::streams::Cursor;
 use super::tree::Tree;
-use super::{describe, reconnect, Call, Failure, Project};
+use super::{describe, Call, Failure, Project};
 use crate::activity::{Entry, Kind, Outcome, Reason, State};
 use crate::capacity::{self, AfterExit, Confirmed, Permit};
 use crate::error::Result;
@@ -29,11 +29,15 @@ impl Call<'_> {
         let Destination { machine: m, mut permit, .. } = dest;
         let mut tree = Tree::new(&m, &project.repo.key, &self.job.operation_id, &snap.sha);
         let unsent = |tree: &Tree, why: Reason| {
-            let release = || reconnect().and_then(|mut hc| capacity::abandon_unsent(&mut hc, &m, &self.job));
+            let limit = self.budget.cleanup();
+            let release = || Hc::connect_until(&limit).and_then(|mut hc| capacity::abandon_unsent(&mut hc, &m, &self.job));
             let released = release().or_else(|_| release());
-            tree.cleanup(false);
+            tree.cleanup_before_start(&limit);
             if released.is_err() {
                 return Err(self.stopped(Reason::LostReply));
+            }
+            if self.budget.start.as_ref().is_some_and(|d| d.remaining().is_zero()) {
+                return Err(self.stopped(Reason::TimedOut));
             }
             if matches!(
                 why,
@@ -82,10 +86,11 @@ impl Call<'_> {
         let reply = match hc.call("terminal.run", params) {
             Ok(t) => t,
             Err(e) if e.rejected() || e.kind == "permission_denied" => {
-                if permit.finish(&mut hc, &m, Confirmed::NeverStarted).is_err() {
+                let limit = self.budget.cleanup();
+                if Hc::connect_until(&limit).and_then(|mut hc| permit.finish(&mut hc, &m, Confirmed::NeverStarted)).is_err() {
                     return Err(self.unknown(&m));
                 }
-                tree.cleanup(false);
+                tree.cleanup_before_start(&limit);
                 return Err(self.stopped(Reason::Denied));
             }
             Err(_) => Value::Null,

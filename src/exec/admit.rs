@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 pub(super) struct Budget {
     pub admission: Deadline,
     pub start: Option<Deadline>,
+    end: Option<Instant>,
     queue: bool,
 }
 
@@ -28,6 +29,7 @@ impl Budget {
         Self {
             admission: Deadline::new(now + admission),
             start: end.map(|limit| Deadline::new(limit - margin / 2)),
+            end,
             queue: timeout.is_some(),
         }
     }
@@ -43,7 +45,22 @@ impl Budget {
     }
 
     pub(super) fn reporting(&self) -> Deadline {
-        self.remaining_phase(Duration::from_millis(500))
+        // A late reply may arrive after the launch cutoff, or even after
+        // the command deadline. Only bookkeeping can use this window.
+        let now = Instant::now();
+        let limit = now + Duration::from_millis(500);
+        Deadline::new(self.end.filter(|&end| end > now).unwrap_or(limit).min(limit))
+    }
+
+    pub(super) fn cleanup(&self) -> Deadline {
+        // One budget for all ownership-checked cleanup retries. Leave
+        // room to publish the final outcome if the helper stalls again.
+        let now = Instant::now();
+        let limit = now + Duration::from_millis(1600);
+        let until = self.end.filter(|&end| end > now)
+            .map(|end| end - ((end - now) / 3).min(Duration::from_millis(180)))
+            .unwrap_or_else(|| if self.end.is_some() { now + Duration::from_millis(250) } else { limit });
+        Deadline::new(until.min(limit))
     }
 
     pub fn transport(&self) -> Result<Hc> {
@@ -114,7 +131,7 @@ impl Call<'_> {
         };
         capacity::reserve(&mut hc, self.host, &self.job, request).map_err(|_| {
             if hc.disconnected() {
-                if let Ok(mut hc) = Hc::connect_until(&self.budget.reporting()) {
+                if let Ok(mut hc) = Hc::connect_until(&self.budget.cleanup()) {
                     let _ = capacity::abandon_unsent(&mut hc, self.host, &self.job);
                 }
                 Reason::LostReply

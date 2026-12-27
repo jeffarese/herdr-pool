@@ -58,6 +58,11 @@ def rpc(method, args):
         if fault == "late_deny":
             time.sleep(2.8)  # longer than the ordinary admission and reporting clocks
             raise pool.Refused("permission_denied")
+        if fault == "timed_deny":
+            with pool.state() as s:
+                report_at = s.pop("report_at")
+            time.sleep(max(0, report_at - time.monotonic()))
+            raise pool.Refused("permission_denied")
         if fault == "deny":
             raise pool.Refused("permission_denied")
         params = dict(args, on="mini")
@@ -80,6 +85,11 @@ def rpc(method, args):
                     (Path(agent["cwd"]) / "src.txt").write_text("newer snapshot\n")
             if slow:
                 time.sleep(2.8)
+        if '"$hp_python" -I -S -c "$@"' in argv[2] and argv[5] == "clean":
+            with pool.state() as s:
+                slow = s.pop("slow_cleanup", False)
+            if slow:
+                time.sleep(2)
         if '"$hp_python" -I -S -c "$@"' in argv[2] and argv[5] == "read":
             with pool.state() as s:
                 s["reads"] = s.get("reads", 0) + 1
@@ -740,6 +750,21 @@ def late(host):
     assert entries(host)[-1]["state"] == "never_started" and entries(host)[-1]["reason"] == "denied"
     assert (pool.root / "studio/starts").read_text() == "once\n" and not checks()
     idle(host)
+    with pool.state() as s:
+        s["slow_stage"] = True
+    before = time.monotonic()
+    out, err = finish(start(host, "sh", "-ec", command, timeout=2500), 1)
+    assert time.monotonic() - before < 3 and not out and b"never ran" in err, err
+    assert entries(host)[-1]["state"] == "never_started" and entries(host)[-1]["reason"] == "timed_out", entries(host)
+    assert not checks() and not pool.reservations(pool.snapshot(), "mini")
+    before = time.monotonic()
+    with pool.state() as s:
+        s.update(fault="timed_deny", report_at=before + 2.71, slow_cleanup=True)
+    out, err = finish(start(host, "sh", "-ec", command, timeout=3000), 1)
+    assert time.monotonic() - before < 3.3 and not out and b"permission denied" in err, err
+    assert entries(host)[-1]["state"] == "never_started" and entries(host)[-1]["reason"] == "denied", entries(host)
+    assert (pool.root / "studio/starts").read_text() == "once\n" and not checks()
+    assert not pool.reservations(pool.snapshot(), "mini")
 
 
 def revalidation(host):
