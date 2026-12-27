@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub struct Repo {
     pub root: PathBuf,
@@ -98,7 +99,10 @@ impl Repo {
             return Ok(Snap { sha: head, dirty: false });
         }
         let index = PathBuf::from(git(&self.root, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?);
-        let scratch = std::env::temp_dir().join(format!("herdr-pool-index-{}-{}", std::process::id(), crate::state::now_ms()));
+        // Two snapshots in one process can start in the same millisecond.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let scratch = std::env::temp_dir().join(format!("herdr-pool-index-{}-{}-{n}", std::process::id(), crate::state::now_ms()));
         // Starting from a copy of the index keeps `add` fast: it only hashes what changed.
         // Without a usable copy it hashes everything, which is slower but just as right.
         if copy_index(&index, &scratch).is_err() {
