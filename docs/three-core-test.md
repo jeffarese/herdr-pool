@@ -60,6 +60,10 @@ destination so a reconnect cannot restart a helper during cleanup.
   unpinned task and ordinary check run on the host. A separate test fills the
   two one-job slots, checks that a third command never starts and cancels
   only the held check. Removing the sign-in blocks both agent starts.
+- **Helper runtime.** The driver replaces the helper's Python with a failing
+  executable after a successful warm-up. The panel must name Python 3. One
+  check runs on the host, a second cannot start while that slot is occupied,
+  and the helper's Git mirror must contain no copy of the new edit.
 - **Program names.** The fixture compares the names probed on an unconfigured
   panel with the full list of programs it launches. It also launches a
   configured agent and an hc template that selects Claude. A stand-in verifies
@@ -89,12 +93,13 @@ stalled case also opens help while the peer is blocked.
 
 ## Limits observed on macOS
 
-In the simulated three-core run, a clean Bash login sent `cargo test --locked`
-to the helper. With `export PATH="$HOME/.cargo/bin:$PATH"` in the scratch
-login profile, the shell selected the installed Cargo on the agent host.
-That invocation ran locally once and produced no pool activity. The driver
-prints `LIMIT` for this outcome. The forced native case checks that a
-multicall executable receives the name `cargo`.
+In the simulated three-core run, both a clean Bash login and a scratch
+profile with `export PATH="$HOME/.cargo/bin:$PATH"` sent `cargo test --locked`
+to the helper. The check process reports its core independently. A forced
+native invocation must use the profile's `cargo` symlink to a multicall tool.
+`cargo test --locked --test wrappers` also checks Bash and, when installed,
+zsh with `-c` and `-lc`, including a saved PATH from interactive zsh. A
+shadowed command in `sh` stays local.
 
 The [scratch startup probe](handoff-probe.md) reported
 `Operation not permitted` before hc created a socket in the macOS sandbox.

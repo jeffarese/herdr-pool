@@ -61,9 +61,9 @@ ref write from an unreadable index. Neither simulation proves a live handoff.
 Use a private per-job directory of wrappers on the signed-in host, prepended
 to the host's resolved PATH only for the agent's hc terminal. Keep the existing
 agent argv, template delivery and approval UI. Check actual precedence in
-the target shell, including login startup. A shadowed wrapper leaves the
-native command in control. The task footer can mention the
-`herdr-pool exec -- <argv…>` path that the wrappers call.
+the target shell, including login startup. Job-only Bash and zsh startup
+files handle ordinary PATH additions. A shadowed wrapper leaves the native
+command in control. Use `herdr-pool doctor --checks` in the agent's shell.
 
 1. Require setup consent for the specific trusted helpers, command forms,
    code, edits and outputs that can travel. A repository can narrow the
@@ -75,11 +75,13 @@ native command in control. The task footer can mention the
    mirror access is missing. Keep the agent, credentials and profiles on the host.
    Strip the wrapper directory from setup, nested calls, helper execution
    and the original program's PATH.
-3. If the sandbox blocks hc **before any dispatch** for an otherwise allowed
+3. If the sandbox prevents opening hc **before any request** for an allowed
    command, run the original once in the same sandbox with its original
    cwd, streams and arguments. Report this local execution outside the
-   reservation limit. A denied command stays denied. A disconnect after
-   writing to `hc connect`, a timeout or an unknown start needs reconciliation.
+   reservation limit. A denied command stays denied. If hc starts but pool
+   discovery fails, the wrapper stops. Only a confirmed non-start can
+   offer the direct executable under normal approval. An unknown start
+   needs reconciliation.
    Never replay a possibly started command or a failed check.
 4. Remove wrappers and context on job exit, removal and garbage collection.
    Avoid global shell edits, permission changes and background brokers.
@@ -92,8 +94,9 @@ Run `cargo test --locked --test wrappers` for the integrated fixture.
 It uses real Git, login-shell lookup, worktrees, check subprocesses and
 activity files with stand-ins for hc, agents and project tools. A plain
 `run codex` starts with no prompt. The login shell checks every wrapped
-name and honors an earlier installed Make. The Cargo stand-in sees the
-latest edit on the helper. Where Make is installed, a real `make test`
+name and uses the profile's Make for a native command. The Cargo stand-in
+sees the latest edit on the helper, including when a Bash or zsh profile
+prepends `~/.cargo/bin`. Where Make is installed, a real `make test`
 recipe also verifies the helper's home and that edit in a non-login shell.
 Further cases cover the laptop hosting the agent, Claude trust, template
 prompts, rejection, a sandbox blocking hc before any request, uncertain

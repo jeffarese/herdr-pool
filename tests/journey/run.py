@@ -272,22 +272,50 @@ def profiles(task):
     info = check.read()
     assert info["node"] == c.ids[check.node] and info["name"] == "cargo"
     assert info["args"] == ["test", "--locked"] and info["edit"] == GOOD
-    result = task.result("profile", check)
-    if check.node == "studio":
-        assert result["out"].splitlines()[0] == str(folder / "cargo")
-        assert len(task.activity()) == before, "a native check must not also dispatch"
-        print("LIMIT clean Bash login reached mini, .cargo/bin prepend ran the selected cargo on studio", flush=True)
-    else:
-        assert check.node == "mini" and len(task.activity()) == before + 1
-        print("PASS clean and .cargo/bin-prepending Bash login shells reached mini", flush=True)
-    # A host-only build flag forces native handling even if a future
-    # startup hook wins. Respect the name used to invoke the multicall tool.
+    task.result("profile", check)
+    assert check.node == "mini" and len(task.activity()) == before + 1
+    print("PASS clean and .cargo/bin-prepending Bash login shells reached mini", flush=True)
+    # A host-only build flag forces native handling. Respect the name
+    # used to invoke the multicall tool.
     selected = home / "selected-cargo"
-    selected.unlink(missing_ok=True)
+    assert not selected.exists()
     native = task.check("native", where="studio", program="cargo", login=True, native=True)
     task.result("native", native)
     assert selected.read_text().strip() == str(folder / "cargo")
     assert profile.read_text() == startup
+
+
+def broken_runtime(task):
+    """A positive preparation is no guarantee for a later check."""
+    c = task.c
+    home = c.homes["mini"]
+    tool = home / "bin/python3"
+    assert tool.is_symlink() and tool.resolve() == Path(sys.executable).resolve()
+    tool.unlink()
+    script(tool, 'test "$1" = -I && test "$2" = -S && echo probe >> "$HOME/python-probes"\nexit 1')
+    try:
+        helper = one(json.loads(c.cli("panel", "--json"))["machines"], name="mini")
+        assert helper["state"] == "Needs Python 3" and helper["python3"] is False
+        edit = GOOD + "# only on the agent host\n"
+        local = task.check("runtime", where="studio", edit=edit)
+        one(task.activity(), state="running", kind="fallback", execution_id=c.ids["studio"], reason="missing_python")
+        assert not c.document("mini", CAP)["reservations"]
+        starts = {n: (h / "checks").read_bytes() for n, h in c.homes.items()}
+        task.start("runtime-full")
+        refused = task.collect("runtime-full")
+        assert refused["code"] and "never ran" in refused["err"], refused
+        assert all((c.homes[n] / "checks").read_bytes() == data for n, data in starts.items())
+        task.result("runtime", local)
+        # A check that only fails at stage would have sent the edit.
+        tree, = (c.homes["studio"] / ".herdr-pool/trees").glob("*/*/parser.py")
+        mirror, = (home / ".herdr-pool/repos").glob("*.git")
+        blob = c.run("git", "hash-object", "parser.py", node="studio", cwd=tree.parent).strip()
+        c.run("git", "cat-file", "-e", blob, node="mini", cwd=mirror, expected=1)
+        assert (home / "python-probes").read_text().count("probe") >= 3
+    finally:
+        tool.unlink()
+        tool.symlink_to(sys.executable)
+    print("PASS broken Python after warm-up, one host check, zero starts when full, edit never shipped", flush=True)
 
 
 def pause(task):
@@ -346,6 +374,7 @@ def edges(c):
     if c.sim:
         failover(task)
     profiles(task)
+    broken_runtime(task)
     saturation(task)
     pause(task)
     task.finish()

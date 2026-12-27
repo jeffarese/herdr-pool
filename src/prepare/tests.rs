@@ -41,6 +41,8 @@ fn command_and_setup_tools_are_checked_for_each_snapshot() {
         agents: BTreeMap::new(),
     };
     let mut helper = Report { core_id: "helper".into(), ..host.clone() };
+    assert_eq!(plan.compatible(&host, &helper), Err(Reason::MissingPython));
+    helper.tools.insert("python3".into(), true);
     for tool in ["git", "sh", "npm", "cargo"] {
         assert_eq!(plan.compatible(&host, &helper), Err(Reason::MissingTool));
         helper.tools.insert(tool.into(), true);

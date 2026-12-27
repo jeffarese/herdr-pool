@@ -56,6 +56,8 @@ while [ "$#" -ge 2 ]; do
   shift 2
   if ! find_program "$program"; then
     echo missing
+  elif [ "$mode" = tool ] && [ "$program" = python3 ]; then
+    if hp_agent_runtime; then echo installed; else echo missing; fi
   elif [ "$mode" = tool ]; then
     echo installed
   else

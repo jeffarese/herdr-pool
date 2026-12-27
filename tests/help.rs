@@ -27,6 +27,9 @@ fn sharing_walkthrough_works_offline_in_a_small_terminal() {
     assert!(help(&["--help"]).contains("help sharing"));
     let guide = help(&["help", "sharing"]);
     assert!(guide.lines().count() < 24);
+    assert!(guide.contains("herdr-pool doctor --checks"));
+    assert!(help(&["doctor", "--help"]).contains("doctor --checks"));
+    assert!(help(&["init", "--help"]).contains("--require python3"));
     for command in [
         "init", "doctor", "run", "panel", "ls", "wait", "diff", "pull", "rm", "results",
     ] {

@@ -1,6 +1,6 @@
 //! Progress for a shared agent. The host owns one bounded hc document per
 //! parent. The only other input is an optional, untrusted worktree report
-//! for a command that the sandbox ran without access to hc.
+//! for a command run natively without contacting hc.
 mod display;
 mod fallback;
 #[cfg(test)]
@@ -58,6 +58,7 @@ impl State {
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
     SandboxBlocked,
+    Environment,
     NoHelper,
     HelperBusy,
     Cold,
@@ -65,6 +66,7 @@ pub enum Reason {
     NoCapacity,
     TimedOut,
     MissingTool,
+    MissingPython,
     MissingInput,
     LocalOnly,
     Incompatible,
@@ -87,6 +89,7 @@ impl Reason {
     pub fn label(self) -> &'static str {
         match self {
             Self::SandboxBlocked => "sandbox blocked hc, outside pool limits",
+            Self::Environment => "local environment override, outside pool limits",
             Self::NoHelper => "no ready helper",
             Self::HelperBusy => "helper busy",
             Self::Cold => "helper needs setup",
@@ -94,6 +97,7 @@ impl Reason {
             Self::NoCapacity => "no free slot",
             Self::TimedOut => "time limit reached",
             Self::MissingTool => "tool missing",
+            Self::MissingPython => "install Python 3 on the helper",
             Self::MissingInput => "input missing",
             Self::LocalOnly => "local only",
             Self::Incompatible => "incompatible helper",
@@ -137,6 +141,9 @@ pub struct Entry {
     pub started_ms: Option<u64>,
     pub updated_ms: u64,
     pub finished_ms: Option<u64>,
+    /// Admission only. A lost final write must not leave a permanent queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_until_ms: Option<u64>,
     pub outcome: Option<Outcome>,
     pub reason: Option<Reason>,
 }
@@ -159,6 +166,7 @@ impl Entry {
             updated_ms: now,
             started_ms: (state == State::Running).then_some(now),
             finished_ms: state.complete().then_some(now),
+            waiting_until_ms: None,
             outcome: None,
             reason: None,
         }
@@ -179,6 +187,20 @@ impl Entry {
         self
     }
 
+    /// Old check writers had the same upper bound but saved no deadline.
+    /// Never apply that bound to preparation, which can wait much longer.
+    fn expire_admission(&mut self, now: u64) {
+        if self.kind != Kind::Check || self.state != State::Waiting {
+            return;
+        }
+        let latest = self.updated_ms.saturating_add(crate::exec::MAX_ADMISSION_MS);
+        if now >= self.waiting_until_ms.unwrap_or(latest).min(latest) {
+            self.state = State::Unknown;
+            self.reason = Some(Reason::LostReply);
+            self.waiting_until_ms = None;
+        }
+    }
+
     fn valid(&self) -> bool {
         is_id(&self.parent_id)
             && is_id(&self.operation_id)
@@ -190,6 +212,7 @@ impl Entry {
                 || (self.execution_id.is_none() && self.started_ms.is_none()))
             && (self.kind != Kind::Fallback || self.execution_id.as_ref() == Some(&self.host_id))
             && self.created_ms > 0
+            && self.waiting_until_ms.is_none_or(|_| self.kind == Kind::Check && self.state == State::Waiting)
             && self.created_ms <= self.updated_ms
             && self.started_ms.is_none_or(|t| t >= self.created_ms && t <= self.updated_ms)
             && self.finished_ms.is_some() == self.state.complete()

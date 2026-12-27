@@ -40,33 +40,42 @@ pub(super) fn approved(argv: &[String]) -> bool {
 
 /// The helper gets only its HOME and PATH. Don't silently discard common
 /// execution overrides. Inspect names only, never log or copy their values.
-pub(super) fn override_present(key: &OsStr) -> bool {
+pub(super) fn override_present(program: &str, key: &OsStr) -> bool {
     let Some(name) = key.to_str() else { return true };
-    matches!(
+    if matches!(
         name,
-        "CI" | "ENV"
-            | "BASH_ENV"
-            | "VIRTUAL_ENV"
-            | "CONDA_PREFIX"
-            | "CC"
-            | "CXX"
-            | "CFLAGS"
-            | "CXXFLAGS"
-            | "LDFLAGS"
-            | "MAKEFLAGS"
-            | "MAKEFILES"
-            | "MFLAGS"
-            | "GIT_DIR"
-            | "GIT_WORK_TREE"
-            | "GIT_INDEX_FILE"
-            | "GIT_OBJECT_DIRECTORY"
+        "NODE_DISABLE_COMPILE_CACHE" | "NODE_COMPILE_CACHE" | "YARN_CACHE_FOLDER" | "BUN_INSTALL_CACHE_DIR"
+            | "RUFF_CACHE_DIR" | "PYTHONPYCACHEPREFIX" | "PYTHONDONTWRITEBYTECODE"
+    ) || name.eq_ignore_ascii_case("npm_config_cache") {
+        return false;
+    }
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| name.starts_with(prefix));
+    if matches!(
+        name,
+        "CI" | "ENV" | "BASH_ENV" | "GIT_DIR" | "GIT_WORK_TREE" | "GIT_INDEX_FILE" | "GIT_OBJECT_DIRECTORY"
             | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
-    ) || [
-        "CARGO_", "RUST", "NODE_", "NPM_", "npm_", "YARN_", "PNPM_", "BUN_", "PYTHON", "PYTEST_", "RUFF_", "GOFLAGS",
-        "GOENV", "GOOS", "GOARCH", "GOWORK", "GOPATH", "GOROOT", "CGO_", "LD_", "DYLD_",
-    ]
-    .iter()
-    .any(|prefix| name.starts_with(prefix))
+    ) || starts(&["LD_", "DYLD_"]) {
+        return true;
+    }
+    let compiler = matches!(name, "CC" | "CXX" | "CFLAGS" | "CXXFLAGS" | "LDFLAGS");
+    match program {
+        "cargo" => compiler || starts(&["CARGO_", "RUST"]),
+        "go" => compiler || starts(&["GOFLAGS", "GOENV", "GOOS", "GOARCH", "GOWORK", "GOPATH", "GOROOT", "CGO_"]),
+        "make" => compiler || matches!(name, "MAKEFLAGS" | "MAKEFILES" | "MFLAGS"),
+        "pytest" | "ruff" => {
+            matches!(name, "VIRTUAL_ENV" | "CONDA_PREFIX")
+                || name.starts_with("PYTHON")
+                || name.starts_with(if program == "pytest" { "PYTEST_" } else { "RUFF_" })
+        }
+        "npm" | "pnpm" | "yarn" | "bun" | "tsc" => {
+            name.starts_with("NODE_")
+                || (program != "tsc" && starts(&["NPM_", "npm_"]))
+                || (program == "yarn" && name.starts_with("YARN_"))
+                || (program == "pnpm" && name.starts_with("PNPM_"))
+                || (program == "bun" && name.starts_with("BUN_"))
+        }
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -147,7 +156,17 @@ mod tests {
             "LD_PRELOAD",
             "PYTEST_ADDOPTS",
         ] {
-            assert!(override_present(key.as_ref()), "{key}");
+            assert!(NAMES.iter().any(|name| override_present(name, key.as_ref())), "{key}");
         }
+        for program in NAMES {
+            for key in ["NODE_DISABLE_COMPILE_CACHE", "npm_config_cache", "NPM_CONFIG_CACHE", "YARN_CACHE_FOLDER"] {
+                assert!(!override_present(program, key.as_ref()), "{key} for {program}");
+            }
+        }
+        assert!(override_present("cargo", "RUSTFLAGS".as_ref()));
+        assert!(!override_present("cargo", "NODE_OPTIONS".as_ref()));
+        assert!(override_present("npm", "NODE_OPTIONS".as_ref()));
+        assert!(!override_present("npm", "RUSTFLAGS".as_ref()));
+        assert!(!override_present("pytest", "CARGO_TARGET_DIR".as_ref()));
     }
 }

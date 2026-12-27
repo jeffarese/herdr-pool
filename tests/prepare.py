@@ -499,7 +499,8 @@ def failures(host):
 
 def incompatible(host):
     cases = [("platform", "Darwin x86_64", "incompatible"), ("platform", "Linux arm64", "incompatible"),
-             ("missing", "sh", "missing_tool"), ("direct", "other-id", "no_helper")]
+             ("missing", "sh", "missing_tool"), ("missing", "python3", "missing_python"),
+             ("direct", "other-id", "no_helper")]
     for i, (key, value, reason) in enumerate(cases):
         with pool.state() as s:
             s[key] = value
@@ -513,6 +514,9 @@ def incompatible(host):
     assert "mini" not in pool.snapshot()["ships"]
     with pool.state() as s:
         s["platform"] = "Darwin arm64"
+        s["missing"] = "python3"
+    assert "on mini" in pool.cli("run", "--on", "mini", "--name", "plain", "true")
+    pool.cli("rm", "--force", "plain")
     matrix = json.loads(pool.cli("test", "--on", "studio,mini", "--each", "--json", "--no-setup", "true", tree=True))
     assert matrix["passed"] and sorted(r["machine"] for r in matrix["shards"]) == ["mini", "studio"]
     assert len(host.workers) == len(cases) and not host.installs

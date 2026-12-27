@@ -45,7 +45,7 @@ def rpc(method, args):
     if probe:
         programs = args["argv"][5::2]
         if name != "studio":
-            assert not programs and "login status" not in args["argv"][2]
+            assert set(programs) <= {"python3"} and "login status" not in args["argv"][2]
         elif case == "login" and "claude" in programs:
             lines = base64.b64decode(response["stdout"]).decode().splitlines()
             lines[2 + programs.index("claude")] = "signed_out"

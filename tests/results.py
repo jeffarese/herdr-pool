@@ -162,14 +162,7 @@ def partial(host):
         assert not (pool.repo / "results").exists()
     finally:
         pool.env["HERDR_POOL_STATE"] = state
-    tools = pool.root / "stub"
-    tools.mkdir()
-    for name, body in [("uname", "echo Darwin"), ("xcode-select", "exit 1"), ("python3", 'touch "$HOME/started-stub"; exit 1')]:
-        cmd = tools / name
-        cmd.write_text("#!/bin/sh\n" + body + "\n")
-        cmd.chmod(0o700)
-    with pool.state() as s:
-        s["stub"] = True
+    check.apple_stub()
     assert "interrupted" in pool.cli("results", op, expected=1)
     assert not (pool.root / "mini/started-stub").exists() and op in pool.cli("results")
     with pool.state() as s:

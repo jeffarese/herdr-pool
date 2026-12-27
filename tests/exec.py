@@ -19,12 +19,33 @@ SCRIPT = Path(__file__).resolve()
 
 
 def rpc(method, args):
-    if method == "machine.exec" and "hp_find_python" in args["argv"][2] and pool.snapshot().get("stub"):
+    if method == "doc.set" and args["name"].startswith(prepare.ACTIVITY) and args["value"]:
+        rows = args["value"]["entries"]
+        if rows and rows[-1]["kind"] == "fallback" and rows[-1]["state"] == "running":
+            with pool.state() as s:
+                hold = s.pop("hold_guard", False)
+            if hold:
+                prepare.exchange("gate", number=1)
+        if rows and rows[-1]["state"] == "never_started":
+            with pool.state() as s:
+                fault = s.get("report_fault")
+                if "final_writes" in s:
+                    s["final_writes"] += 1
+                    if fault == "once":
+                        del s["report_fault"]
+            if fault == "stall":
+                sys.stdin.read()  # No reply within the caller's reporting budget.
+            if fault:
+                sys.exit(0)
+    if (method == "machine.exec" and "hp_find_python" in args["argv"][2]
+            and "hp_login=" not in args["argv"][2] and pool.snapshot().get("stub")):
         # Model a Mac whose login PATH resolves to the system Python
         # launcher, including on a later manual recovery request.
         tools = str(pool.root / "stub")
         args["argv"][2] = args["argv"][2].replace("/usr/bin/python3", tools + "/python3")
         args["env"]["PATH"] = tools + ":" + pool.TOOLS
+        with pool.state() as s:
+            s.setdefault("stub_calls", []).append("trust" if "added|already" in args["argv"][2] else args["argv"][5])
     if method == "terminal.run" and args["labels"].get(pool.KIND) == "check":
         source = os.environ["CORE"]
         assert args["on"] == {"studio": "workhorse", "local": "mini"}[source]
@@ -48,12 +69,12 @@ def rpc(method, args):
         return result
     if method == "machine.exec" and args.get("on") == "workhorse":
         argv = args["argv"]
-        if "python3 -I -S" in argv[2] and argv[5] == "stage":
+        if '"$hp_python" -I -S -c "$@"' in argv[2] and argv[5] == "stage":
             with pool.state() as s:
                 if s.pop("edit_in_transfer", False):
                     agent, = [r for r in s["runs"] if r["labels"][pool.KIND] == "agent"]
                     (Path(agent["cwd"]) / "src.txt").write_text("newer snapshot\n")
-        if "python3 -I -S" in argv[2] and argv[5] == "read":
+        if '"$hp_python" -I -S -c "$@"' in argv[2] and argv[5] == "read":
             with pool.state() as s:
                 s["reads"] = s.get("reads", 0) + 1
                 lose = s.pop("drop_read", False) or s.get("disconnect") == argv[7]
@@ -126,6 +147,17 @@ class Controller(prepare.Controller):
             assert host.allow[n].wait(15)
         else:
             super().dispatch(action, **args)
+
+
+def apple_stub():
+    tools = pool.root / "stub"
+    tools.mkdir()
+    for name, body in [("uname", "echo Darwin"), ("xcode-select", "exit 1"), ("python3", 'touch "$HOME/started-stub"; exit 1')]:
+        cmd = tools / name
+        cmd.write_text("#!/bin/sh\n" + body + "\n")
+        cmd.chmod(0o700)
+    with pool.state() as s:
+        s["stub"] = True
 
 
 def setup(host):
@@ -326,6 +358,82 @@ def deadline(host):
     print(f"ok  helper first, admitted host, unknown budget skips queue, saturated 2500ms stopped at {elapsed:.3f}s, release before expiry")
 
 
+def reporting(host):
+    launch(host, "--no-setup")
+    for mode in ("once", "stall", "fail"):
+        with pool.state() as s:
+            for name in ("studio", "mini"):
+                pool.policy(s, name)["limits"]["max_jobs"] = 0
+            s.update(report_fault=mode, final_writes=0)
+        host.queued.clear()
+        began = time.monotonic()
+        out, err = finish(start(host, "sh", "-c", 'touch "$HOME/unwanted"', timeout=2500), 1)
+        assert time.monotonic() - began < 2.5 and host.queued.is_set(), err
+        assert not out and b"never ran" in err and not checks()
+        assert not any((pool.root / name / "unwanted").exists() for name in ("studio", "mini"))
+        with pool.state() as s:
+            assert s["final_writes"] == (1 if mode == "stall" else 2), (mode, s["final_writes"])
+            s.pop("report_fault", None)
+            for name in ("studio", "mini"):
+                pool.policy(s, name)["limits"]["max_jobs"] = 1
+        stored = entries(host)[-1]
+        assert stored["state"] == ("never_started" if mode == "once" else "waiting"), stored
+        view = json.loads(pool.cli("status", "--json"))
+        row, = [e for t in view["tasks"] for e in t["activity"] if e["operation_id"] == stored["operation_id"]]
+        if mode == "once":
+            assert row["state"] == "never_started" and row["reason"] == "timed_out"
+        else:
+            assert row["state"] == "unknown" and row["stale"] and row["reason"] == "lost_reply", row
+        screen = pool.cli("panel", "--once")
+        assert "waiting" not in screen and ("never started" if mode == "once" else "unknown") in screen, screen
+        idle(host)
+    print("ok  retry transient report failure, expire missing and delayed final writes without a replay")
+
+
+def local_owner(host):
+    launch(host, "--no-setup")
+    with pool.state() as s:
+        pool.policy(s, "mini")["paused"] = True
+        s["hold_guard"] = True
+        assert pool.policy(s, "studio")["limits"]["max_jobs"] == 1
+    home = pool.root / "studio"
+    script = 'echo "$$ $PPID" > "$HOME/owner"; "$HOME/gate" 0; touch "$HOME/unwanted"'
+    client = start(host, "sh", "-ec", script)
+    assert host.arrived[0].wait(6) and host.arrived[1].wait(6), finish(client)
+    leader, guard = map(int, (home / "owner").read_text().split())
+    claim, = [r for r in pool.reservations(pool.snapshot(), "studio").values() if r["kind"] == "job"]
+    assert claim["pid"] == guard and guard != client.pid and os.getpgid(leader) == leader
+    # Keep the orphan window open deterministically. Only the CLI is
+    # killed. Its guardian must still occupy the sole slot during cleanup.
+    sibling = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=pool.env)
+    pool.processes.append(sibling)
+    try:
+        client.kill()
+        client.wait(timeout=3)
+        out, err = finish(start(host, "touch", str(home / "unwanted")), 1)
+        assert not out and b"never ran" in err and not (home / "unwanted").exists(), err
+        os.kill(leader, 0)
+        assert claim in pool.reservations(pool.snapshot(), "studio").values()
+    finally:
+        host.allow[1].set()
+    finish(client, -signal.SIGKILL)
+    host.allow[0].set()
+    assert sibling.communicate(b"alive", timeout=3)[0] == b"alive" and sibling.returncode == 0
+    assert not (home / "unwanted").exists()
+    try:
+        os.kill(leader, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError("local check survived its client")
+    row, = [e for e in entries(host) if e["kind"] == "fallback"]
+    assert row["state"] == "finished" and row["outcome"] == "cancelled", row
+    assert finish(start(host, "cat", "src.txt")) == (b"current\n", b"")
+    assert not checks()
+    idle(host)
+    print("ok  killed local caller, no overlap, group reaped, sibling alive, slot reused")
+
+
 def cancel(host):
     launch(host, "--no-setup")
     for number in [0, 1]:
@@ -356,7 +464,7 @@ def faults(host):
     out, err = finish(start(host, "sh", "-ec", command, HERDR_POOL_HC=str(noexec)), 1)
     assert not out and b"sandbox blocked hc" in err and not entries(host), err
     out, err = finish(start(host, "sh", "-ec", command, HERDR_POOL_HC=str(pool.root / "absent")), 1)
-    assert not out and b"sandbox" not in err and b"never ran" in err and not entries(host)
+    assert not out and b"sandbox" not in err and b"never ran" in err and b"start hc" in err and not entries(host)
     with pool.state() as s:
         s["fault"] = "deny"
     out, err = finish(start(host, "sh", "-ec", command), 1)
@@ -477,8 +585,15 @@ def native(host):
     with pool.state() as s:
         s["missing"] = "python3"
     assert finish(start(host, "sh", "-ec", "pwd")) == (bytes(host.agent) + b"\n", b"")
-    assert entries(host)[-1]["reason"] == "missing_tool" and not checks()
+    assert entries(host)[-1]["reason"] == "missing_python" and not checks()
+    assert "install Python 3" in pool.cli("status")
     with pool.state() as s:
+        pool.policy(s, "studio")["limits"]["max_jobs"] = 0
+    out, err = finish(start(host, "sh", "-ec", 'touch "$HOME/unwanted"'), 1)
+    assert not out and b"never ran" in err and not checks()
+    assert not any((pool.root / name / "unwanted").exists() for name in ("studio", "mini"))
+    with pool.state() as s:
+        pool.policy(s, "studio")["limits"]["max_jobs"] = 1
         s.pop("missing")
     (host.agent / ".env").write_text(pool.MARKER)
     assert finish(start(host, "sh", "-ec", "pwd")) == (bytes(host.agent) + b"\n", b"")
@@ -628,7 +743,7 @@ def fixture(binary, scenario):
     with prepare.cluster(binary, Controller) as host:
         setup(host)
         try:
-            scenarios = (streams, concurrent, deadline, cancel, faults, installer, aged, revalidation,
+            scenarios = (streams, concurrent, deadline, reporting, local_owner, cancel, faults, installer, aged, revalidation,
                          native, long_run, watchdog, watchdog_real, disconnect, collection, fidelity)
             case = scenario if callable(scenario) else next(case for case in scenarios if case.__name__ == scenario)
             case(host)

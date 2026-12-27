@@ -151,6 +151,25 @@ fn world() -> World {
 }
 
 #[test]
+fn failed_final_writes_expire_only_waiting_checks() {
+    let mut legacy = entry(CHECK, State::Waiting).because(Reason::NoCapacity);
+    let start = legacy.created_ms;
+    let mut short = legacy.clone();
+    short.waiting_until_ms = Some(start + 300);
+    short.expire_admission(start + 299);
+    assert_eq!(short.state, State::Waiting);
+    short.expire_admission(start + 300);
+    assert_eq!(short.state, State::Unknown);
+    assert_eq!(short.reason, Some(Reason::LostReply));
+    assert!(short.valid() && short.execution_id.is_none());
+    legacy.expire_admission(start + 10_000);
+    assert_eq!(legacy.state, State::Unknown);
+    let mut prep = Entry::for_ids(P, PREP, "studio-id", Kind::Preparation, State::Waiting);
+    prep.expire_admission(start + 10_000);
+    assert_eq!(prep.state, State::Waiting);
+}
+
+#[test]
 fn retained_terminals_cannot_restore_an_unbounded_history() {
     let mut world = world();
     for n in 1..=3 * MAX_ENTRIES {

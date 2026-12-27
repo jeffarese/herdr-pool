@@ -471,7 +471,7 @@ fn claude_without_python_can_report_the_supported_status_shape() {
             .env("PATH", &dir.0)
             .env("CODE", code)
             .env("REPLY", reply)
-            .args(["-c", &format!("{AUTH}\nclaude_status \"$1\""), "probe"])
+            .args(["-c", &format!("{PYTHON}\n{AUTH}\nclaude_status \"$1\""), "probe"])
             .arg(&claude)
             .output()
             .unwrap();

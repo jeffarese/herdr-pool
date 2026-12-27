@@ -41,6 +41,16 @@ fn saturation_deadline_and_release() {
 }
 
 #[test]
+fn failed_final_activity_does_not_leave_a_queue() {
+    exercise(0, "reporting");
+}
+
+#[test]
+fn killed_local_client_holds_slot_through_cleanup() {
+    exercise(1, "local_owner");
+}
+
+#[test]
 fn interrupt_and_parent_exit() {
     exercise(0, "cancel");
 }
