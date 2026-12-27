@@ -6,6 +6,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 
 
 def snapshot(path):
@@ -62,6 +63,27 @@ def update(path, mirror):
     return "changed"
 
 
+def claude_lock(path):
+    """Claude Code's own lock on the file, a folder next to it. It counts as
+    abandoned after 10 seconds, as Claude Code itself counts it."""
+    lock = path + ".lock"
+    end = time.monotonic() + 3
+    while True:
+        try:
+            os.mkdir(lock)
+            return lock
+        except FileExistsError:
+            try:
+                if time.time() - os.stat(lock).st_mtime > 10:
+                    os.rmdir(lock)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() > end:
+                return None
+            time.sleep(0.02)
+
+
 def trust(root, key):
     mirror = os.path.realpath(os.path.join(os.path.expanduser(root), "repos", key + ".git"))
     if not os.path.isdir(mirror):
@@ -74,7 +96,15 @@ def trust(root, key):
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return update(path, mirror)
+        if os.path.islink(path):
+            return "link"
+        lock = claude_lock(path)
+        if lock is None:
+            return "changed"
+        try:
+            return update(path, mirror)
+        finally:
+            os.rmdir(lock)
     finally:
         os.close(fd)
 
