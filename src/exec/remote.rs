@@ -13,6 +13,7 @@ use crate::pool::{self, Machine, World, BASE, HOST, JOB, KIND, TREE};
 use crate::prepare::Destination;
 use crate::{transfer, ui};
 use serde_json::{json, Value};
+use std::time::Duration;
 
 pub(super) enum Attempt {
     Done(Outcome),
@@ -91,7 +92,8 @@ impl Call<'_> {
                 // stalls. Only contrary terminal evidence changes the outcome.
                 // Retry the ownership check, never the command.
                 let mut release = |d| Hc::connect_until(d).and_then(|mut hc| permit.release_rejected(&mut hc, &m));
-                let first = limit.capped(limit.remaining() / 2);
+                // Half of a short window is less than one attempt takes.
+                let first = limit.capped((limit.remaining() / 2).max(Duration::from_millis(250)));
                 match release(&first).or_else(|_| release(&limit)) {
                     Ok(true) => tree.cleanup_before_start(&limit),
                     Ok(false) => return Err(self.unknown(&m)),
