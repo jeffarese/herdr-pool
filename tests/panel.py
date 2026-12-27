@@ -122,6 +122,8 @@ class Screen:
         pos = len(self.data)
         os.write(self.master, keys)
         self.until(expect, pos)
+        # What the panel shows after this text is newer than its answer.
+        return self.data.index(expect.encode(), pos)
 
     def blocked(self):
         assert select.select([self.gate], [], [], 3)[0] and os.read(self.gate, 1) == b"+"

@@ -151,7 +151,10 @@ esac"#,
 
     fn run(&self, cache: &mut Cache, m: &Machine, request: &Request, mode: &str) -> Report {
         let mut result = None;
-        cache.probe_with(&[m], request, &deadline(), |_, report| result = Some(report), |m, checks| self.execute(m, checks, mode));
+        // This runs actual programs, slow to start on a busy computer. Tests
+        // of the time limit use a stand-in for them.
+        let limit = Deadline::new(Instant::now() + Duration::from_secs(30));
+        cache.probe_with(&[m], request, &limit, |_, report| result = Some(report), |m, checks| self.execute(m, checks, mode));
         let result = result.unwrap();
         assert_eq!(result.failure, None);
         assert!(!format!("{result:?}{:?}", cache.logins).contains("ACCOUNT_MARKER"));
