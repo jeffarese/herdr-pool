@@ -549,6 +549,12 @@ setup = "npm ci --prefer-offline"
 test = "npx vitest run --shard={shard}/{total}"
 ```
 
+Every machine `hc` knows is in the pool. To leave one out, give its section
+`ignore = true`: no list shows it and nothing runs there, not even with `--on`.
+`hc` keeps the connection. Under `[machine.local]` it leaves out this computer,
+which can still start work on the others. With `disabled = true` a machine stays
+in the lists and only `--on` picks it.
+
 A repository can carry its own `.herdr-pool.toml` with `setup`, `setup_when`
 and `test`. Without one, setup comes from the lockfile (npm, pnpm, yarn or bun).
 Use a separate [`.herdr-pool.shared.toml`](docs/sharing.md#repository-rules)

@@ -55,15 +55,14 @@ pub fn status(argv: &[String]) -> Result<i32> {
             }.into());
         }
     }
-    let info: Vec<_> = world.machines.iter().map(|m| view.machine(m, d, shared)).collect();
+    let info: Vec<_> = world.members().map(|m| view.machine(m, d, shared)).collect();
     let live_jobs = world.terminals.iter().filter(|t| pool::is_live(t) && pool::label(t, JOB).is_some())
         .filter_map(|t| t["address"].as_str())
         .filter_map(|addr| world.machine_of(addr).filter(|m| m.reachable()).map(|m| (&m.id, pool::split_address(addr).1)))
         .collect::<std::collections::BTreeSet<_>>().len();
     if a.flag("json") {
         let machines: Vec<Value> = world
-            .machines
-            .iter()
+            .members()
             .zip(&info)
             .map(|(m, detail)| {
                 let l = m.load.as_ref();
@@ -88,7 +87,7 @@ pub fn status(argv: &[String]) -> Result<i32> {
         return Ok(0);
     }
     let mut rows = vec![["MACHINE", "STATE", "CPU", "MEM FREE", "AGENTS", "JOBS", "TAGS"].map(String::from).to_vec()];
-    for (m, detail) in world.machines.iter().zip(&info) {
+    for (m, detail) in world.members().zip(&info) {
         let state = match () {
             _ if !m.reachable() => m.state.clone(),
             _ if m.conf.disabled => "disabled".into(),
@@ -112,14 +111,14 @@ pub fn status(argv: &[String]) -> Result<i32> {
         ]);
     }
     print!("{}", out::table(&rows));
-    for (m, detail) in world.machines.iter().zip(&info).filter(|(m,_)| m.reachable()) {
+    for (m, detail) in world.members().zip(&info).filter(|(m,_)| m.reachable()) {
         let message = detail.summary();
         if !message.is_empty() {
             println!("{}  {message}", m.name);
         }
     }
     show_tasks(&view);
-    for m in world.machines.iter().filter(|m| !m.reachable()) {
+    for m in world.members().filter(|m| !m.reachable()) {
         println!("{}: {}{}", m.name, m.state, m.why.as_ref().map(|w| format!(" ({w})")).unwrap_or_default());
     }
     if world.machines.len() == 1 {
@@ -152,10 +151,10 @@ pub fn about(m: &Machine) -> String {
 /// A card per machine: what it is, its CPU and memory as meters, its room.
 fn status_cards(world: &World, info: &[MachineInfo], view: &View, live_jobs: usize) {
     let cols = ui::columns();
-    let name_w = world.machines.iter().map(|m| ui::width(&m.name)).max().unwrap_or(5).max(5);
+    let name_w = world.members().map(|m| ui::width(&m.name)).max().unwrap_or(5).max(5);
     let g = ui::g();
     println!();
-    for (m, detail) in world.machines.iter().zip(info) {
+    for (m, detail) in world.members().zip(info) {
         let (glyph, state) = match () {
             _ if !m.reachable() => (ui::bad(g.ring), m.state.replace('_', " ")),
             _ if m.conf.disabled => (ui::dim(g.ring), "disabled: only with --on".into()),
@@ -293,8 +292,7 @@ pub fn wanted<'w>(world: &'w World, a: &args::Args) -> Result<Vec<&'w Machine>> 
         world.find(name)?;
     }
     Ok(world
-        .machines
-        .iter()
+        .members()
         .filter(|m| on.is_empty() || on.contains(&m.name) || (m.on.is_none() && on.contains(&world.me.name)))
         .filter(|m| needs.iter().all(|t| m.conf.tags.contains(t)))
         .collect())

@@ -413,6 +413,16 @@ def routing():
         for n in NAMES:
             s["docs"][n].clear()
     assert "on mini" in cli("run", "--on", "mini", "true")
+    # Out of the pool: not listed, and --on can't pick it either.
+    cfg.write_text(initial + "ignore = true\n")
+    assert "no machine \"mini\"" in cli("run", "--on", "mini", "true", expected=1)
+    assert "mini" not in cli("status")
+    cfg.write_text(initial + "[machine.local]\nignore = true\n")
+    assert "no machine \"local\"" in cli("run", "--on", "local", "true", expected=1)
+    names = [m["name"] for m in json.loads(cli("status", "--json"))["machines"]]
+    assert names == ["studio", "mini"], names
+    refused = cli("run", "--needs", "missing", "true", expected=1)
+    assert "mini" in refused and "local" not in refused, refused
     cfg.write_text(initial)
 
 
