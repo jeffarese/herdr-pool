@@ -143,6 +143,12 @@ impl Host<'_> {
         self.values(sdk).last().map(|v| format!("SDK {v}")).unwrap_or_default()
     }
 
+    fn android(&self) -> String {
+        let phone = self.values("android-device").last().map(|v| format!("Phone {v}"));
+        let rest = self.mobile("android-emulator", "android-sdk");
+        phone.into_iter().chain((!rest.is_empty()).then_some(rest)).collect::<Vec<_>>().join(", ")
+    }
+
     fn gpu(&self) -> String {
         let mut parts = vec![];
         if !self.values("gpu").is_empty() {
@@ -161,7 +167,7 @@ impl Host<'_> {
         let Some(idle) = self.row["available_devices"][kind].as_u64() else {
             let sdk = if kind == "ios-simulator" { "ios-sdk" } else { "android-sdk" };
             let unknown = self.row["unknown"].as_array().is_some_and(|fields| fields.iter().any(|k| k == kind));
-            if self.full_scan && !unknown && !self.values(sdk).is_empty() {
+            if kind != "android-device" && self.full_scan && !unknown && !self.values(sdk).is_empty() {
                 return "None idle".into();
             }
             return String::new();
@@ -227,6 +233,7 @@ impl Host<'_> {
             ("android-image", "Images"),
             ("android-accel", "Acceleration"),
             ("android-emulator", "Android AVDs"),
+            ("android-device", "Phones"),
             ("jdk", "JDK"),
             ("tool", "Tools"),
         ] {
@@ -311,7 +318,7 @@ fn cells(host: &Host<'_>, selected: bool) -> Cells {
             None => String::new(),
         },
         host.mobile("ios-simulator", "ios-sdk"),
-        host.mobile("android-emulator", "android-sdk"),
+        host.android(),
         host.gpu(),
         host.values("jdk").join(", "),
     ]

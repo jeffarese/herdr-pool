@@ -6,6 +6,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 
@@ -216,6 +217,48 @@ def android():
                        str(path.resolve(strict=True)))
 
 
+def adb(*services):
+    """Ask the adb server that runs already. The adb program would start one."""
+    with socket.create_connection(("127.0.0.1", int(os.getenv("ANDROID_ADB_SERVER_PORT") or 5037)), 1.0) as s:
+        s.settimeout(1.5)
+        for service in services:
+            s.sendall(b"%04x%s" % (len(service), service.encode()))
+            if s.recv(4, socket.MSG_WAITALL) != b"OKAY":
+                raise OSError("refused")
+        data = b""
+        while len(data) < 65536 and (part := s.recv(4096)):
+            data += part
+        return data.decode("utf-8", "replace")
+
+
+def phones():
+    """Real devices, by cable or wifi. An emulator counts as its AVD."""
+    try:
+        listed = adb("host:devices-l")[4:].splitlines()
+    except ConnectionRefusedError:
+        return
+    unsure = False
+    # The cable first: a phone on both is one device.
+    for line in sorted(listed, key=lambda line: " usb:" not in line)[:8]:
+        serial, state = (line.split() + ["", ""])[:2]
+        if serial.startswith("emulator-") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,89}", serial):
+            continue
+        if state != "device":
+            unsure = True
+            continue
+        try:
+            text = adb("host:transport:" + serial, "shell:getprop ro.build.version.sdk; getprop ro.serialno; "
+                       "echo qemu=$(getprop ro.kernel.qemu)$(getprop ro.boot.qemu)")
+        except OSError:
+            unsure = True
+            continue
+        level, hardware, qemu = (text.split() + ["", "", ""])[:3]
+        if qemu == "qemu=" and re.fullmatch("[0-9]{1,3}", level):
+            device("android-device", level, serial, True, hardware)
+    if unsure and "android-device" not in features:
+        unknown.add("android-device")
+
+
 def graphics():
     if shutil.which("nvidia-smi"):
         sizes = command("nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits")
@@ -237,6 +280,7 @@ def probe():
     for names, check in [
         (("jdk", "android-sdk"), jdk),
         (("android-sdk", "android-image", "android-accel", "android-emulator"), android),
+        (("android-device",), phones),
         (("ios-sdk", "ios-simulator", "ios-runtime", "xcode"), ios),
         (("gpu", "cuda", "vram-mib"), graphics),
     ]:

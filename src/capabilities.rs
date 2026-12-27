@@ -31,13 +31,14 @@ Repeat --require to combine constraints. Use the same options on run and test.
   os=macos|linux|wsl|windows  arch=arm64|x86_64  tool=cargo  jdk=17
   xcode  ios-sdk  ios-runtime  ios-simulator=27.3
   android-sdk=35  android-image  android-accel  android-emulator=35
+  android-device=36   a real device that adb is connected to
   gpu=nvidia  cuda  vram-mib=4096
   cores=4  ram-gib=8  free-ram-mib=1024  disk-gib=10
 Numeric resources are minimums. SDK, simulator and JDK versions are exact.
 Device work needs sharing enabled. Results are observations, not reservations.";
 
-const DEVICE: [&str; 2] = ["ios-simulator", "android-emulator"];
-const VERSION: [&str; 7] = [
+const DEVICE: [&str; 3] = ["ios-simulator", "android-emulator", "android-device"];
+const VERSION: [&str; 8] = [
     "jdk",
     "xcode",
     "ios-sdk",
@@ -45,6 +46,7 @@ const VERSION: [&str; 7] = [
     "ios-simulator",
     "android-sdk",
     "android-image",
+    "android-device",
 ];
 const METRIC: [&str; 5] = ["cores", "ram-gib", "free-ram-mib", "disk-gib", "vram-mib"];
 const SCAN: &str = include_str!("capabilities/inspect.py");
@@ -200,7 +202,7 @@ impl Inventory {
                     && d.id.as_bytes()[0].is_ascii_alphanumeric()
                     && d.id
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
             })
     }
 
@@ -605,15 +607,19 @@ impl Inventory {
                         && req.expected(kind).is_none_or(|v| d.version == v)
                 })
                 .ok_or("reserved device no longer available")?;
-            let key = if kind == "ios-simulator" {
-                "HERDR_POOL_IOS_UDID"
-            } else {
-                "HERDR_POOL_ANDROID_AVD"
+            let key = match kind {
+                "ios-simulator" => "HERDR_POOL_IOS_UDID",
+                "android-device" => "HERDR_POOL_ANDROID_SERIAL",
+                _ => "HERDR_POOL_ANDROID_AVD",
             };
             devices.insert(key.into(), item.id.clone());
         }
         if keys.len() != devices.len() {
             fail!("reserved device mismatch");
+        }
+        // adb and Gradle then use this device and no other.
+        if let Some(serial) = devices.get("HERDR_POOL_ANDROID_SERIAL").cloned() {
+            devices.insert("ANDROID_SERIAL".into(), serial);
         }
         if !tools.is_empty() {
             let mut identity = Vec::new();
