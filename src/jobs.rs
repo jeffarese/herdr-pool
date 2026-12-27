@@ -57,7 +57,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
         println!("{RUN_HELP}");
         return Ok(if a.flag("help") { 0 } else { 2 });
     }
-    let requirements = crate::capabilities::Requirements::from_args(&a)?;
+    let mut requirements = crate::capabilities::Requirements::from_args(&a)?;
     let cfg = config::load()?;
     let wait = if a.flag("wait-slot") { Some(a.num::<f64>("wait-slot")?.unwrap_or(600.0)) } else { None };
     let until = placement::wait_until(wait)?;
@@ -72,6 +72,9 @@ pub fn run(argv: &[String]) -> Result<i32> {
     // Claude Code, which asks before working in a folder it hasn't seen.
     let claude = resolved.name() == "claude";
     let kind = resolved.kind;
+    if kind == Kind::Job {
+        requirements.include_sdk_command(&resolved.executable);
+    }
     // Codex's commands otherwise run in its daemon, outside the terminal hc
     // watches. (A template's words are its task, not codex's flags.)
     if resolved.name() == "codex" && !resolved.template && !program.iter().any(|w| w == "--no-daemon") {

@@ -357,7 +357,7 @@ impl<'a> Planner<'a> {
             let report = c.report.as_ref().ok_or("missing readiness check")?;
             let score = cap.score(m, self.request(m, report))?;
             if let Some(p) = self.program.filter(|p| p.kind == Kind::Job && !relative_command(&p.executable)) {
-                if report.tools.get(&p.executable) != Some(&true) {
+                if !self.requirements.checks_tool(&p.executable) && report.tools.get(&p.executable) != Some(&true) {
                     fail!("requested command is missing");
                 }
             }

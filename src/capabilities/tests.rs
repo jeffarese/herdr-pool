@@ -140,7 +140,7 @@ with TemporaryDirectory() as tmp:
     assert!(inv.devices.iter().any(|d| d.id == "free"));
     assert!(inv
         .check(&requirements(
-            "jdk=17,android-sdk=35,ios-simulator=27.3,android-emulator=35"
+            "jdk=17,android-sdk=35,ios-simulator=27.3,android-emulator=35,tool=javac,tool=adb,tool=emulator"
         ))
         .is_ok());
 }
