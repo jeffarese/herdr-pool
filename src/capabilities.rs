@@ -7,20 +7,29 @@ use crate::error::{Error, Result};
 use crate::hc::{Deadline, Env, Hc};
 use crate::pool::{self, Machine, World};
 use crate::readiness::{self, Arch, Os, Report};
-use crate::transfer;
+use crate::{transfer, ui};
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-const HELP: &str = "herdr-pool capabilities [--on M,N] [--require FEATURE,...] [--json]
+mod display;
+
+const HELP: &str = "herdr-pool capabilities [--on M,N] [--require FEATURE,...]
+                        [--details | --json]
+
+Compare computers in a terminal. Select one with --on for its full inventory.
+  --details    show all tools, versions, device counts and sharing
+  --json       emit machine-readable observations
 
 Check the host toolchains and available devices without starting them.
 Repeat --require to combine constraints. Use the same options on run and test.
   os=macos|linux|wsl|windows  arch=arm64|x86_64  tool=cargo  jdk=17
   xcode  ios-sdk  ios-runtime  ios-simulator=27.3
   android-sdk=35  android-image  android-accel  android-emulator=35
-  gpu=nvidia  cuda  cores=4  ram-gib=8  free-ram-mib=1024  disk-gib=10  vram-mib=4096
+  gpu=nvidia  cuda  vram-mib=4096
+  cores=4  ram-gib=8  free-ram-mib=1024  disk-gib=10
 Numeric resources are minimums. SDK, simulator and JDK versions are exact.
 Device work needs sharing enabled. Results are observations, not reservations.";
 
@@ -374,25 +383,83 @@ pub(crate) fn inspect(
 }
 
 pub(crate) fn command(argv: &[String]) -> Result<i32> {
-    let args = args::parse(argv, &["json"], &["on", "require"], false)?;
+    let modes = ["json", "details"];
+    let args = args::parse(argv, &modes, &["on", "require"], false)?;
     if args.flag("help") {
         println!("{HELP}");
         return Ok(0);
     }
-    if !args.rest.is_empty() {
+    if !args.rest.is_empty() || modes.iter().filter(|m| args.flag(m)).count() > 1 {
         return Err(Error::usage(HELP));
     }
     let req = Requirements::from_args(&args)?;
+    let pretty = ui::pretty() && !args.flag("json");
+    let details = args.flag("details");
+    let spinner = pretty.then(|| ui::spin("Checking computers and toolchains"));
+    let rows = scan(&args, &req, &deadline(None))?;
+    if let Some(spinner) = spinner {
+        spinner.clear();
+    }
+    if args.flag("json") {
+        println!("{}", json!({"machines":rows}));
+    } else if pretty || details {
+        let details = details || (rows.len() == 1 && args.value("on").is_some());
+        let report = display::snapshot(&rows, &req, ui::columns() - 1, details);
+        println!("{}", if pretty { report } else { ui::strip(&report) });
+    } else {
+        for row in &rows {
+            println!("{}", plain(row, &req));
+        }
+    }
+    Ok(exit_code(&rows, &req))
+}
+
+fn exit_code(rows: &[Value], req: &Requirements) -> i32 {
+    i32::from(!req.is_empty() && !rows.iter().any(|r| r["matches"] == true))
+}
+
+// Preserve the original line protocol for callers that capture stdout.
+fn plain(row: &Value, req: &Requirements) -> String {
+    let reason = row["reason"]
+        .as_str()
+        .or_else(|| row["compute"]["reason"].as_str())
+        .unwrap_or(if req.device() && row["sharing"] != true {
+            "device work needs sharing"
+        } else {
+            "ready"
+        });
+    let summary = ["features", "resources"]
+        .into_iter()
+        .filter_map(|key| row[key].as_object())
+        .flatten()
+        .map(|(key, value)| {
+            let text = match value.as_array() {
+                Some(items) => items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                None => value.to_string(),
+            };
+            format!("{key}={text}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "{}  {reason}  {summary}",
+        row["name"].as_str().unwrap_or_default()
+    )
+}
+
+fn scan(args: &Args, req: &Requirements, limit: &Deadline) -> Result<Vec<Value>> {
     let cfg = config::load()?;
-    let limit = deadline(None);
-    let world = World::discover(&mut Hc::connect_until(&limit)?, &cfg)?;
-    let machines = crate::fleet::wanted(&world, &args)?;
+    let world = World::discover(&mut Hc::connect_until(limit)?, &cfg)?;
+    let machines = crate::fleet::wanted(&world, args)?;
     let mut reports = BTreeMap::new();
-    readiness::Cache::default().probe(&machines, &Default::default(), &limit, |m, r| {
+    readiness::Cache::default().probe(&machines, &Default::default(), limit, |m, r| {
         reports.insert(m.name.clone(), r);
     });
     let mut rows = vec![];
-    let mut any = false;
     let world = &world;
     for group in machines.chunks(8) {
         let results = std::thread::scope(|scope| {
@@ -400,8 +467,6 @@ pub(crate) fn command(argv: &[String]) -> Result<i32> {
                 .iter()
                 .map(|&m| {
                     let r = reports.get(&m.name);
-                    let req = &req;
-                    let limit = &limit;
                     (
                         m,
                         scope.spawn(move || {
@@ -457,10 +522,9 @@ pub(crate) fn command(argv: &[String]) -> Result<i32> {
                 inv.host(report);
             }
             let reason = match &inspected {
-                Ok(i) => i.check(&req).err().map(|e| e.msg),
+                Ok(i) => i.check(req).err().map(|e| e.msg),
                 Err(e) => Some(e.msg.clone()),
             };
-            any |= reason.is_none();
             let mut row = inspected
                 .as_ref()
                 .map(|inv| inv.public(cap.as_ref()))
@@ -472,7 +536,7 @@ pub(crate) fn command(argv: &[String]) -> Result<i32> {
             row["reason"] = json!(reason);
             row["assessment"] = json!(inspected
                 .as_ref()
-                .map_or("unknown", |inv| inv.assessment(&req, cap.as_ref())));
+                .map_or("unknown", |inv| inv.assessment(req, cap.as_ref())));
             row["sharing"] = json!(cap.as_ref().map(|c| c.policy.is_some()));
             row["compute"] = match (&cap, r) {
                 (Some(c), Some(report)) if c.policy.is_some() => {
@@ -498,39 +562,10 @@ pub(crate) fn command(argv: &[String]) -> Result<i32> {
                 _ => Value::Null,
             };
             row["age_ms"] = json!(r.map(|r| r.observed_at.elapsed().as_millis()));
-            if !args.flag("json") {
-                let summary = match inspected {
-                    Ok(inv) => inv
-                        .features
-                        .iter()
-                        .map(|(k, v)| {
-                            format!("{k}={}", v.iter().cloned().collect::<Vec<_>>().join(","))
-                        })
-                        .chain(inv.metrics.iter().map(|(k, v)| format!("{k}={v}")))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    Err(_) => String::new(),
-                };
-                println!(
-                    "{}  {}  {summary}",
-                    m.name,
-                    reason
-                        .as_deref()
-                        .or_else(|| row["compute"]["reason"].as_str())
-                        .unwrap_or(if req.device() && row["sharing"] != true {
-                            "device work needs sharing"
-                        } else {
-                            "ready"
-                        })
-                );
-            }
             rows.push(row);
         }
     }
-    if args.flag("json") {
-        println!("{}", json!({"machines":rows}));
-    }
-    Ok(i32::from(!req.is_empty() && !any))
+    Ok(rows)
 }
 
 /// A launch inherits only paths discovered on its own host and the
