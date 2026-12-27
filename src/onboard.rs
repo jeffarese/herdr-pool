@@ -946,18 +946,19 @@ fn finish(hc: &mut Hc, cfg: &Config) -> Result<i32> {
     Ok(0)
 }
 
-/// Why a machine can't join, and what would: a Windows PC joins through WSL.
+/// Explain the host-side prerequisites before enrollment.
 fn unsupported(os: &str) -> String {
     if os.eq_ignore_ascii_case("windows") {
-        format!("{os}: the pool runs on macOS, Linux and WSL; add the WSL there (with its own sshd or Tailscale)")
+        format!("{os}: install Git for Windows, native herdr-core and herdr-pool on the PC, then connect it with hc")
     } else {
-        format!("{os}: the pool runs on macOS, Linux and WSL")
+        format!("{os}: the pool runs on macOS, Linux, WSL and native Windows")
     }
 }
 
 /// How to install git on a machine whose `uname -s` is `os`.
 fn git_hint(os: &str) -> &'static str {
     match os {
+        "Windows" => "install Git for Windows: winget install -e --id Git.Git",
         "Darwin" => "install git there: xcode-select --install (or brew install git)",
         _ => "install git there: apt install git, dnf install git, or your distribution's package",
     }
@@ -966,9 +967,9 @@ fn git_hint(os: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn windows_is_told_about_wsl() {
-        assert!(super::unsupported("windows").contains("add the WSL there"));
-        assert!(!super::unsupported("android").contains("add the WSL"));
+    fn windows_lists_native_prerequisites() {
+        assert!(super::unsupported("windows").contains("Git for Windows"));
+        assert!(!super::unsupported("android").contains("Git for Windows"));
         assert!(super::git_hint("Darwin").contains("xcode-select"));
         assert!(super::git_hint("Linux").contains("apt install git"));
     }
