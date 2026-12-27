@@ -117,6 +117,7 @@ with TemporaryDirectory() as tmp:
                                for s in ("Shutdown","Booted")]}})
         raise AssertionError(args)
     command=fake
+    phones=lambda: None
     system="Darwin"
     probe()
 "#;
@@ -194,6 +195,90 @@ with TemporaryDirectory() as tmp:
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn a_connected_phone_is_a_device_and_an_emulator_is_not() {
+    let fixture = r#"
+import threading
+usb, wifi, tv, off = "R5CT1", "adb-R5CT1-x._adb-tls-connect._tcp", "192.0.2.7:5555", "OFF1"
+props = {usb: "36\nR5CT1\nqemu=\n", wifi: "36\nR5CT1\nqemu=\n", tv: "34\nTV9\nqemu=\n", "192.0.2.8:5555": "35\nE\nqemu=1\n"}
+rows = [f"{wifi} device product:p", "emulator-5554 device", "192.0.2.8:5555 device", f"{tv} device", f"{off} unauthorized", f"{usb} device usb:1-1"]
+asked = []
+def serve(server):
+    while True:
+        c, _ = server.accept()
+        with c:
+            serial = None
+            while head := c.recv(4, socket.MSG_WAITALL):
+                service = c.recv(int(head, 16), socket.MSG_WAITALL).decode()
+                asked.append(service)
+                c.sendall(b"OKAY")
+                if service == "host:devices-l":
+                    text = "\n".join(rows).encode()
+                    c.sendall(b"%04x" % len(text) + text)
+                elif service.startswith("host:transport:"):
+                    serial = service[15:]
+                    continue
+                else:
+                    c.sendall(props[serial].encode())
+                break
+server = socket.create_server(("127.0.0.1", 0))
+os.environ["ANDROID_ADB_SERVER_PORT"] = str(server.getsockname()[1])
+threading.Thread(target=serve, args=(server,), daemon=True).start()
+phones()
+assert sorted((d["id"], d["version"]) for d in devices) == [(tv, "34"), (usb, "36")], devices
+assert not unknown and features["android-device"] == {"34", "36"}
+assert all(s.startswith(("host:devices-l", "host:transport:", "shell:getprop ")) for s in asked), asked
+devices.clear(); features.clear(); rows[:] = [f"{off} unauthorized"]
+phones()
+assert unknown == {"android-device"} and not devices
+unknown.clear()
+free = socket.create_server(("127.0.0.1", 0))
+os.environ["ANDROID_ADB_SERVER_PORT"] = str(free.getsockname()[1])
+free.close()
+phones()
+assert not unknown and not devices, "no adb server"
+"#;
+    let code = format!("{}\n{fixture}", SCAN.split_once("if __name__").unwrap().0);
+    #[cfg(windows)]
+    let interpreter = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap())
+        .join(".local/share/herdr-pool/python/python.exe");
+    #[cfg(unix)]
+    let interpreter = "python3";
+    let output = std::process::Command::new(interpreter)
+        .args(["-I", "-S", "-c", &code, "[]"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_job_gets_its_phone_as_the_adb_default() {
+    let mut inv = Inventory::default();
+    let req = requirements("android-device");
+    inv.features
+        .insert("android-device".into(), ["36".into()].into());
+    inv.devices.push(Device {
+        idle: true,
+        kind: "android-device".into(),
+        version: "36".into(),
+        id: "192.0.2.7:5555".into(),
+        key: "a".repeat(64),
+    });
+    assert!(req.device() && inv.validate());
+    let mut launch = json!({"env":{"PATH":"/usr/bin"}});
+    inv.bind(&req, &["a".repeat(64)].into())
+        .unwrap()
+        .export(&mut launch)
+        .unwrap();
+    for key in ["HERDR_POOL_ANDROID_SERIAL", "ANDROID_SERIAL"] {
+        assert_eq!(launch["env"][key], "192.0.2.7:5555");
+    }
 }
 
 #[test]

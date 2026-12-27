@@ -84,6 +84,7 @@ without color.
 | `android-sdk=35` | Android platform, build tools and detected JDK |
 | `android-image=35`, `android-accel` | Installed system image, or positive emulator acceleration check |
 | `android-emulator=35` | Matching idle AVD with compatible local image, acceleration and adb installed |
+| `android-device=36` | A real device by its API level, connected to the running adb server by cable or wifi and authorized |
 | `xcode`, `ios-sdk=27.3` | Ready Xcode and iPhoneOS SDK |
 | `ios-runtime=27.3`, `ios-simulator=27.3` | Available iOS runtime, or a matching idle simulator |
 | `gpu=nvidia`, `vram-mib=4096`, `cuda` | Successful NVIDIA GPU query, free MiB on one GPU, or GPU plus nvcc on PATH |
@@ -122,6 +123,18 @@ herdr-pool test --require ios-simulator=27.3 --shards 1 -- \
 herdr-pool test --require android-sdk=35,jdk=17,android-emulator=35 --shards 1 -- \
   './scripts/test-avd "$HERDR_POOL_ANDROID_AVD"'
 ```
+
+On a real device, `ANDROID_SERIAL` (and `HERDR_POOL_ANDROID_SERIAL`) names the
+reserved one, so adb and Gradle use it without more options:
+
+```sh
+herdr-pool test --require android-device,android-sdk=36 --shards 1 -- './gradlew connectedDebugAndroidTest'
+```
+
+The host needs a running adb server (`adb devices` starts one) and a device that
+accepted its key. Emulators don't count. Your job installs and removes apps
+there and has to wake and unlock the screen, so don't use a phone whose app data you
+need. A device connected to two computers over wifi can be reserved on each.
 
 Use your own scheme or project script. The destination supplies the selected
 device ID or AVD name and the detected `DEVELOPER_DIR`, `JAVA_HOME` and
