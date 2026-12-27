@@ -163,6 +163,7 @@ def fixture(root, binary):
                + shlex.quote(str(Path(__file__).resolve())) + ' --hc "$@"')
         script(home / "login", 'echo "$PRIVATE_INPUT"\nexec /bin/sh -c "$2"')
         script(folder / "uname", 'case $1 in -s) echo Darwin;; -m) echo arm64;; esac')
+        script(folder / "xcode-select", "exit 0")
         script(folder / "sysctl", """case "$2" in
             hw.ncpu) echo 10;; vm.loadavg) echo '{ 2.0 0 0 }';;
             kern.memorystatus_level) echo 54;; hw.memsize) echo 34359738368;;

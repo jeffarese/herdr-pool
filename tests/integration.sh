@@ -25,6 +25,11 @@ python3 -I -S "$here/tests/journey/run.py" "$bin" --hc "$hc" || exit 1
 # Short on purpose: Unix socket paths have a ~104 byte limit on macOS.
 work=$(mktemp -d /tmp/hpit.XXXXXX)
 export XDG_STATE_HOME="$work/s" XDG_CONFIG_HOME="$work/c" HERDR_POOL_STATE="$work/pool-state.json"
+# A core starts programs with the login environment, not with ours. So these
+# homes have a profile, and hc where a program there looks for it.
+export HOME="$work/home"
+mkdir -p "$HOME/.local/bin" && ln -s "$hc" "$HOME/.local/bin/herdr-core"
+printf 'export GIT_CONFIG_GLOBAL="%s" CLAUDE_CONFIG_DIR="%s"\n' "$work/gitconfig" "$work/claude" | tee "$HOME/.profile" > "$HOME/.zprofile"
 export HC_SESSION=hpit HERDR_POOL_HC="$hc"
 unset HC_TERMINAL_ID HC_TERMINAL_SOCKET
 export GIT_CONFIG_GLOBAL="$work/gitconfig"
@@ -36,7 +41,7 @@ mkdir "$CLAUDE_CONFIG_DIR" && printf '{"projects": {}}\n' > "$CLAUDE_CONFIG_DIR/
 
 there() { # there <script>: runs on the remote machine, with b's scratch core
   ssh -o BatchMode=yes -o ConnectTimeout=10 "$remote" \
-    "export XDG_STATE_HOME='$work/rs' XDG_CONFIG_HOME='$work/rc' CLAUDE_CONFIG_DIR='$work/claude' HC_SESSION=hpit-b; $1"
+    "export HOME='$work/home' XDG_STATE_HOME='$work/rs' XDG_CONFIG_HOME='$work/rc' CLAUDE_CONFIG_DIR='$work/claude' HC_SESSION=hpit-b; $1"
 }
 remote_ready=
 cleanup() {
@@ -112,6 +117,10 @@ command: $work/bin/claude
 You are a fake agent.
 EOF
 if [ -n "$remote" ]; then
+  ssh -o BatchMode=yes -o ConnectTimeout=10 "$remote" "p=\$(command -v herdr-core) || p=\$HOME/.local/bin/herdr-core
+    mkdir -p '$work/home/.local/bin' && ln -s \"\$p\" '$work/home/.local/bin/herdr-core' &&
+    echo 'export CLAUDE_CONFIG_DIR=\"$work/claude\"' | tee '$work/home/.profile' > '$work/home/.zprofile'" || { echo "can't set up $remote"; exit 2; }
+  remote_ready=1
   there "mkdir -p '$work/bin' '$work/claude' && printf '{\"projects\": {}}\\n' > '$work/claude/.claude.json' && cat > '$work/bin/claude' && chmod +x '$work/bin/claude'" < "$work/bin/claude" || { echo "can't set up $remote"; exit 2; }
   remote_ready=1
 fi
@@ -139,7 +148,7 @@ echo "hc $("$hc" --version) · herdr-pool $("$bin" --version) · work $work${rem
 # --- machines ------------------------------------------------------------
 check "add machine a" "$bin" add --via 'sh -c' --name a --session hpit-a
 if [ -n "$remote" ]; then
-  check "add machine b ($remote)" "$bin" add --via "ssh -T -o BatchMode=yes $remote env XDG_STATE_HOME=$work/rs XDG_CONFIG_HOME=$work/rc CLAUDE_CONFIG_DIR=$work/claude" --name b --session hpit-b
+  check "add machine b ($remote)" "$bin" add --via "ssh -T -o BatchMode=yes $remote env HOME=$work/home XDG_STATE_HOME=$work/rs XDG_CONFIG_HOME=$work/rc CLAUDE_CONFIG_DIR=$work/claude" --name b --session hpit-b
 else
   check "add machine b" "$bin" add --via 'sh -c' --name b --session hpit-b
 fi

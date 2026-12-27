@@ -46,7 +46,7 @@ esac""")
         script(folder / "cut", """
 case "$*" in *" /proc/loadavg") cat "$HOME/load";; *) exec /usr/bin/cut "$@";; esac""")
         script(folder / "awk", """
-case "$*" in *" /proc/meminfo") echo "65 17179869184";; *) exec /usr/bin/awk "$@";; esac""")
+case "$*" in *" /proc/meminfo") echo "11166914970 17179869184";; *) exec /usr/bin/awk "$@";; esac""")
 
 
 def install_agent(home, name):
@@ -83,10 +83,13 @@ def populate(home, pool, actual, marker, session, agents):
     (home / ".local/bin/herdr-core").symlink_to(folder / "herdr-core")
     (folder / "python3").symlink_to(sys.executable)
     load_tools(folder)
+    # A real hc asks the account's own login shell for PATH, not $SHELL.
+    for profile in (".profile", ".zprofile"):
+        (home / profile).write_text('PATH="$HOME/bin:$PATH"\n')
     script(folder / "login", '''
 case "$1" in -lic|-lc) ;; *) exec /bin/sh "$@";; esac
 echo shell >> "$HOME/probes"
-echo "$PRIVATE_INPUT"
+echo "${PRIVATE_INPUT-}" # hc doesn't pass this on
 exec /bin/sh -c "$2"''')
     script(folder / "where-am-i", 'cat "$HOME/core-id" > "$HOME/$1.location"')
     for tool in ("cargo", "pytest"):
