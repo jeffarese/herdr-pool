@@ -40,6 +40,8 @@ pub struct Capacity {
     pub policy: Option<Policy>,
     pub agents: Slots,
     pub jobs: Slots,
+    /// Host-local, opaque keys. All callers and aliases contend on one document.
+    pub(crate) devices: BTreeSet<String>,
 }
 
 impl Capacity {
@@ -124,6 +126,8 @@ struct Record {
     step: u32,
     after: AfterExit,
     since_ms: u64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    devices: BTreeSet<String>,
 }
 
 type Records = BTreeMap<String, Record>;
@@ -139,6 +143,8 @@ fn decode(snapshot: &Snapshot) -> Result<Records> {
                 || !is_id(&r.parent)
                 || op == &r.parent
                 || !valid_name(&r.owner)
+                || r.devices.len() > 2
+                || r.devices.iter().any(|key| !device_key(key))
                 || r.pid == 0
                 || r.pid > i32::MAX as u32
                 || (!matches!(r.phase, Phase::Held) && r.step == 0)
@@ -245,6 +251,7 @@ fn count(policy: Option<&Policy>, records: &Records, rows: &[&Value]) -> Capacit
         }
     }
     for (op, r) in records {
+        capacity.devices.extend(r.devices.iter().cloned());
         if !accounted.contains(op.as_str()) {
             capacity.slots(r.kind).pending += 1;
         }
@@ -323,7 +330,32 @@ pub struct Permit {
 
 /// Call before shipping. The operation must have its own ID, including
 /// a cold install alongside an agent. A command or lane reuses its job slot.
-pub fn reserve(hc: &mut impl Monitor, m: &Machine, job: &JobContext, mut request: Request<'_>) -> Result<Permit> {
+pub fn reserve(hc: &mut impl Monitor, m: &Machine, job: &JobContext, request: Request<'_>) -> Result<Permit> {
+    reserve_devices(hc, m, job, request, &[])
+}
+
+fn device_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+impl Permit {
+    pub(crate) fn devices(&self) -> &BTreeSet<String> {
+        &self.record.devices
+    }
+}
+
+/// Choose one device per requested family inside the slot CAS. If a
+/// concurrent caller wins, recompute the choice against its reservation.
+pub(crate) fn reserve_devices(
+    hc: &mut impl Monitor,
+    m: &Machine,
+    job: &JobContext,
+    mut request: Request<'_>,
+    choices: &[Vec<String>],
+) -> Result<Permit> {
+    if choices.len() > 2 || choices.iter().flatten().any(|key| !device_key(key)) {
+        fail!("invalid device reservation");
+    }
     job.validate()?;
     let target = job.targets.get(&m.id).ok_or("destination outside this job's approved pool")?;
     let kind = request.work.kind();
@@ -352,8 +384,16 @@ pub fn reserve(hc: &mut impl Monitor, m: &Machine, job: &JobContext, mut request
             fail!("operation already reserved or dispatched on {}", m.name);
         }
         reconcile(hc, m, &world, &rows, records);
-        count(snapshot.policy(), records, &rows).score(m, request)?;
+        let capacity = count(snapshot.policy(), records, &rows);
+        capacity.score(m, request)?;
+        let mut devices = BTreeSet::new();
+        for group in choices {
+            let key = group.iter().find(|k| !capacity.devices.contains(*k) && !devices.contains(*k))
+                .ok_or("all matching devices are reserved")?;
+            devices.insert(key.clone());
+        }
         let record = Record {
+            devices,
             parent: job.parent_id.clone(),
             kind,
             owner: world.me.id,
