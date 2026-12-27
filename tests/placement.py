@@ -523,6 +523,14 @@ def artifacts():
 def providers():
     reset()
     with state() as s:
+        for name in NAMES:
+            s["docs"][name].clear()
+            s["logins"][name] = "signed_in"
+    assert "explicit provider role" in cli("run", "agp", expected=1)
+    assert "explicit provider role" in cli("run", "--on", "mini", "agp", "codex", expected=1)
+    assert not snapshot()["probes"] and not snapshot()["runs"]
+    reset()
+    with state() as s:
         policy(s, "studio")["agents"] = ["agp", "agp-codex"]
         s["logins"]["studio"] = "signed_in"
     cli("run", "--on", "studio", "agp", "codex")

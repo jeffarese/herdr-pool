@@ -566,4 +566,8 @@ fn launcher_and_provider_are_distinct_permissions() {
     let template = Program::launch(&["agent".into()], &templates, &defaults).unwrap();
     assert!(template.template);
     assert_eq!(template.name(), "agp-codex");
+    for bad in ["agp-codex", "/bin/agp-codex task", "agp --as unknown"] {
+        let templates = json!({"templates":[{"name":"agent","command":bad}]});
+        assert!(Program::launch(&["agent".into()], &templates, &defaults).is_err());
+    }
 }
