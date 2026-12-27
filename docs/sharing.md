@@ -127,7 +127,7 @@ The host's agent limit still controls total concurrency across all profiles.
 Folder trust belongs to the selected Claude profile. For `run agp` in a pool
 tree, the host asks AGP which account it would pick and records the trust of
 that one repository there with `agp exec`. AGP gives its other accounts the
-same trust when it starts them. `trust = false` turns this off. The Codex flag
+same trust when it starts them, unless its `sync_trust` is off. `trust = false` turns this off. The Codex flag
 is only added to a direct `run codex`, not to `run agp codex`. If an
 interactive agent stops for a prompt, attach to its terminal with
 `hc attach ADDRESS`.

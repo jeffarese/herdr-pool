@@ -25,13 +25,13 @@ use crate::pool::Machine;
 /// Redirect interpreter errors there too, including a missing interpreter.
 const EDIT: &str = concat!(include_str!("readiness/python.sh"), r#"
 hp_find_python || exit 127
-if [ "$4" = agp ]; then
-  account=$(agp pick --json 2>/dev/null </dev/null | "$hp_python" -I -S -c '
+if [ -n "$4" ]; then
+  account=$("$4" pick --json 2>/dev/null </dev/null | "$hp_python" -I -S -c '
 import json, sys
 name = json.load(sys.stdin)["chosen"]
 print(name if isinstance(name, str) and not name.startswith("-") else "")' 2>/dev/null)
   [ -n "$account" ] || { echo account; exit 0; }
-  result=$(agp exec "$account" -- "$hp_python" -I -S -c "$1" "$2" "$3" 2>/dev/null </dev/null) || exit $?
+  result=$("$4" exec "$account" -- "$hp_python" -I -S -c "$1" "$2" "$3" 2>/dev/null </dev/null) || exit $?
 else
   result=$("$hp_python" -I -S -c "$1" "$2" "$3" 2>/dev/null) || exit $?
 fi
@@ -59,10 +59,12 @@ pub enum Trust {
 }
 
 /// Who starts Claude Code, and so whose config it reads.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Via {
+#[derive(Clone, Copy)]
+pub enum Via<'a> {
     Claude,
-    Agp,
+    /// This AGP. Asked at every launch: it can pick another account, and its
+    /// own copying of trust between accounts can be off.
+    Agp(&'a str),
 }
 
 /// Makes sure Claude Code on `m` trusts repository `key`'s trees.
@@ -70,15 +72,19 @@ pub fn ensure(hc: &mut Hc, m: &Machine, key: &str, via: Via, env: &Env) -> Resul
     if crate::windows_peer::known(m.on.as_deref()) {
         fail!("approve this checkout in Claude Code on the Windows host");
     }
-    let done = crate::state::load().machines.get(&m.id).is_some_and(|k| k.trusted.contains(&record(m, key, via)));
-    if done {
+    let agp = match via {
+        Via::Claude => "",
+        Via::Agp(program) => program,
+    };
+    let done = crate::state::load().machines.get(&m.id).is_some_and(|k| k.trusted.contains(&record(m, key)));
+    if done && agp.is_empty() {
         return Ok(Trust::Already);
     }
     if !crate::repos::is_key(key) {
         fail!("invalid repository key");
     }
     let out = hc
-        .sh(m.on.as_deref(), EDIT, &[LOCAL_EDIT, m.root(), key, if via == Via::Agp { "agp" } else { "" }], env, 30.0)
+        .sh(m.on.as_deref(), EDIT, &[LOCAL_EDIT, m.root(), key, agp], env, 30.0)
         .map_err(|_| Error::new("couldn't run the trust check on the agent host"))?;
     if !out.ok() || out.truncated {
         fail!("the agent host needs Python 3 for automatic trust");
@@ -94,21 +100,20 @@ pub fn ensure(hc: &mut Hc, m: &Machine, key: &str, via: Via, env: &Env) -> Resul
         b"missing\n" => fail!("the repository mirror is missing"),
         _ => fail!("couldn't safely update Claude Code's config on the agent host"),
     };
-    remember(m, key, via);
+    if agp.is_empty() {
+        remember(m, key);
+    }
     Ok(result)
 }
 
 /// What is remembered: the repository under the pool's root there (another
 /// root is another mirror, which Claude Code hasn't been told about).
-fn record(m: &Machine, key: &str, via: Via) -> String {
-    match via {
-        Via::Claude => format!("{}|{key}", m.root()),
-        Via::Agp => format!("agp|{}|{key}", m.root()),
-    }
+fn record(m: &Machine, key: &str) -> String {
+    format!("{}|{key}", m.root())
 }
 
-fn remember(m: &Machine, key: &str, via: Via) {
-    let (id, rec) = (m.id.clone(), record(m, key, via));
+fn remember(m: &Machine, key: &str) {
+    let (id, rec) = (m.id.clone(), record(m, key));
     crate::state::update(|st| {
         let k = st.machines.entry(id).or_default();
         if !k.trusted.contains(&rec) {
@@ -120,11 +125,10 @@ fn remember(m: &Machine, key: &str, via: Via) {
 /// Looks again next time: Claude Code didn't take its task there, which a
 /// config reset since (trust gone) would explain.
 pub fn forget(m: &Machine, key: &str) {
-    let id = m.id.clone();
-    let records = [Via::Claude, Via::Agp].map(|via| record(m, key, via));
+    let (id, rec) = (m.id.clone(), record(m, key));
     crate::state::update(|st| {
         if let Some(k) = st.machines.get_mut(&id) {
-            k.trusted.retain(|t| !records.contains(t));
+            k.trusted.retain(|t| *t != rec);
         }
     });
 }
@@ -191,6 +195,7 @@ mod tests {
         agp("\"work\"");
         assert_eq!(edit().stdout, b"added\n");
         assert_eq!(edit().stdout, b"already\n");
+        assert!(!picked.join(".claude.json.lock").exists());
         let saved: Value =
             serde_json::from_str(&fs::read_to_string(picked.join(".claude.json")).unwrap())
                 .unwrap();

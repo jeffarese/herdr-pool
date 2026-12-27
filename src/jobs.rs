@@ -74,7 +74,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
     // Claude Code, which asks before working in a folder it hasn't seen.
     let claude = match resolved.name() {
         "claude" => Some(Via::Claude),
-        "agp" => Some(Via::Agp),
+        "agp" => Some(Via::Agp(&resolved.executable)),
         _ => None,
     };
     // A template's words are its task, so it can't take Codex's own flag.
@@ -228,7 +228,7 @@ struct Launch<'a> {
     agent: Option<&'a str>,
     kind: Kind,
     /// It runs Claude Code, started this way: its tree gets trusted first.
-    claude: Option<Via>,
+    claude: Option<Via<'a>>,
     /// It runs Codex, which is told about its tree when it starts.
     codex: bool,
     program: &'a [String],
