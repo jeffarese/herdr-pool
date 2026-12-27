@@ -22,10 +22,16 @@ Socket access matters. An earlier sandboxed Codex attempt without command
 approval timed out contacting hc before Make ran. See the [original scratch
 probe](handoff-probe.md) for a separate startup restriction.
 
-The interactive trial below is still open. The signed-in checks covered a
-successful command with the login on the submitting Mac. They did not test
-a remote agent host, an interactive failure and retry, delivery to a parent
-terminal, or Linux and WSL.
+A separate trial used the submitting Mac only as coordinator. The second
+Mac ran native Codex and then Claude Opus 5.6 via AGP from its existing
+local sessions. Both unpinned jobs read a modified tracked file and a new
+untracked file and returned their exact combined contents with exit 0.
+The two inputs changed between jobs. The coordinator sent a matching
+temporary build and the synthetic project. No login files were copied.
+
+The interactive trial below is still open. In particular, a remote agent
+handing off to a third computer, an interactive failure and retry, delivery
+to a parent terminal and Linux or WSL still need live verification.
 
 In an account-free rehearsal with simulated hc, real Make and Git exercised
 the [trial project](../tests/live_handoff/). Each stand-in ran once on the
