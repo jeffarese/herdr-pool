@@ -370,7 +370,7 @@ def deadline(host):
     started = time.monotonic()
     out, err = finish(start(host, "sh", "-ec", command, "_", "2", timeout=4000), 1)
     elapsed = time.monotonic() - started
-    assert elapsed < 4 and host.queued.is_set(), (elapsed, err)
+    assert elapsed < 4.3 and host.queued.is_set(), (elapsed, err)
     assert not out and b"never ran" in err and b"deadline" in err, (err, entries(host))
     assert entries(host)[-1]["state"] == "never_started" and entries(host)[-1]["reason"] == "timed_out"
     host.queued.clear()
@@ -402,7 +402,9 @@ def reporting(host):
         host.queued.clear()
         began = time.monotonic()
         out, err = finish(start(host, "sh", "-c", 'touch "$HOME/unwanted"', timeout=4000), 1)
-        assert time.monotonic() - began < 4 and host.queued.is_set(), err
+        elapsed = time.monotonic() - began
+        # Allow for starting and ending the process outside its own clock.
+        assert elapsed < 4.3 and host.queued.is_set(), (mode, elapsed, host.queued.is_set(), err)
         assert not out and b"never ran" in err and not checks()
         assert not any((pool.root / name / "unwanted").exists() for name in ("studio", "mini"))
         with pool.state() as s:
