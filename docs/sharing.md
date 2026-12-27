@@ -217,8 +217,9 @@ The separate `each` command still runs explicit maintenance directly.
 
 A shared terminal carries the host core ID in `herdr-pool.host`, alongside
 the parent ID, operation ID and step. Use `JobContext::read` on that host
-with the operation ID to load its private `herdr-pool-job-<operation>`
-document. The tree lease keeps the operation and parent IDs so cleanup
+with the operation ID to load its private `hpjob-<operation>`
+document. Its suffix is the full 128-bit ID in lowercase Base32 without
+padding, so the document name fits hc’s 32-character limit. The tree lease keeps the operation and parent IDs so cleanup
 can distinguish a pending start or install from an abandoned checkout.
 An unconfirmed shard fails the suite and keeps its tree for recovery.
 
@@ -546,7 +547,8 @@ absolute leased tree for running and finished updates. Supply an outcome
 on finish. The writer needs neither a shared temp directory nor access
 to the host's hc connection.
 
-The host's `herdr-pool-activity-<parent>` document keeps up to 64 operations.
+The host's `hpact-<parent>` document keeps up to 64 operations. It uses
+the same Base32 encoding as job documents.
 The separate untrusted fallback file holds up to 64 updates by operation
 and 32 KiB. Only validated IDs, timings and outcomes are accepted from it.
 It cannot change capacity or override a confirmed terminal. The combined

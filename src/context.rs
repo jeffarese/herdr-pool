@@ -268,7 +268,7 @@ impl JobContext {
             fail!("job context belongs to a different core");
         }
         let value = serde_json::to_value(self).map_err(|_| Error::new("cannot encode job context"))?;
-        let name = format!("herdr-pool-job-{}", self.operation_id);
+        let name = document("hpjob-", &self.operation_id);
         match hc.doc_set(host.on.as_deref(), &name, &value, 0) {
             Ok(version) if version > 0 => Ok(()),
             _ => fail!("couldn't save the private job context on {}", host.name),
@@ -283,7 +283,7 @@ impl JobContext {
         if !is_id(operation) {
             fail!("invalid job operation ID");
         }
-        let name = format!("herdr-pool-job-{operation}");
+        let name = document("hpjob-", operation);
         let (value, version) = hc.doc_get(host.on.as_deref(), &name)
             .map_err(|_| Error::new("couldn't read the private job context"))?;
         if value.is_null() {
@@ -301,7 +301,7 @@ impl JobContext {
         if let Some((job, version)) = Self::stored(hc, host, operation)? {
             crate::wrappers::forget(hc, host, &job);
             crate::activity::forget(hc, host, &job);
-            let name = format!("herdr-pool-job-{operation}");
+            let name = document("hpjob-", operation);
             hc.doc_set(host.on.as_deref(), &name, &serde_json::Value::Null, version)
                 .map_err(|_| Error::new("couldn't clear the private job context"))?;
         }
@@ -311,4 +311,31 @@ impl JobContext {
 
 pub(crate) fn is_id(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// hc accepts at most 32 lowercase name characters. Six for the namespace
+/// and 26 unpadded Base32 symbols keep all 128 bits of the original ID.
+/// The payload, labels, tree names and operation comparisons stay hex.
+pub(crate) fn document(prefix: &str, id: &str) -> String {
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let Ok(mut bits) = u128::from_str_radix(id, 16) else { return String::new() };
+    if !is_id(id) {
+        return String::new();
+    }
+    let mut name = String::with_capacity(32);
+    name.push_str(prefix);
+    for _ in 0..26 {
+        name.push(ALPHABET[(bits >> 123) as usize] as char);
+        bits <<= 5;
+    }
+    name
+}
+
+#[test]
+fn private_document_names_fit_hc_and_preserve_low_bits() {
+    let last = document("hpjob-", "ffffffffffffffffffffffffffffffff");
+    assert_eq!(last, format!("hpjob-{}4", "7".repeat(25)));
+    assert_eq!(last.len(), 32);
+    assert_ne!(last, document("hpjob-", "fffffffffffffffffffffffffffffffe"));
+    assert_ne!(last, document("hpact-", "ffffffffffffffffffffffffffffffff"));
 }

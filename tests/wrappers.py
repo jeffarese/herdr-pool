@@ -659,7 +659,7 @@ def nested(host):
 def remove(host):
     pool.cli("rm", "--force", host.labels[pool.JOB], tree=True)
     assert not host.commands.exists()
-    assert pool.snapshot()["docs"]["studio"][pool.JOB + "-job-" + host.labels[pool.OP]]["value"] is None
+    assert pool.snapshot()["docs"]["studio"]["hpjob-" + pool.document_id(host.labels[pool.OP])]["value"] is None
 
 
 def agents(host):
@@ -723,7 +723,7 @@ def lifecycle(host):
         s["terminals"][host.job["address"]].update(state="exited", exit_code=0)
     pool.cli("gc", "--force", tree=True)
     assert not host.commands.exists() and neighbor.is_dir()
-    assert pool.snapshot()["docs"]["studio"][pool.JOB + "-job-" + host.labels[pool.OP]]["value"] is None
+    assert pool.snapshot()["docs"]["studio"]["hpjob-" + pool.document_id(host.labels[pool.OP])]["value"] is None
     before = set(neighbor.parent.iterdir())
     pool.cli("run", "--no-setup", "codex", case="rejected", tree=True, expected=1)
     assert set(neighbor.parent.iterdir()) == before

@@ -280,7 +280,7 @@ fn unavailable() -> Error {
 }
 
 fn document(parent: &str) -> String {
-    format!("herdr-pool-activity-{parent}")
+    crate::context::document("hpact-", parent)
 }
 
 /// Resolving a check can only change its pending annotation. Preserve

@@ -201,7 +201,7 @@ def checks():
 
 
 def entries(host):
-    book = pool.snapshot()["docs"]["studio"][prepare.ACTIVITY + host.labels[pool.PARENT]]["value"]
+    book = pool.snapshot()["docs"]["studio"][prepare.ACTIVITY + pool.document_id(host.labels[pool.PARENT])]["value"]
     return [e for e in book["entries"] if e["kind"] in ("check", "fallback")]
 
 
