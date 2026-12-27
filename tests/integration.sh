@@ -1,20 +1,26 @@
 #!/bin/sh
-# End to end against a real hc. A scratch hc session is "here"; another
-# session on this host stands in for machine `a` (added with --via 'sh -c').
+# First exercise sharing with three isolated homes and real hc sessions.
+# The remaining checks use separate scratch cores. One session is "here"
+# and another on this host stands in for machine `a` (added with --via 'sh -c').
 # Machine `b` is a third session here too, or, with HPIT_REMOTE=user@host,
 # that real machine over ssh, running a scratch core whose files all live in
 # one folder under /tmp there. Your own hc sessions, config and templates are
 # never touched (here or there), and every core this starts is stopped at the end.
 #
 #   cargo build --release && sh tests/integration.sh
+#   sh tests/integration.sh --fixture  # only the shared journey, simulated hc
 #   HPIT_REMOTE=you@other-mac sh tests/integration.sh
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 bin=${HERDR_POOL_BIN:-$here/target/release/herdr-pool}
+[ -x "$bin" ] || { echo "build first: cargo build --release"; exit 2; }
+if [ "${1:-}" = --fixture ]; then
+  exec python3 -I -S "$here/tests/journey/run.py" "$bin"
+fi
 hc=$(command -v herdr-core 2>/dev/null || echo "$HOME/.local/bin/herdr-core")
 remote=${HPIT_REMOTE:-}
 [ -x "$hc" ] || { echo "needs herdr-core: curl -fsSL https://releases.herdr.dev/core/install.sh | sh"; exit 2; }
-[ -x "$bin" ] || { echo "build first: cargo build --release"; exit 2; }
+python3 -I -S "$here/tests/journey/run.py" "$bin" --hc "$hc" || exit 1
 
 # Short on purpose: Unix socket paths have a ~104 byte limit on macOS.
 work=$(mktemp -d /tmp/hpit.XXXXXX)
