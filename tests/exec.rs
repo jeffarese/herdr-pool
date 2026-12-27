@@ -8,6 +8,8 @@ static CLUSTERS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
 const TIMED: &[&str] = &["deadline", "late", "local_cleanup", "reporting"];
 
 fn exercise(index: usize, scenario: &str) {
+    // Two clusters at once need four cores.
+    let index = if std::thread::available_parallelism().is_ok_and(|n| n.get() < 4) { 0 } else { index };
     let needed = if TIMED.contains(&scenario) { 0..=1 } else { index..=index };
     let _clusters: Vec<_> = needed.map(|i| CLUSTERS[i].lock().unwrap_or_else(|e| e.into_inner())).collect();
     let (script, scenario) = match scenario.strip_prefix("results/") {
