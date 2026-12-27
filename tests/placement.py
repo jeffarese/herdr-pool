@@ -168,8 +168,10 @@ def rpc(method, p):
                 checks = s.setdefault("inventory", [])
                 checks.append(name)
                 missing = case == "lost-device" and checks.count(name) > 1
+                busy = bool(s["runs"]) or case == "already-busy"
             devices = [] if name != "mini" or missing else [
-                dict(kind="android-emulator", id="Pixel_35", version="35", key="a"*64)]
+                dict(kind="android-emulator", id="Pixel_35", version="35", key="a"*64,
+                     idle=not (busy and case in ("already-busy", "booted")))]
             text = json.dumps(dict(features={"android-emulator":["35"], "jdk":["17"]} if devices else {},
                                    metrics={}, devices=devices, unknown=[],
                                    env=dict(ANDROID_HOME="/sdk", JAVA_HOME="/opt/java") if devices else {}))
@@ -577,9 +579,11 @@ def capabilities():
     reset()
     fail = cli("run", "--on", "mini", *req, "true", expected=1, case="lost-device")
     assert "missing capability" in fail and not snapshot()["runs"] and not reservations(snapshot(), "mini")
+    assert "no available device" in cli("run", "--on", "mini", *req, "true", expected=1, case="already-busy")
+    assert not snapshot()["runs"]
     reset()
     check = json.loads(cli("test", "--on", "mini", *req, "--json", "--shards", "2",
-                           "echo {shard}/{total}", tree=True))
+                           "echo {shard}/{total}", tree=True, case="booted"))
     s = snapshot()
     assert check["passed"] and len(s["runs"]) == 2 and s["inventory"] == ["mini"] * 3
     assert all(r["env"]["HERDR_POOL_ANDROID_AVD"] == "Pixel_35" for r in s["runs"])

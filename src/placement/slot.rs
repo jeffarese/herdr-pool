@@ -137,7 +137,7 @@ impl Slot {
         if let Some(binding) = &self.binding {
             let empty = Default::default();
             let held = self.shared.as_ref().map_or(&empty, |s| s.permit.devices());
-            binding.verify(m, held, env, &mut params)?;
+            binding.verify(m, held, !self.dispatch.is_empty(), env, &mut params)?;
         }
         if let Some(s) = &mut self.shared {
             if let Some(exe) = &s.agent {

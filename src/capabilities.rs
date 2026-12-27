@@ -122,6 +122,7 @@ impl Requirements {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Device {
+    idle: bool,
     kind: String,
     version: String,
     id: String,
@@ -261,7 +262,9 @@ impl Inventory {
                 self.devices
                     .iter()
                     .filter(|d| {
-                        d.kind == *name && req.expected(name).is_none_or(|v| d.version == v)
+                        d.idle
+                            && d.kind == *name
+                            && req.expected(name).is_none_or(|v| d.version == v)
                     })
                     .map(|d| d.key.clone())
                     .collect()
@@ -286,7 +289,7 @@ impl Inventory {
     fn public(&self, cap: Option<&Capacity>) -> Value {
         let mut available = BTreeMap::new();
         let mut free = BTreeMap::new();
-        for device in &self.devices {
+        for device in self.devices.iter().filter(|d| d.idle) {
             *available.entry(&device.kind).or_insert(0_u32) += 1;
             if let Some(c) = cap.filter(|c| c.policy.is_some()) {
                 let count = free.entry(&device.kind).or_insert(0_u32);
@@ -507,7 +510,8 @@ impl Inventory {
                 .devices
                 .iter()
                 .find(|d| {
-                    d.kind == kind
+                    d.idle
+                        && d.kind == kind
                         && keys.contains(&d.key)
                         && req.expected(kind).is_none_or(|v| d.version == v)
                 })
@@ -581,6 +585,7 @@ impl Binding {
         &self,
         m: &Machine,
         held: &BTreeSet<String>,
+        continuing: bool,
         env: &Env,
         params: &mut Value,
     ) -> Result<()> {
@@ -593,7 +598,24 @@ impl Binding {
             &limit,
         )
         .map_err(|_| Error::new("could not recheck capabilities"))?;
-        let now = inspect(m, &self.request, &fresh, &limit)?.bind(&self.request, held)?;
+        let mut inventory = inspect(m, &self.request, &fresh, &limit)?;
+        if continuing {
+            // A previous shard may have booted its device. Never admit a
+            // busy device on the first step, or substitute another device.
+            for device in inventory
+                .devices
+                .iter_mut()
+                .filter(|d| held.contains(&d.key))
+            {
+                device.idle = true;
+                inventory
+                    .features
+                    .entry(device.kind.clone())
+                    .or_default()
+                    .insert(device.version.clone());
+            }
+        }
+        let now = inventory.bind(&self.request, held)?;
         if now != *self {
             fail!("the selected SDK or device changed before launch");
         }
