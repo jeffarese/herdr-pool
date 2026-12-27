@@ -107,7 +107,8 @@ pub fn run(argv: &[String]) -> Result<i32> {
     let agent = (kind == Kind::Agent).then_some(resolved.name()).filter(|name| activity::safe_name(name));
     let mut started = Vec::new();
     let result = (1..=count).try_for_each(|n| -> Result<()> {
-        let mut place = place(&mut planner, &mut world, n > 1)?;
+        let mut place = place(&mut planner, &mut world, n > 1)
+            .inspect_err(|_| planner.report_failure(a.flag("json") && started.is_empty()))?;
         if let Some(r) = repo.as_ref().filter(|_| snap.is_none()) {
             let s = ui::spin("Taking a snapshot of your work tree");
             let taken = r.snapshot(a.flag("clean"))?;

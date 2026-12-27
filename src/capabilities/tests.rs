@@ -61,7 +61,7 @@ fn inventory_excludes_private_data_and_rejects_environment_injection() {
     inv.env
         .insert("JAVA_HOME".into(), "/opt/PRIVATE_SDK".into());
     assert!(inv.validate());
-    assert!(!inv.public().to_string().contains("PRIVATE"));
+    assert!(!inv.public(None).to_string().contains("PRIVATE"));
     inv.env.insert("BASH_ENV".into(), "/tmp/run".into());
     assert!(!inv.validate());
     inv.env.clear();

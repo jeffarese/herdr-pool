@@ -52,6 +52,7 @@ pub struct Planner<'a> {
     pub until: Option<Instant>,
     pub taken: HashSet<String>,
     pub requirements: Requirements,
+    exclusions: Vec<serde_json::Value>,
     cache: Cache,
     inventories: BTreeMap<String, (Instant, Inventory)>,
     repo: Option<Repository>,
@@ -114,6 +115,7 @@ impl<'a> Planner<'a> {
             taken: HashSet::new(),
             cache: Cache::default(),
             requirements: Requirements::default(),
+            exclusions: Vec::new(),
             inventories: BTreeMap::new(),
             repo: None,
         }
@@ -324,11 +326,7 @@ impl<'a> Planner<'a> {
     fn score(&self, m: &Machine, c: &Candidate) -> Result<f64> {
         c.inventory.check(&self.requirements)?;
         if let Some(cap) = &c.shared {
-            if c.inventory
-                .choices(&self.requirements)
-                .iter()
-                .any(|keys| keys.iter().all(|k| cap.devices.contains(k)))
-            {
+            if c.inventory.busy(&self.requirements, cap) {
                 fail!("all matching devices are reserved");
             }
         }
@@ -431,6 +429,12 @@ impl<'a> Planner<'a> {
         Error::new(format!("{message}\n{hint}"))
     }
 
+    pub fn report_failure(&self, json: bool) {
+        if json && !self.requirements.is_empty() {
+            println!("{}", serde_json::json!({"error":"placement_failed","excluded":self.exclusions}));
+        }
+    }
+
     /// One slot for run, one per eligible core for --each, or as many
     /// lanes as fit for a split test. A lane can process multiple shards.
     pub fn select(&mut self, world: &World, count: Option<usize>, each: bool, retry: bool) -> Result<Vec<Slot>> {
@@ -444,6 +448,22 @@ impl<'a> Planner<'a> {
                 Ok(c) => self.score(m, c),
                 Err(e) => Err(Error::new(&e.msg)),
             });
+            if !self.requirements.is_empty() {
+                self.exclusions = ranking
+                    .excluded
+                    .iter()
+                    .filter(|(_, s)| s != "outside selected machines" && s != "already selected")
+                    .map(|(i, reason)| {
+                        let candidate = candidates[*i].as_ref().ok();
+                        let age = candidate
+                            .and_then(|c| c.report.as_ref())
+                            .map(|r| r.observed_at.elapsed().as_millis());
+                        let status = candidate.map_or("unavailable", |c| c.inventory.assessment(&self.requirements, c.shared.as_ref()));
+                        serde_json::json!({"name":world.machines[*i].name,"reason":crate::transfer::diagnostic(reason),
+                            "capabilities":status,"age_ms":age})
+                    })
+                    .collect();
+            }
             if each && !self.on.is_empty() {
                 for name in self.on {
                     let i = world.find(name)?;

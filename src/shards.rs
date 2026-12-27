@@ -72,7 +72,7 @@ pub fn test(argv: &[String]) -> Result<i32> {
     let source = Source { repo: Some(&repo), fresh: a.flag("fresh"), setup: !a.flag("no-setup") };
     let mut planner = Planner::new(&cfg, None, &on, &needs, source, None);
     planner.requirements = requirements;
-    let mut lanes = planner.select(&world, count, each, false)?;
+    let mut lanes = planner.select(&world, count, each, false).inspect_err(|_| planner.report_failure(a.flag("json")))?;
     let total = count.unwrap_or(lanes.len()).max(1);
     let command = match each {
         true => command,
