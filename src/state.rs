@@ -24,6 +24,8 @@ pub struct Known {
     pub calls_me_for: Option<String>,
     /// Repositories whose trees Claude Code there trusts (see trust.rs).
     pub trusted: Vec<String>,
+    /// Files of this computer were put there (see mirror.rs).
+    pub mirrored: bool,
 }
 
 pub fn path() -> PathBuf {
