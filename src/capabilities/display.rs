@@ -10,6 +10,7 @@ pub(super) struct Host<'a> {
     state: &'static str,
     tone: Tone,
     note: String,
+    full_scan: bool,
 }
 
 fn status(row: &Value, req: &Requirements) -> (&'static str, Tone, String) {
@@ -62,7 +63,7 @@ pub(super) fn hosts<'a>(rows: &'a [Value], req: &Requirements) -> Vec<Host<'a>> 
         .iter()
         .map(|row| {
             let (state, tone, note) = status(row, req);
-            Host { row, name: name(row), state, tone, note }
+            Host { row, name: name(row), state, tone, note, full_scan: req.is_empty() }
         })
         .collect();
     list.sort_by_key(|h| (h.tone != Tone::Good, h.row["features"].is_null(), h.tone == Tone::Bad));
@@ -77,6 +78,13 @@ fn gib(mib: u64) -> String {
 }
 
 impl Host<'_> {
+    pub fn contains(&self, query: &str) -> bool {
+        query.is_empty()
+            || self.name.to_lowercase().contains(query)
+            || self.state.to_lowercase().contains(query)
+            || self.row["features"].to_string().to_lowercase().contains(query)
+    }
+
     fn status(&self) -> String {
         let mark = if self.tone == Tone::Good { ui::g().dot } else { ui::g().ring };
         ui::paint(self.tone, format!("{mark} {}", self.state))
@@ -151,6 +159,11 @@ impl Host<'_> {
 
     fn devices(&self, kind: &str) -> String {
         let Some(idle) = self.row["available_devices"][kind].as_u64() else {
+            let sdk = if kind == "ios-simulator" { "ios-sdk" } else { "android-sdk" };
+            let unknown = self.row["unknown"].as_array().is_some_and(|fields| fields.iter().any(|k| k == kind));
+            if self.full_scan && !unknown && !self.values(sdk).is_empty() {
+                return "None idle".into();
+            }
             return String::new();
         };
         let mut count = format!("{idle} idle");
@@ -269,7 +282,9 @@ fn cells(host: &Host<'_>, selected: bool) -> [String; 9] {
         host.platform(),
         host.metric("cores").map(|v| v.to_string()).unwrap_or_default(),
         host.memory(None),
-        host.metric("disk-gib").map(|v| format!("{v} GiB")).unwrap_or_default(),
+        host.metric("disk-gib")
+            .map(|v| if v >= 1024 { format!("{:.1} TiB", v as f64 / 1024.0) } else { format!("{v} GiB") })
+            .unwrap_or_default(),
         host.mobile("ios-simulator", "ios-sdk"),
         host.mobile("android-emulator", "android-sdk"),
         host.gpu(),
@@ -435,7 +450,12 @@ pub(super) fn snapshot(rows: &[Value], req: &Requirements, width: usize, details
             lines.extend(group);
         }
         lines.push(String::new());
-        ui::wrap_into(&mut lines, &ui::dim("Full inventory   herdr-pool capabilities --details"), width, 0);
+        let hint = if width >= 68 {
+            "Browse   herdr-pool capabilities --tui     All versions   --details"
+        } else {
+            "--tui  Browse    --details  All versions"
+        };
+        ui::wrap_into(&mut lines, &ui::dim(hint), width, 0);
     }
     lines
         .into_iter()
@@ -482,6 +502,7 @@ mod tests {
             assert!(details.contains(expected), "{details}");
         }
         assert!(!details.contains("unreserved"));
+        assert!(details.contains("None idle"));
     }
 
     #[test]

@@ -85,7 +85,7 @@ const GROUPS: &[(&str, &[Command])] = &[
         &[
             ("panel", "[--once]", "see work, edit roles, pause starts and set limits"),
             ("init", "[--share]", "connect machines and choose agent hosts and helpers"),
-            ("capabilities", "", "check SDKs, toolchains and available devices"),
+            ("capabilities", "[--tui]", "compare tools, devices and free resources"),
             ("status", "", "work, free slots, CPU and memory on each computer"),
             ("add", "[ssh-target]", "add a machine (no target: pick from those found)"),
             ("doctor", "[--fix]", "check tools, agent logins and helper connections"),

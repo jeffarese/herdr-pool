@@ -14,12 +14,15 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+mod browser;
 mod display;
 
 const HELP: &str = "herdr-pool capabilities [--on M,N] [--require FEATURE,...]
-                        [--details | --json]
+                        [--tui | --details | --json]
 
 Compare computers in a terminal. Select one with --on for its full inventory.
+  --tui        browse with arrows, Enter for details, / to find, r to refresh
+               q to quit. Without an interactive terminal, print one table.
   --details    show all tools, versions, device counts and sharing
   --json       emit machine-readable observations
 
@@ -383,7 +386,7 @@ pub(crate) fn inspect(
 }
 
 pub(crate) fn command(argv: &[String]) -> Result<i32> {
-    let modes = ["json", "details"];
+    let modes = ["json", "details", "tui"];
     let args = args::parse(argv, &modes, &["on", "require"], false)?;
     if args.flag("help") {
         println!("{HELP}");
@@ -394,6 +397,9 @@ pub(crate) fn command(argv: &[String]) -> Result<i32> {
     }
     let req = Requirements::from_args(&args)?;
     let pretty = ui::pretty() && !args.flag("json");
+    if args.flag("tui") && pretty && ui::can_ask() {
+        return browser::run(&args, &req);
+    }
     let details = args.flag("details");
     let spinner = pretty.then(|| ui::spin("Checking computers and toolchains"));
     let rows = scan(&args, &req, &deadline(None))?;
@@ -402,7 +408,7 @@ pub(crate) fn command(argv: &[String]) -> Result<i32> {
     }
     if args.flag("json") {
         println!("{}", json!({"machines":rows}));
-    } else if pretty || details {
+    } else if pretty || details || args.flag("tui") {
         let details = details || (rows.len() == 1 && args.value("on").is_some());
         let report = display::snapshot(&rows, &req, ui::columns() - 1, details);
         println!("{}", if pretty { report } else { ui::strip(&report) });
@@ -502,6 +508,9 @@ fn scan(args: &Args, req: &Requirements, limit: &Deadline) -> Result<Vec<Value>>
         });
         // Even a quick host may have waited for a slow peer. Refresh the
         // batch in parallel once, without rerunning the SDK probes.
+        if limit.cancelled() {
+            return Err(Error::cancelled());
+        }
         if group
             .iter()
             .filter_map(|m| reports.get(&m.name))
