@@ -228,7 +228,8 @@ def ordinary(host):
     if make:
         # Without login startup the shell resolves make to the job
         # directory. The earlier login preference remains unchanged.
-        proc = start(host, "make test", agent=True)
+        # Without a limit of its own, a check has 2.4 seconds to find a slot.
+        proc = start(host, "make test", agent=True, HERDR_POOL_COMMAND_TIMEOUT_MS="15000")
         assert checks.finish(proc, data=b"y\n") == (b"parser tests passed\n", PROMPT)
         assert len(checks.checks()) == 2 and checks.entries(host)[-1]["execution_id"] == "mini-id"
         assert (pool.root / "studio/precedence").read_text() == "local\n"
