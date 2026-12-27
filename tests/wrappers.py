@@ -422,6 +422,7 @@ def discovery(host):
     out, err = checks.finish(start(host, command, login=True, HERDR_POOL_HC=str(fake),
                                     HERDR_POOL_COMMAND_TIMEOUT_MS="900"), 1)
     assert not out and b"deadline" in err and b"run directly" not in err, err
+    assert b"contacting hc" in err and b"no slot" not in err, err
     assert counts() == before and not (home / "selected").exists()
     assert checks.finish(start(host, direct, login=True)) == (b"", b"")
     assert (home / "selected").read_text() == str(folder / "cargo") + " test --locked\n"

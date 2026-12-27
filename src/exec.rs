@@ -100,7 +100,9 @@ impl Invocation {
         let cfg = config::load().map_err(|_| never(Reason::Denied))?;
         let world = World::discover(&mut hc, &cfg).map_err(|_| {
             if limit.remaining().is_zero() {
-                Failure::Other(never(Reason::TimedOut))
+                Failure::Other(Error::new(
+                    "check never ran. The deadline expired while contacting hc, before slot selection. Check hc server status in the agent shell and its sandbox permissions.",
+                ))
             } else {
                 Failure::Discovery
             }
