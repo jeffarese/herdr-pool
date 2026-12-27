@@ -7,6 +7,9 @@
 //! its steps (`✓ Shipped to studio`) on stderr. A guided flow (`init`) draws
 //! a frame down the left edge instead, a block per step, all on stderr.
 
+mod screen;
+pub(crate) use screen::Terminal;
+
 use crate::error::{Error, Result};
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -327,6 +330,42 @@ pub fn wrap(text: &str, max: usize) -> Vec<String> {
         lines.push(line);
     }
     lines
+}
+
+pub(crate) fn rule(width: usize) -> String {
+    dim(if g().pipe == "|" { "-" } else { "─" }.repeat(width))
+}
+
+pub(crate) fn sides(left: &str, right: &str, cols: usize) -> String {
+    let n = cols.saturating_sub(width(right));
+    if n < 8 {
+        return fit(left, cols);
+    }
+    format!("{}{}", pad(&fit(left, n.saturating_sub(1)), n), right)
+}
+
+pub(crate) fn wrap_into(lines: &mut Vec<String>, text: &str, cols: usize, indent: usize) {
+    let cols = cols.saturating_sub(indent).max(1);
+    if width(text) <= cols {
+        lines.push(format!("{:indent$}{text}", ""));
+        return;
+    }
+    // Wrapped rows may be drawn independently. Don't carry style across
+    // rows, and preserve the end of a long terminal address in details.
+    for line in wrap(&strip(text), cols) {
+        let mut used = 0;
+        let mut start = 0;
+        for (i, c) in line.char_indices() {
+            let size = c.width().unwrap_or_default();
+            if used + size > cols && i > start {
+                lines.push(format!("{:indent$}{}", "", &line[start..i]));
+                start = i;
+                used = 0;
+            }
+            used += size;
+        }
+        lines.push(format!("{:indent$}{}", "", &line[start..]));
+    }
 }
 
 /// Columns lined up by what shows on screen. The `flex` column gives up

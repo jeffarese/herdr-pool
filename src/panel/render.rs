@@ -8,19 +8,7 @@ use crate::readiness::{self, AgentState};
 use crate::ui::{self, Tone};
 use serde_json::json;
 use std::io::{self, Write};
-use unicode_width::UnicodeWidthChar;
-
-pub(super) fn rule(width: usize) -> String {
-    ui::dim(if ui::g().pipe == "|" { "-" } else { "─" }.repeat(width))
-}
-
-pub(super) fn sides(left: &str, right: &str, width: usize) -> String {
-    let n = width.saturating_sub(ui::width(right));
-    if n < 8 {
-        return ui::fit(left, width);
-    }
-    format!("{}{}", ui::pad(&ui::fit(left, n.saturating_sub(1)), n), right)
-}
+pub(super) use ui::{rule, sides, wrap_into as wrap};
 
 fn heading(p: &Panel, rows: &[Computer<'_>], width: usize) -> String {
     let logo = ui::paint(Tone::Badge, " herdr-pool ");
@@ -190,30 +178,6 @@ fn slots(row: &Computer<'_>, agents: bool) -> String {
         text += &format!(", {available}");
     }
     text
-}
-
-pub(super) fn wrap(lines: &mut Vec<String>, text: &str, width: usize, indent: usize) {
-    let width = width.saturating_sub(indent).max(1);
-    if ui::width(text) <= width {
-        lines.push(format!("{:indent$}{text}", ""));
-        return;
-    }
-    // Wrapped rows may be drawn independently. Don't carry style across
-    // rows, and preserve the end of a long terminal address in details.
-    for line in ui::wrap(&ui::strip(text), width) {
-        let mut used = 0;
-        let mut start = 0;
-        for (i, c) in line.char_indices() {
-            let size = c.width().unwrap_or_default();
-            if used + size > width && i > start {
-                lines.push(format!("{:indent$}{}", "", &line[start..i]));
-                start = i;
-                used = 0;
-            }
-            used += size;
-        }
-        lines.push(format!("{:indent$}{}", "", &line[start..]));
-    }
 }
 
 fn resources(row: &Computer<'_>, width: usize, expanded: bool) -> Vec<String> {

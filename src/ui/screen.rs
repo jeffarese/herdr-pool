@@ -1,4 +1,3 @@
-use super::{render, Panel};
 use crate::error::Result;
 use crate::ui;
 use crossterm::cursor::{Hide, MoveTo};
@@ -9,7 +8,7 @@ use std::io::{self, Write};
 
 /// The raw-mode guard owns cursor visibility and the original termios.
 /// Leave the alternate screen first, even if a draw or key read fails.
-pub(super) struct Terminal {
+pub(crate) struct Terminal {
     _raw: ui::Raw,
     size: (u16, u16),
     lines: Vec<String>,
@@ -22,11 +21,11 @@ impl Terminal {
         Ok(guard)
     }
 
-    pub fn draw(&mut self, panel: &mut Panel) -> Result<()> {
+    pub fn draw(&mut self, frame: impl FnOnce(usize, usize) -> Vec<String>) -> Result<()> {
         let size = terminal::size()?;
         let width = usize::from(size.0).clamp(1, 500);
         let height = usize::from(size.1).clamp(1, 300);
-        let lines = render::frame(panel, width.saturating_sub(1), height);
+        let lines = frame(width.saturating_sub(1), height);
         let mut bytes = Vec::new();
         if self.size != size {
             queue!(bytes, Clear(ClearType::All))?;
