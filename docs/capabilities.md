@@ -21,9 +21,10 @@ status, failure output and any explicitly requested artifacts below.
 ## Compare computers
 
 In a terminal, `herdr-pool capabilities` prints a comparison and returns.
-The table shows free RAM against total RAM, free disk space on the home
-filesystem and free GPU memory. On a narrow screen, the same information
-flows onto extra lines under each computer.
+The table shows sharing per computer, free RAM against total RAM, free
+disk space on the home filesystem and free GPU memory. Narrow screens
+show additional lines under each computer. Open the full inventory for
+all JDK versions.
 
 **Sim** and **AVD** show the highest observed idle simulator or emulator
 version. **SDK** reports the newest detected development kit when no idle

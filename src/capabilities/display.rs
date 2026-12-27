@@ -255,9 +255,15 @@ pub(super) fn heading(list: &[Host<'_>], width: usize) -> String {
     if ui::width(&left) > width {
         return ui::fit(&count, width);
     }
-    let off = list.iter().filter(|h| h.row["sharing"] == false).count();
     let right =
-        if off > 0 { format!("Sharing disabled on {}", crate::out::plural(off, "computer")) } else { String::new() };
+        ["Manual", "Reserved", "Busy", "Blocked", "Paused", "Unknown", "Offline", "Sign in", "Connecting", "No match"]
+            .into_iter()
+            .filter_map(|state| {
+                let count = list.iter().filter(|h| h.state == state).count();
+                (count > 0).then(|| format!("{count} {}", state.to_lowercase()))
+            })
+            .collect::<Vec<_>>()
+            .join("   ");
     if right.is_empty() || ui::width(&left) + right.len() + 4 > width {
         left
     } else {
@@ -272,10 +278,23 @@ pub(super) fn requirements(req: &Requirements) -> String {
     format!("Requires  {}", req.0.iter().cloned().collect::<Vec<_>>().join(", "))
 }
 
-const HEADINGS: [&str; 9] =
-    ["Machine", "Status", "Platform", "Cores", "RAM free", "Disk free", "iOS", "Android", "GPU / free"];
+const HEADINGS: [&str; 11] = [
+    "Machine",
+    "Status",
+    "Platform",
+    "Cores",
+    "RAM free",
+    "Disk free",
+    "Sharing",
+    "iOS",
+    "Android",
+    "GPU / free",
+    "JDK",
+];
 
-fn cells(host: &Host<'_>, selected: bool) -> [String; 9] {
+type Cells = [String; HEADINGS.len()];
+
+fn cells(host: &Host<'_>, selected: bool) -> Cells {
     [
         if selected { ui::accent(ui::bold(&host.name)) } else { ui::bold(&host.name) },
         host.status(),
@@ -285,9 +304,16 @@ fn cells(host: &Host<'_>, selected: bool) -> [String; 9] {
         host.metric("disk-gib")
             .map(|v| if v >= 1024 { format!("{:.1} TiB", v as f64 / 1024.0) } else { format!("{v} GiB") })
             .unwrap_or_default(),
+        match host.row["sharing"].as_bool() {
+            Some(true) => ui::good("On"),
+            Some(false) => ui::dim("Off"),
+            None if host.row["features"].is_object() => ui::warn("?"),
+            None => String::new(),
+        },
         host.mobile("ios-simulator", "ios-sdk"),
         host.mobile("android-emulator", "android-sdk"),
         host.gpu(),
+        host.values("jdk").join(", "),
     ]
 }
 
@@ -300,7 +326,7 @@ pub(super) struct Grid {
 
 pub(super) fn grid(list: &[Host<'_>], width: usize, selected: Option<usize>) -> Grid {
     let mut data: Vec<_> = list.iter().enumerate().map(|(i, h)| cells(h, selected == Some(i))).collect();
-    let mut sizes: [usize; 9] = std::array::from_fn(|c| {
+    let mut sizes: [usize; HEADINGS.len()] = std::array::from_fn(|c| {
         let size = data.iter().map(|r| ui::width(&r[c])).max().unwrap_or(0);
         if size == 0 {
             0
@@ -309,22 +335,16 @@ pub(super) fn grid(list: &[Host<'_>], width: usize, selected: Option<usize>) -> 
         }
     });
     let total = |n: usize| sizes[..n].iter().filter(|&&w| w != 0).map(|w| w + 2).sum::<usize>().saturating_sub(2);
-    let full = total(9);
-    let core = total(6);
-    let cols = if full <= width {
-        9
-    } else if core <= width {
-        6
-    } else {
-        0
-    };
-    if cols > 0 && sizes[4] > 0 && (if cols == 9 { full } else { core }) + 8 <= width {
+    // Keep platform columns together. Version lists can always be opened
+    // in the inventory when they would crowd out other computers.
+    let cols = [HEADINGS.len(), 10, 7, 6].into_iter().find(|&n| total(n) <= width).unwrap_or(0);
+    if cols > 0 && sizes[4] > 0 && total(cols) + 8 <= width {
         for (row, host) in data.iter_mut().zip(list) {
             row[4] = host.memory(Some(sizes[4]));
         }
         sizes[4] += 8;
     }
-    let table_row = |row: &[String; 9], header: bool| {
+    let table_row = |row: &Cells, header: bool| {
         let mut line = String::new();
         for c in 0..cols {
             if sizes[c] == 0 {
@@ -391,11 +411,11 @@ pub(super) fn grid(list: &[Host<'_>], width: usize, selected: Option<usize>) -> 
         if !h.note.is_empty() {
             ui::wrap_into(&mut lines, &ui::paint(h.tone, &h.note), width, 2);
         }
-        if cols < 9 {
+        if cols < 10 {
             let mut parts = vec![];
-            for c in 6..9 {
+            for c in cols.max(6)..10 {
                 if !row[c].is_empty() {
-                    parts.push(if c == 8 { format!("{} free", row[c]) } else { format!("{} {}", HEADINGS[c], row[c]) });
+                    parts.push(if c == 9 { format!("{} free", row[c]) } else { format!("{} {}", HEADINGS[c], row[c]) });
                 }
             }
             flow(&mut lines, parts, width);
@@ -496,6 +516,10 @@ mod tests {
             assert!(mac.contains(field), "{mac:?}");
         }
         assert!(text.contains("NVIDIA 13.3 GiB"));
+        assert!(text.contains("Sharing") && mac.contains("Off") && mac.contains("9, 17, 26"));
+        assert!(text.lines().any(|l| l.contains("desktop-windows") && l.contains("On")));
+        let narrow = ui::strip(&snapshot(&rows, &Requirements::default(), 39, false));
+        assert!(narrow.contains("Sharing On") && narrow.contains("Sharing Off"));
         assert!(!text.contains("tool=") && !text.contains("python3"));
         let details = ui::strip(&snapshot(&rows, &Requirements::default(), 79, true));
         for expected in ["12 idle", "9, 17, 26", "35, 37.2, 37.10", "python3", "Jobs 2"] {
