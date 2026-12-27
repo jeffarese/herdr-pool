@@ -193,9 +193,7 @@ def probe():
     tools = {"git", "python3", "node", "npm", "pnpm", "bun", "go", "cargo", "rustc", "dotnet",
              "make", "cmake", "gradle", "adb", "docker", "flutter", "swift", "playwright"}
     tools.update(q[5:] for q in request if q.startswith("tool="))
-    for tool in sorted(tools):
-        if shutil.which(tool):
-            add("tool", tool)
+    tools.update(("java", "javac", "emulator"))
     metrics["disk-gib"] = shutil.disk_usage(home).free // (1024 ** 3)
     for names, check in [
         (("jdk", "android-sdk"), jdk),
@@ -208,6 +206,16 @@ def probe():
                 check()
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 unknown.update(names)
+    # Keep this search order in sync with Binding::paths on the caller.
+    search = []
+    if "JAVA_HOME" in env:
+        search.append(env["JAVA_HOME"] + "/bin")
+    if "ANDROID_HOME" in env:
+        search.extend(env["ANDROID_HOME"] + "/" + sub for sub in ("platform-tools", "emulator"))
+    search.append(os.environ.get("PATH", os.defpath))
+    for tool in sorted(tools):
+        if shutil.which(tool, path=os.pathsep.join(search)):
+            add("tool", tool)
     print(json.dumps(dict(features={k: sorted(v) for k, v in features.items()}, metrics=metrics,
                           devices=devices[:128], env=env, unknown=sorted(unknown)), separators=(",", ":")))
 

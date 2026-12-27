@@ -157,7 +157,7 @@ def rpc(method, p):
                         if case == "login-lost":
                             s["logins"][name] = "signed_out"
                     else:
-                        lines.append("missing" if tool == "uninstalled" else "installed")
+                        lines.append("missing" if tool in ("uninstalled", "java") else "installed")
             if "agent" in args[4::2]:
                 barrier("checked")
             text = "\n".join(lines) + "\n"
@@ -172,7 +172,7 @@ def rpc(method, p):
             devices = [] if name != "mini" or missing else [
                 dict(kind="android-emulator", id="Pixel_35", version="35", key="a"*64,
                      idle=not (busy and case in ("already-busy", "booted")))]
-            text = json.dumps(dict(features={"android-emulator":["35"], "jdk":["17"]} if devices else {},
+            text = json.dumps(dict(features={"android-emulator":["35"], "jdk":["17"], "tool":["java"]} if devices else {},
                                    metrics={}, devices=devices, unknown=[],
                                    env=dict(ANDROID_HOME="/sdk", JAVA_HOME="/opt/java") if devices else {}))
         elif "__HERDR_POOL_PATH__" in script:
@@ -560,11 +560,12 @@ def capabilities():
     req = ["--require", "android-emulator=35", "--require", "jdk=17"]
     with state() as s:
         policy(s, "mini")["limits"]["max_jobs"] = 2
-    job, = json.loads(cli("run", "--json", *req, "true", case="slow-inventory"))
+    job, = json.loads(cli("run", "--json", *req, "java", case="slow-inventory"))
     assert job["machine"] == "mini"
     launch, = snapshot()["runs"]
     assert launch["env"]["HERDR_POOL_ANDROID_AVD"] == "Pixel_35"
     assert launch["env"]["ANDROID_SDK_ROOT"] == "/sdk" and launch["env"]["JAVA_HOME"] == "/opt/java"
+    assert launch["env"]["PATH"].startswith("/opt/java/bin:") and launch["argv"] == ["java"]
     assert "Pixel_35" not in json.dumps(snapshot()["docs"])
     assert "reserved" in cli("run", "--on", "mini", *req, "true", expected=1)
     row, = json.loads(cli("capabilities", "--on", "mini", *req, "--json"))["machines"]

@@ -106,6 +106,25 @@ impl Requirements {
         DEVICE.iter().any(|name| self.has(name))
     }
 
+    // The launcher may live in the SDK we are about to select. Include it
+    // in the effective PATH probe and the final pre-dispatch recheck.
+    pub fn include_sdk_command(&mut self, exe: &str) {
+        let sdk = match exe {
+            "java" | "javac" | "jar" | "javadoc" | "jlink" | "keytool" => {
+                self.has("jdk") || self.has("android-sdk")
+            }
+            "adb" | "emulator" | "fastboot" => self.0.iter().any(|s| s.starts_with("android-")),
+            _ => false,
+        };
+        if sdk {
+            self.0.insert(format!("tool={exe}"));
+        }
+    }
+
+    pub fn checks_tool(&self, exe: &str) -> bool {
+        self.0.contains(&format!("tool={exe}"))
+    }
+
     fn has(&self, name: &str) -> bool {
         self.0.iter().any(|s| s.split('=').next() == Some(name))
     }
