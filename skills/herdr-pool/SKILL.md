@@ -22,8 +22,12 @@ and logs. Never copy logins, change approvals or edit shell profiles.
   matching OS and architecture, and compatible tools. Helpers need Git and
   Python 3 for agent checks. See `herdr-pool help sharing`. Leave enrollment
   and opt-out (`init --unshare`) to the user unless explicitly authorized.
-- Signed-in Codex and Claude Code sessions remain unverified. Confirm the
-  actual placement and result for each job.
+- For native Windows, check `herdr-pool capabilities --require os=windows`
+  and use `run` or `test`. Git Bash runs test lines. Checks started inside a
+  Windows agent run there. Automatic `exec` forwarding requires a Unix host.
+- An AGP host needs an eligible local profile for the requested provider.
+  The roles `agp` and `agp-codex` correspond to `run agp` and `run agp codex`.
+  Confirm the actual placement and result for each job.
 
 ```sh
 herdr-pool run --name parser codex "Check the parser and fix the failing test"
