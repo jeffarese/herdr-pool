@@ -394,7 +394,7 @@ pub(crate) fn command(argv: &[String]) -> Result<i32> {
     let mut any = false;
     let world = &world;
     for group in machines.chunks(8) {
-        std::thread::scope(|scope| {
+        let results = std::thread::scope(|scope| {
             let handles: Vec<_> = group
                 .iter()
                 .map(|&m| {
@@ -403,7 +403,6 @@ pub(crate) fn command(argv: &[String]) -> Result<i32> {
                     let limit = &limit;
                     (
                         m,
-                        r,
                         scope.spawn(move || {
                             let inspected = r
                                 .ok_or_else(|| Error::new("no readiness report"))
@@ -425,81 +424,107 @@ pub(crate) fn command(argv: &[String]) -> Result<i32> {
                     )
                 })
                 .collect();
-            for (m, r, h) in handles {
-                let (inspected, cap) = h
-                    .join()
-                    .unwrap_or_else(|_| (Err("probe failed".into()), None));
-                let reason = match &inspected {
-                    Ok(i) => i.check(&req).err().map(|e| e.msg),
-                    Err(e) => Some(e.msg.clone()),
-                };
-                any |= reason.is_none();
-                let mut row = inspected
-                    .as_ref()
-                    .map(|inv| inv.public(cap.as_ref()))
-                    .unwrap_or_else(|_| json!({}));
-                row["name"] = json!(m.name);
-                row["state"] = json!(m.state);
-                row["disabled"] = json!(m.conf.disabled);
-                row["matches"] = json!(reason.is_none());
-                row["reason"] = json!(reason);
-                row["assessment"] = json!(inspected
-                    .as_ref()
-                    .map_or("unknown", |inv| inv.assessment(&req, cap.as_ref())));
-                row["sharing"] = json!(cap.as_ref().map(|c| c.policy.is_some()));
-                row["compute"] = match (&cap, r) {
-                    (Some(c), Some(report)) if c.policy.is_some() => {
-                        let caller = crate::policy::Limits::for_caller(&cfg.defaults, &m.conf);
-                        let request = capacity::Request {
-                            work: crate::policy::Work::Compute,
-                            report,
-                            caller,
-                            needs: &[],
-                            pinned: args.value("on").is_some(),
-                        };
-                        let blocked = c
-                            .score(m, request)
-                            .err()
-                            .map(|e| e.msg)
-                            .or_else(|| {
-                                (row["assessment"] == "reserved")
-                                    .then(|| "matching devices reserved".into())
-                            })
-                            .or_else(|| reason.clone());
-                        json!({"ready":blocked.is_none(),"reason":blocked,"jobs":c.jobs.used(),"agents":c.agents.used()})
-                    }
-                    _ => Value::Null,
-                };
-                row["age_ms"] = json!(r.map(|r| r.observed_at.elapsed().as_millis()));
-                if !args.flag("json") {
-                    let summary = match inspected {
-                        Ok(inv) => inv
-                            .features
-                            .iter()
-                            .map(|(k, v)| {
-                                format!("{k}={}", v.iter().cloned().collect::<Vec<_>>().join(","))
-                            })
-                            .chain(inv.metrics.iter().map(|(k, v)| format!("{k}={v}")))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                        Err(_) => String::new(),
-                    };
-                    println!(
-                        "{}  {}  {summary}",
-                        m.name,
-                        reason
-                            .as_deref()
-                            .or_else(|| row["compute"]["reason"].as_str())
-                            .unwrap_or(if req.device() && row["sharing"] != true {
-                                "device work needs sharing"
-                            } else {
-                                "ready"
-                            })
-                    );
-                }
-                rows.push(row);
-            }
+            handles
+                .into_iter()
+                .map(|(m, h)| {
+                    let result = h
+                        .join()
+                        .unwrap_or_else(|_| (Err("probe failed".into()), None));
+                    (m, result)
+                })
+                .collect::<Vec<_>>()
         });
+        // Even a quick host may have waited for a slow peer. Refresh the
+        // batch in parallel once, without rerunning the SDK probes.
+        if group
+            .iter()
+            .filter_map(|m| reports.get(&m.name))
+            .any(Report::refresh_after_discovery)
+        {
+            readiness::Cache::default().probe(
+                group,
+                &Default::default(),
+                &readiness::deadline(),
+                |m, r| {
+                    reports.insert(m.name.clone(), r);
+                },
+            );
+        }
+        for (m, (mut inspected, cap)) in results {
+            let r = reports.get(&m.name);
+            if let (Ok(inv), Some(report)) = (&mut inspected, r) {
+                inv.host(report);
+            }
+            let reason = match &inspected {
+                Ok(i) => i.check(&req).err().map(|e| e.msg),
+                Err(e) => Some(e.msg.clone()),
+            };
+            any |= reason.is_none();
+            let mut row = inspected
+                .as_ref()
+                .map(|inv| inv.public(cap.as_ref()))
+                .unwrap_or_else(|_| json!({}));
+            row["name"] = json!(m.name);
+            row["state"] = json!(m.state);
+            row["disabled"] = json!(m.conf.disabled);
+            row["matches"] = json!(reason.is_none());
+            row["reason"] = json!(reason);
+            row["assessment"] = json!(inspected
+                .as_ref()
+                .map_or("unknown", |inv| inv.assessment(&req, cap.as_ref())));
+            row["sharing"] = json!(cap.as_ref().map(|c| c.policy.is_some()));
+            row["compute"] = match (&cap, r) {
+                (Some(c), Some(report)) if c.policy.is_some() => {
+                    let caller = crate::policy::Limits::for_caller(&cfg.defaults, &m.conf);
+                    let request = capacity::Request {
+                        work: crate::policy::Work::Compute,
+                        report,
+                        caller,
+                        needs: &[],
+                        pinned: args.value("on").is_some(),
+                    };
+                    let blocked = c
+                        .score(m, request)
+                        .err()
+                        .map(|e| e.msg)
+                        .or_else(|| {
+                            (row["assessment"] == "reserved")
+                                .then(|| "matching devices reserved".into())
+                        })
+                        .or_else(|| reason.clone());
+                    json!({"ready":blocked.is_none(),"reason":blocked,"jobs":c.jobs.used(),"agents":c.agents.used()})
+                }
+                _ => Value::Null,
+            };
+            row["age_ms"] = json!(r.map(|r| r.observed_at.elapsed().as_millis()));
+            if !args.flag("json") {
+                let summary = match inspected {
+                    Ok(inv) => inv
+                        .features
+                        .iter()
+                        .map(|(k, v)| {
+                            format!("{k}={}", v.iter().cloned().collect::<Vec<_>>().join(","))
+                        })
+                        .chain(inv.metrics.iter().map(|(k, v)| format!("{k}={v}")))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    Err(_) => String::new(),
+                };
+                println!(
+                    "{}  {}  {summary}",
+                    m.name,
+                    reason
+                        .as_deref()
+                        .or_else(|| row["compute"]["reason"].as_str())
+                        .unwrap_or(if req.device() && row["sharing"] != true {
+                            "device work needs sharing"
+                        } else {
+                            "ready"
+                        })
+                );
+            }
+            rows.push(row);
+        }
     }
     if args.flag("json") {
         println!("{}", json!({"machines":rows}));
@@ -609,15 +634,21 @@ impl Binding {
         params: &mut Value,
     ) -> Result<()> {
         let limit = deadline(None);
-        let fresh = readiness::fresh(
-            &mut Hc::connect_until(&limit)?,
-            m,
-            &Default::default(),
-            env,
-            &limit,
-        )
-        .map_err(|_| Error::new("could not recheck capabilities"))?;
+        let read_load = || {
+            readiness::fresh(
+                &mut Hc::connect_until(&limit)?,
+                m,
+                &Default::default(),
+                env,
+                &limit,
+            )
+            .map_err(|_| Error::new("could not recheck capabilities"))
+        };
+        let fresh = read_load()?;
         let mut inventory = inspect(m, &self.request, &fresh, &limit)?;
+        if fresh.refresh_after_discovery() {
+            inventory.host(&read_load()?);
+        }
         if continuing {
             // A previous shard may have booted its device. Never admit a
             // busy device on the first step, or substitute another device.
