@@ -94,8 +94,12 @@ def check():
     token = selected["token"]
     if token == "Missing":
         return "signed_out"
+    # AGP keeps an idle account usable. It is still logged in, and its next
+    # run renews the access token that ran out.
+    if isinstance(token, dict) and set(token) == {"Expired"}:
+        return "signed_in" if selected["usable"] is True and selected["limited"] is None else "expired"
     if not isinstance(token, dict) or set(token) != {"Valid"}:
-        return "expired" if isinstance(token, dict) and "Expired" in token else "unverified"
+        return "unverified"
     if selected["usable"] is not True or selected["limited"] is not None:
         return "unverified"
     expiry = token["Valid"]["expires_at"]

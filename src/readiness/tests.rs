@@ -541,7 +541,7 @@ cat <<EOF
 {"picks":{"claude":{"chosen":"a"},"codex":{"chosen":"b"}},"views":[
  {"profile_id":"a","identity":{"email":"ACCOUNT_MARKER","tool":"claude"},"in_pool":true,"usable":$MODE,
   "limited":null,"token":{"Valid":{"expires_at":$expire}}},
- {"profile_id":"b","identity":{"tool":"codex"},"in_pool":true,"usable":true,
+ {"profile_id":"b","identity":{"tool":"codex"},"in_pool":true,"usable":$MODE,
   "limited":null,"token":{"Expired":{"since":123}}}]}
 EOF"#);
     let agent = machine("studio");
@@ -549,7 +549,9 @@ EOF"#);
     let request = Request { agents: policy.agents.clone(), ..Default::default() };
     let report = dir.run(&mut Cache::default(), &agent, &request, "true");
     assert!(report.can_host("agp", &policy));
-    assert!(!report.can_host("agp-codex", &policy));
+    // Idle: its access token ran out, and its next run renews it.
+    assert!(report.can_host("agp-codex", &policy));
+    let report = dir.run(&mut Cache::default(), &agent, &request, "false");
     assert_eq!(report.agent("agp-codex"), AgentState::Expired);
     for mode in ["false", "bad", "none", "stale"] {
         let report = dir.run(&mut Cache::default(), &agent, &request, mode);
