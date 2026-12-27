@@ -132,6 +132,32 @@ def jdk():
             env["JAVA_HOME"] = versions[preferred]
 
 
+def in_use(lock):
+    """Whether an emulator still holds this AVD lock file. Unsure means yes."""
+    if os.name == "nt":
+        return True
+    try:
+        if lock.name == "multiinstance.lock":
+            # Every run leaves this file behind. A running emulator holds a
+            # kernel lock on it, shared with -read-only, that ends with it.
+            import fcntl
+            with lock.open("rb") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        # The others name their owner and survive a crash or a reboot.
+        pid = int(lock.read_text().strip("\0 \n"))
+        if pid <= 0:
+            return True
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, ValueError, OverflowError):
+        return True
+    # That PID may belong to something else by now.
+    name = command("ps", "-o", "comm=", "-p", str(pid))
+    return not name or re.search("qemu|emulator", name) is not None
+
+
 def android():
     roots = [os.getenv("ANDROID_HOME"), os.getenv("ANDROID_SDK_ROOT"), home / "Library/Android/sdk",
              home / "AppData/Local/Android/Sdk", home / "Android/Sdk", home / "Android/sdk", "/opt/homebrew/share/android-commandlinetools",
@@ -187,7 +213,7 @@ def android():
         if match and (root / match[1] / "system.img").is_file():
             if match[3] in {"arm64": ["arm64-v8a"], "aarch64": ["arm64-v8a"],
                             "x86_64": ["x86_64", "x86"]}.get(platform.machine().lower().replace("amd64", "x86_64"), []):
-                device("android-emulator", match[2], name, not any(path.glob("*.lock")),
+                device("android-emulator", match[2], name, not any(map(in_use, path.glob("*.lock"))),
                        str(path.resolve(strict=True)))
 
 

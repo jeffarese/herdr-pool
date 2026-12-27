@@ -152,6 +152,49 @@ with TemporaryDirectory() as tmp:
         .is_ok());
 }
 
+#[cfg(unix)]
+#[test]
+fn emulator_locks_count_only_while_an_emulator_holds_them() {
+    let fixture = r#"
+import fcntl
+from tempfile import TemporaryDirectory
+gone = subprocess.Popen(["true"])
+gone.wait()
+with TemporaryDirectory() as tmp:
+    multi, owner = Path(tmp, "multiinstance.lock"), Path(tmp, "hardware-qemu.ini.lock")
+    multi.touch()
+    assert not in_use(multi), "left behind by a finished run"
+    for mode in (fcntl.LOCK_EX, fcntl.LOCK_SH):
+        with multi.open("rb") as emulator:
+            fcntl.flock(emulator, mode)
+            assert in_use(multi), mode
+        assert not in_use(multi), mode
+    owner.write_bytes(b"%d\0" % gone.pid)
+    assert not in_use(owner), "left behind by a crash"
+    owner.write_bytes(b"%d\0" % os.getpid())
+    for name, held in (("qemu-system-x86", True), ("/sdk/emulator/qemu/qemu-system-aarch64", True),
+                       (None, True), ("python3", False)):
+        command = lambda *args, **kwargs: name
+        assert in_use(owner) is held, name
+    for unknown_owner in (b"", b"someone", b"0", b"-1", b"9" * 40):
+        owner.write_bytes(unknown_owner)
+        assert in_use(owner), unknown_owner
+    owner.unlink()
+    owner.mkdir()
+    assert in_use(owner), "not a file"
+"#;
+    let code = format!("{}\n{fixture}", SCAN.split_once("if __name__").unwrap().0);
+    let output = std::process::Command::new("python3")
+        .args(["-I", "-S", "-c", &code, "[]"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn jobs_bind_only_the_reserved_device_and_setup_hashes_the_sdk() {
     let mut inv = Inventory::default();
