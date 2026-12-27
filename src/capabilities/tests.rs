@@ -53,6 +53,7 @@ fn filters_by_version_resource_floor_and_observation_errors() {
 fn inventory_excludes_private_data_and_rejects_environment_injection() {
     let mut inv = Inventory::default();
     inv.devices.push(Device {
+        idle: true,
         kind: "android-emulator".into(),
         version: "35".into(),
         id: "PRIVATE_ID".into(),
@@ -97,9 +98,12 @@ with TemporaryDirectory() as tmp:
         put(home/"vd"/(name+".ini"),"target=android-35")
         put(home/"vd"/(name+".avd/config.ini"),"image.sysdir.1=system-images/android-35/google_apis/arm64-v8a/")
     put(home/"vd/busy.avd/hardware-qemu.ini.lock")
+    put(home/"vd/twin.ini", "path="+str(home/"vd/free.avd"))
+    put(root/"platforms/android-35-ext14/android.jar")
+    put(root/"platforms/android-Preview/android.jar")
     def fake(*args, **kwargs):
         if args[-1]=="-accel-check": return "accel:\n0\naccel"
-        if args[-1]=="-list-avds": return "busy\nfree"
+        if args[-1]=="-list-avds": return "busy\nfree\ntwin"
         if args[-1]=="-p": return None
         if args[-1]=="--show-sdk-version": return "27.3"
         if args[-1]=="-version": return "Xcode 27.3"
@@ -126,7 +130,13 @@ with TemporaryDirectory() as tmp:
     );
     let inv: Inventory = serde_json::from_slice(&output.stdout).unwrap();
     assert!(inv.validate());
-    assert_eq!(inv.devices.len(), 2);
+    assert_eq!(inv.devices.iter().filter(|d| d.idle).count(), 2);
+    assert_eq!(inv.devices.len(), 3);
+    assert_eq!(
+        inv.choices(&requirements("android-emulator=35"))[0].len(),
+        1
+    );
+    assert!(inv.devices.iter().any(|d| d.id == "busy" && !d.idle));
     assert!(inv.devices.iter().any(|d| d.id == "free"));
     assert!(inv
         .check(&requirements(
@@ -146,6 +156,7 @@ fn jobs_bind_only_the_reserved_device_and_setup_hashes_the_sdk() {
         .insert("DEVELOPER_DIR".into(), "/Xcode's Beta".into());
     for id in ["one", "two"] {
         inv.devices.push(Device {
+            idle: true,
             kind: "ios-simulator".into(),
             version: "27.3".into(),
             id: id.into(),

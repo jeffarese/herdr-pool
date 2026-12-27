@@ -44,11 +44,14 @@ def version(text):
     return match.group(1) if match else None
 
 
-def device(kind, release, ident):
+def device(kind, release, ident, idle, backing=None):
     # Documents only carry opaque keys. Never output identifiers in diagnostics.
-    key = hashlib.sha256((kind + ":" + ident).encode()).hexdigest()
-    devices.append(dict(kind=kind, version=release, id=ident, key=key))
-    add(kind, release)
+    key = hashlib.sha256((kind + ":" + (backing or ident)).encode()).hexdigest()
+    if any(d["key"] == key for d in devices):
+        return
+    devices.append(dict(kind=kind, version=release, id=ident, key=key, idle=idle))
+    if idle:
+        add(kind, release)
 
 
 def ios():
@@ -82,10 +85,10 @@ def ios():
         release = item["version"]
         add("ios-runtime", release)
         for target in result["devices"].get(rid, []):
-            if target.get("isAvailable") is True and target.get("state") == "Shutdown":
+            if target.get("isAvailable") is True and target.get("state") in ("Shutdown", "Booted"):
                 ident = target["udid"]
                 if re.fullmatch("[0-9a-fA-F-]{36}", ident):
-                    device("ios-simulator", release, ident.upper())
+                    device("ios-simulator", release, ident.upper(), target["state"] == "Shutdown")
 
 
 def jdk():
@@ -127,10 +130,11 @@ def android():
               all(os.access(p / t, os.X_OK) for t in ("aapt2", "d8"))]
     if builds and "JAVA_HOME" in env:
         for folder in (root / "platforms").glob("android-*"):
-            if (folder / "android.jar").is_file():
+            if re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", folder.name[8:]) and (folder / "android.jar").is_file():
                 add("android-sdk", folder.name[8:])
     for image in (root / "system-images").glob("android-*/*/*/system.img"):
-        add("android-image", image.parts[-4][8:])
+        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", image.parts[-4][8:]):
+            add("android-image", image.parts[-4][8:])
     if not want("android-emulator", "android-accel"):
         return
     emulator = root / "emulator/emulator"
@@ -153,7 +157,7 @@ def android():
         return
     user = Path(os.getenv("ANDROID_EMULATOR_HOME") or os.getenv("ANDROID_USER_HOME") or home / ".android")
     avds = Path(os.getenv("ANDROID_AVD_HOME") or user / "avd")
-    for name in names.splitlines():
+    for name in sorted(names.splitlines()):
         if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,89}", name):
             continue
         ini = avds / (name + ".ini")
@@ -162,14 +166,15 @@ def android():
         settings = dict(line.split("=", 1) for line in ini.read_text().splitlines() if "=" in line)
         path = Path(settings.get("path", avds / (name + ".avd")))
         config = path / "config.ini"
-        if not path.is_absolute() or not config.is_file() or any(path.glob("*.lock")):
+        if not path.is_absolute() or not config.is_file():
             continue
         match = re.search(r"^image\.sysdir\.1\s*=\s*(system-images/android-([0-9.]+)/[\w.-]+/([\w-]+))/?\s*$",
                           config.read_text(), re.M)
         if match and (root / match[1] / "system.img").is_file():
             if match[3] in {"arm64": ["arm64-v8a"], "aarch64": ["arm64-v8a"],
                             "x86_64": ["x86_64", "x86"]}.get(platform.machine(), []):
-                device("android-emulator", match[2], name)
+                device("android-emulator", match[2], name, not any(path.glob("*.lock")),
+                       str(path.resolve(strict=True)))
 
 
 def graphics():
