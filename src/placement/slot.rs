@@ -145,7 +145,7 @@ impl Slot {
                 let snap = super::read_policy(&mut Hc::connect_until(&readiness::deadline())?, m)?;
                 if !snap.policy().is_some_and(|p| report.can_host(exe, p)) {
                     fail!(
-                        "{} can no longer host this agent. Check the login with herdr-pool doctor --refresh",
+                        "{} can no longer host this agent. Check the login with hp doctor --refresh",
                         m.name
                     );
                 }
@@ -176,7 +176,7 @@ impl Slot {
                 };
                 let Some(row) = recovered.ok().flatten().filter(|row| address(row, m).is_some()) else {
                     fail!(
-                        "launch unconfirmed on {} (operation {}). Check herdr-pool ls before retrying. Any work tree stays leased",
+                        "launch unconfirmed on {} (operation {}). Check hp ls before retrying. Any work tree stays leased",
                         m.name,
                         self.dispatch
                     );
@@ -225,7 +225,7 @@ fn probe(m: &Machine, agent: Option<&str>, env: &Env) -> Result<Report> {
     }
     let limit = readiness::deadline();
     readiness::fresh(&mut Hc::connect_until(&limit)?, m, &request, env, &limit)
-        .map_err(|_| Error::new(format!("couldn't recheck {}. Run herdr-pool doctor --refresh", m.name)))
+        .map_err(|_| Error::new(format!("couldn't recheck {}. Run hp doctor --refresh", m.name)))
 }
 
 fn address(row: &Value, m: &Machine) -> Option<String> {

@@ -20,8 +20,8 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-const HELP: &str = "herdr-pool repos [--on M,N] [--json]
-herdr-pool repos rm [repo...] [--all] [--on M,N] [--force] [--agent-logs]
+const HELP: &str = "hp repos [--on M,N] [--json]
+hp repos rm [repo...] [--all] [--on M,N] [--force] [--agent-logs]
 
 What the pool keeps of your repositories on each machine: a mirror with
 their history (every branch of origin, where a machine can fetch it) and
@@ -259,7 +259,7 @@ fn pretty_list(found: &[(&Machine, Result<Held>)], here: Option<&str>) {
     println!(
         "  {} {}  {}",
         ui::accent(g.arrow),
-        ui::accent("herdr-pool repos rm [repo]"),
+        ui::accent("hp repos rm [repo]"),
         ui::dim("deletes a repository's copies (--all: every one)")
     );
 }
@@ -384,10 +384,10 @@ fn rm(argv: &[String]) -> Result<i32> {
     if !left.is_empty() {
         // What deletes them, the copies being gone: the keys, as given.
         let again = match left.iter().any(|(_, k, _)| k.is_none()) {
-            true => "herdr-pool repos rm --all --agent-logs".to_string(),
+            true => "hp repos rm --all --agent-logs".to_string(),
             false => {
                 let keys: BTreeSet<&str> = left.iter().filter_map(|(_, k, _)| k.as_deref()).collect();
-                format!("herdr-pool repos rm {} --agent-logs", keys.into_iter().collect::<Vec<_>>().join(" "))
+                format!("hp repos rm {} --agent-logs", keys.into_iter().collect::<Vec<_>>().join(" "))
             }
         };
         match ui::live() {
@@ -451,7 +451,7 @@ fn resolve(names: &[String], here: Option<&Repo>, known: &BTreeSet<String>, logs
     if names.is_empty() {
         return match here {
             Some(r) => Ok(vec![r.key.clone()]),
-            None => Err(Error::new("not in a git repository: name the repositories (herdr-pool repos lists them), or --all")),
+            None => Err(Error::new("not in a git repository: name the repositories (hp repos lists them), or --all")),
         };
     }
     let mut keys = Vec::new();
@@ -485,7 +485,7 @@ fn known_key(name: &str, known: &BTreeSet<String>) -> Result<String> {
         known.iter().filter(|k| k.ends_with(&format!("-{s}")) || k.starts_with(&format!("{s}-"))).map(String::as_str).collect();
     match near.as_slice() {
         [k] => Ok(k.to_string()),
-        [] => Err(Error::new(format!("no copies of {name:?} on the pool's machines (herdr-pool repos lists them)"))),
+        [] => Err(Error::new(format!("no copies of {name:?} on the pool's machines (hp repos lists them)"))),
         many => Err(Error::new(format!("{name:?} could be {}: name one", many.join(", ")))),
     }
 }
@@ -541,9 +541,9 @@ fn delete_on(hc: &mut Hc, world: &World, m: &Machine, key: &str, force: bool, lo
         match jobs::give_back(hc, world, m, key, slot, l, force, false, &env, here) {
             GaveBack::Freed(job) => freed.push(job),
             GaveBack::Busy(job) if l.check.is_some() => holds.push(format!("{job} may still be running or collecting results")),
-            GaveBack::Pending(job) => holds.push(format!("{job} has pending check results. Recover with herdr-pool results")),
-            GaveBack::Busy(job) => holds.push(format!("{job} is still at work there (herdr-pool rm {job} ends it)")),
-            GaveBack::Kept(job) => holds.push(format!("{job} has work you haven't pulled (herdr-pool pull {job}, or --force drops it)")),
+            GaveBack::Pending(job) => holds.push(format!("{job} has pending check results. Recover with hp results")),
+            GaveBack::Busy(job) => holds.push(format!("{job} is still at work there (hp rm {job} ends it)")),
+            GaveBack::Kept(job) => holds.push(format!("{job} has work you haven't pulled (hp pull {job}, or --force drops it)")),
             GaveBack::Unsure(job, why) => holds.push(format!("{job}: couldn't tell whether its work was pulled ({why}); --force drops it")),
         }
     }

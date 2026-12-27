@@ -1,7 +1,7 @@
 //! `~/.config/herdr-pool/config.toml`: what hc doesn't know about your
 //! machines (how much each should take, what it is good for) and about your
 //! repositories (how to install their dependencies, how to run their tests).
-//! Machines themselves are hc's: `hc machine add` (or `herdr-pool add`).
+//! Machines themselves are hc's: `hc machine add` (or `hp add`).
 
 use crate::error::{Error, Result};
 use serde::Deserialize;
@@ -154,7 +154,7 @@ impl Config {
     }
 }
 
-/// A starting config for `herdr-pool add`: appends a machine's section unless
+/// A starting config for `hp add`: appends a machine's section unless
 /// one is there.
 pub fn add_machine(name: &str, max_agents: Option<u32>, max_jobs: Option<u32>, tags: &[String]) -> Result<bool> {
     let path = path();
@@ -190,7 +190,7 @@ fn toml_key(name: &str) -> String {
     }
 }
 
-const STARTER: &str = "# herdr-pool: see `herdr-pool help config`. Machines come from `hc machine ls`;
+const STARTER: &str = "# herdr-pool: see `hp help config`. Machines come from `hc machine ls`;
 # a section here only adds pool facts about one.
 
 [defaults]
@@ -225,7 +225,7 @@ pub const HELP: &str = "~/.config/herdr-pool/config.toml (all optional):
   test = \"npx vitest run --shard={shard}/{total}\"
 
 The four limits can also be set per machine. Shared work uses the stricter
-of these limits and the computer's own settings in herdr-pool panel.
+of these limits and the computer's own settings in hp panel.
 Repository defaults for setup, setup_when and test go in .herdr-pool.toml.
 In .herdr-pool.shared.toml use local_commands = [\"make\"] to keep make on
 the agent host or local_only = true for all checks. Declare exact files

@@ -181,7 +181,7 @@ def capabilities():
     before = pool.snapshot()["docs"]
     opts = dict(command="capabilities", NO_COLOR="1")
     with Screen(cols=140, **opts) as term:
-        term.until("herdr-pool capabilities --tui")
+        term.until("hp capabilities --tui")
         term.child.wait(timeout=2)
         assert term.child.returncode == 0 and ALTERNATE not in term.data
         assert b"AVD 35" in term.data and b"tool=" not in term.data

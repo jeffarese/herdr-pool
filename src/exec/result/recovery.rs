@@ -12,9 +12,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const HELP: &str = "herdr-pool results
-herdr-pool results <operation>
-herdr-pool results <operation> --discard
+const HELP: &str = "hp results
+hp results <operation>
+hp results <operation> --discard
 
 List pending helper checks. Give an operation ID to save its binary Git
 patch privately beside the pool state and release the helper tree. Inspect
@@ -269,10 +269,10 @@ pub(crate) fn command(args: &[String]) -> Result<i32> {
                 return Ok(0);
             }
         }
-        fail!("no pending result found for {id}. Check the helper connection and herdr-pool results");
+        fail!("no pending result found for {id}. Check the helper connection and hp results");
     }
     if any {
-        println!("Save a patch with herdr-pool results <operation>.");
+        println!("Save a patch with hp results <operation>.");
     } else {
         println!("No pending results on the computers checked.");
     }

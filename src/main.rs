@@ -106,7 +106,7 @@ fn usage() -> String {
             ui::paint(ui::Tone::Badge, " herdr-pool "),
             ui::dim("one pool for coding agents and test runs on herdr-core")
         ),
-        false => "herdr-pool  one pool for coding agents and test runs on herdr-core\n".into(),
+        false => "herdr-pool (hp)  one pool for coding agents and test runs on herdr-core\n".into(),
     };
     for (group, cmds) in GROUPS {
         out += &format!("\n{}\n", if pretty { ui::bold(group) } else { group.to_string() });
@@ -119,11 +119,11 @@ fn usage() -> String {
             out += &format!("  {shown}{}  {what}\n", " ".repeat(width.saturating_sub(call.len())));
         }
     }
-    out += "\nRun herdr-pool help sharing to use one agent login with compute helpers.\n";
-    let foot = "<command> --help  ·  help config  ·  --skill";
+    out += "\nRun hp help sharing to use one agent login with compute helpers.\n";
+    let foot = "hp <command> --help  ·  help config  ·  --skill  ·  hp is short for herdr-pool";
     out += &format!("{}\n", if pretty { ui::dim(foot) } else { foot.to_string() });
     if !config::path().exists() {
-        let new = "New here? herdr-pool init sets the pool up.";
+        let new = "New here? hp init sets the pool up.";
         out += &match pretty {
             true => format!("{} {}\n", ui::accent(ui::g().arrow), ui::bold(new)),
             false => format!("{new}\n"),
@@ -223,6 +223,6 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
             println!("herdr-pool {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
-        other => Err(error::Error::usage(format!("unknown command {other:?}; see herdr-pool help"))),
+        other => Err(error::Error::usage(format!("unknown command {other:?}; see hp help"))),
     }
 }

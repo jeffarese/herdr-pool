@@ -117,7 +117,7 @@ impl Proposal {
             return Some("Target offline or renamed. Reconnect and press r. Draft kept.");
         }
         match panel.view.peers.get(&self.id).and_then(|r| r.capacity.as_ref()) {
-            None => Some("Settings unavailable. Press r to retry or check herdr-pool doctor."),
+            None => Some("Settings unavailable. Press r to retry or check hp doctor."),
             Some(c) if c.policy != self.before => Some("Settings changed elsewhere. Press l to load saved values and drop this draft."),
             _ => None,
         }
@@ -163,7 +163,7 @@ impl Editor {
             return Err("Check the computer name and identity with hc machine ls before editing.");
         }
         let Some(cap) = row.capacity else {
-            return Err("Settings unavailable. Press r or run herdr-pool doctor before editing.");
+            return Err("Settings unavailable. Press r or run hp doctor before editing.");
         };
         let programs = panel
             .cfg
@@ -249,7 +249,7 @@ impl Editor {
             choices.sort_by(|a, b| a.label.cmp(&b.label));
         }
         if choices.is_empty() {
-            self.message = "No choices available. Check herdr-pool doctor and your configuration.".into();
+            self.message = "No choices available. Check hp doctor and your configuration.".into();
         } else {
             self.mode = Mode::Pick(Picker { choices, cursor: 0 });
         }

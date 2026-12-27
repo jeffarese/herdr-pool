@@ -18,15 +18,15 @@ either role.
 ## Setup from the laptop
 
 See [the two layouts](../README.md#one-login-two-ways-to-start) or
-`herdr-pool help sharing` for a first run. The [workflow test](three-core-test.md)
+`hp help sharing` for a first run. The [workflow test](three-core-test.md)
 used simulated hc with stand-ins. The [live trials](live-handoff.md#verification-status)
 describe what has been verified with signed-in agents.
 
 Connect each machine with hc first. For a new computer,
-`herdr-pool add --defer user@host` connects it without copying templates
+`hp add --defer user@host` connects it without copying templates
 or checking agents. A script must pass `--yes` to allow installing hc.
 
-Run `herdr-pool init --share` at a terminal. Choose the computer already
+Run `hp init --share` at a terminal. Choose the computer already
 signed in for each agent, including the laptop if appropriate. Choose
 helpers you trust with your repository. Review the roles and direct links
 before saving. Each install or connection change needs separate approval
@@ -49,22 +49,22 @@ the pool skips Apple's `/usr/bin/python3` launcher when `xcode-select -p`
 fails. A missing or broken runtime leaves the helper available for direct
 `run` commands and `test` lanes. Use `--require python3` to stop setup
 instead. Install Python 3 on the helper's login PATH, then run
-`herdr-pool doctor --refresh`. The pool rechecks before sending a tree
+`hp doctor --refresh`. The pool rechecks before sending a tree
 for preparation or an agent check.
 
 For example, to coordinate from the laptop, host Codex and Claude on
 `studio` and let them use `mini` for checks that require Cargo, run
 
 ```sh
-herdr-pool init --share --host studio=codex,claude --helper mini --require cargo,python3 --yes
-herdr-pool doctor
+hp init --share --host studio=codex,claude --helper mini --require cargo,python3 --yes
+hp doctor
 ```
 
 Use `--require` to check named tools on helpers. In a script, omit
 `--yes` to validate and preview. A pending change exits
 with status 2. A script never prompts or repairs a missing prerequisite.
 Repeating a saved plan checks it again without rewriting it or recopying
-templates. Use `herdr-pool refresh --on studio` to refresh the login PATH
+templates. Use `hp refresh --on studio` to refresh the login PATH
 and eligible templates.
 
 * Repeat `--host` for more hosts. Use `--host local=codex` for the laptop.
@@ -86,7 +86,7 @@ and eligible templates.
   `hc machine ls` and `hc machine login NAME` on the computer making the
   connection. Agent sign-in uses `codex login` or `claude auth login` on
   the agent host.
-* To restore native launches, run `herdr-pool init --unshare --yes`.
+* To restore native launches, run `hp init --unshare --yes`.
   This clears participation on the laptop and all its known peers.
   Use `--on studio,mini` to clear just those computers. An unreachable
   selection must be reconnected or excluded. Existing files, hc links
@@ -105,17 +105,17 @@ Profile names, account lists and raw status responses stay on the host.
 
 | Host role | Launch | Session |
 | --- | --- | --- |
-| `agp` | `herdr-pool run agp "Review the parser"` | Claude selected by AGP |
-| `agp-codex` | `herdr-pool run agp codex "Review the parser"` | Codex selected by AGP |
-| `codex` | `herdr-pool run codex "Review the parser"` | Native Codex |
-| `claude` | `herdr-pool run claude "Review the parser"` | Native Claude Code |
+| `agp` | `hp run agp "Review the parser"` | Claude selected by AGP |
+| `agp-codex` | `hp run agp codex "Review the parser"` | Codex selected by AGP |
+| `codex` | `hp run codex "Review the parser"` | Native Codex |
+| `claude` | `hp run claude "Review the parser"` | Native Claude Code |
 
 Use the scripted setup to choose AGP roles. For example, to keep Claude
 accounts in AGP and use the native Codex login on the same host, preview
 the selection from a non-interactive shell.
 
 ```sh
-herdr-pool init --share --host studio=agp,codex --helper mini </dev/null
+hp init --share --host studio=agp,codex --helper mini </dev/null
 ```
 
 Review the complete list of roles, then add `--yes` to save it. Include
@@ -138,13 +138,13 @@ with SDKs or emulators, see [capabilities](capabilities.md).
 
 ### Login checks
 
-`herdr-pool doctor` shows each installed agent's version and login state
+`hp doctor` shows each installed agent's version and login state
 on agent hosts. Codex and Claude report their own status on that computer.
 Only the result leaves it. A working hc connection and a version number
 tell you nothing about an agent's login.
 
 If the session expired or the agent signed out, sign in on its host and
-run `herdr-pool doctor --refresh`. This also checks the login PATH again.
+run `hp doctor --refresh`. This also checks the login PATH again.
 An unavailable check may mean the host took too long to reply.
 
 An **unverified** agent is installed, but its login could not be confirmed.
@@ -270,7 +270,7 @@ An unconfirmed shard fails the suite and keeps its tree for recovery.
 
 ## Live pool panel
 
-Run `herdr-pool panel` in a terminal. The panel opens on a computer
+Run `hp panel` in a terminal. The panel opens on a computer
 hosting a live agent if there is one. Use the arrow keys or `j` and `k`
 to select another computer. The selection follows that computer across
 refreshes, even if hc changes its name or order.
@@ -289,7 +289,7 @@ Use `r` to recheck logins immediately, especially after signing in.
 * **Enter** opens details. Scroll with the arrows or Page Up and Page Down.
   Left and Right change the selected computer. **Esc** returns to the list.
 * **?** shows shortcuts and recovery commands. **q** exits.
-* `herdr-pool panel --once` prints one plain snapshot. A pipe, `TERM=dumb`
+* `hp panel --once` prints one plain snapshot. A pipe, `TERM=dumb`
   or `HERDR_POOL_PLAIN=1` does the same. `--json` returns the machines and
   their readiness alongside the tasks and their activity. `NO_COLOR=1`
   keeps keyboard controls in a terminal and turns off color.
@@ -343,7 +343,7 @@ never triggers a second worker.
 The host checks its outgoing hc routes by core ID and rechecks the helper's
 participation, capacity, OS, CPU architecture and tools. Automatic work
 requires matching systems and architectures. Use an explicit matrix such
-as `herdr-pool test --each --on studio,mini 'make test'` to test different
+as `hp test --each --on studio,mini 'make test'` to test different
 platforms. That choice still requires an available slot on each machine.
 
 The worker uses the pinned starting snapshot, original repository key,
@@ -353,7 +353,7 @@ caller or host is also treated as required, so an ignored `.env` prevents
 helper use. Neither its contents nor any missing file is added to the
 snapshot to make a helper eligible.
 
-Use `herdr-pool ls` to see which helper is preparing, waiting or finished.
+Use `hp ls` to see which helper is preparing, waiting or finished.
 While waiting for a full helper, the worker holds no slot or checkout.
 It stops waiting after ten minutes or on parent exit. Preparation takes
 one compute slot through transfer, checkout and setup. Completion or a
@@ -368,8 +368,8 @@ reused or reclaimed at any time.
 
 ## Running a check
 
-Start the agent as usual, for example `herdr-pool run codex` or
-`herdr-pool run claude "Check the parser"`. In a shared work tree with
+Start the agent as usual, for example `hp run codex` or
+`hp run claude "Check the parser"`. In a shared work tree with
 approved helpers, supported checks can use a ready helper automatically.
 The agent stays on its signed-in computer and asks for its usual approvals.
 This also works without an initial task. `--raw` leaves the task text alone.
@@ -388,9 +388,9 @@ left alone. Aliases, functions, explicit paths, a replaced PATH or a
 different shell such as `sh` can keep a check local. A saved environment
 loaded after startup can also change precedence.
 
-Run `herdr-pool doctor --checks` in the agent's shell to see the first
+Run `hp doctor --checks` in the agent's shell to see the first
 executable for each installed check tool. Use `command -v cargo` to check
-for shell functions and aliases too. Use `herdr-pool ls --all` for actual
+for shell functions and aliases too. Use `hp ls --all` for actual
 execution and placement reasons. An empty history proves neither a helper
 start nor idle capacity.
 
@@ -418,11 +418,11 @@ its value. Cache settings such as `NODE_DISABLE_COMPILE_CACHE`,
 host. If a check depends on a custom variable or service, use
 `local_commands` or `local_only`.
 
-Automatic checks use the same path as `herdr-pool exec`. For an explicitly
+Automatic checks use the same path as `hp exec`. For an explicitly
 approved check with additional arguments, from a package directory run
 
 ```sh
-herdr-pool exec -- cargo test -- "parser handles spaces" </dev/null
+hp exec -- cargo test -- "parser handles spaces" </dev/null
 ```
 
 The check sees that directory and the latest Git snapshot, including
@@ -483,7 +483,7 @@ terminal supervises the command, so the 600-second limit on individual
 ranges in a private directory under the helper's pool `tmp` directory.
 The supervisor stops its own process group on cancellation, agent exit
 or 35 seconds without renewal. A lost launch reply never starts a second
-copy. If the outcome is unknown, check `herdr-pool ls --all` after
+copy. If the outcome is unknown, check `hp ls --all` after
 reconnecting. A later admission or `gc` reconciles confirmed exits.
 When the caller has disappeared, `gc` also saves a matching terminal's
 exit in the host's check history before removing the terminal.
@@ -493,7 +493,7 @@ exit in the host's check history before removing the terminal.
 The helper releases its compute slot on exit. The pool returns edits,
 deletions and new source files to the agent tree, even when the check
 failed. It leaves the agent's Git index and the laptop checkout alone.
-A later `herdr-pool pull <job>` brings the agent's final source changes
+A later `hp pull <job>` brings the agent's final source changes
 back to the laptop as usual.
 
 For example, declare `outputs = ["dist/index.js"]` in
@@ -519,8 +519,8 @@ result through `gc --force --purge` and `repos rm --force`.
 Run these commands from a computer connected to the helper.
 
 ```sh
-herdr-pool results                # list the pending operation IDs
-herdr-pool results <operation>    # save a private binary Git patch
+hp results                # list the pending operation IDs
+hp results <operation>    # save a private binary Git patch
 ```
 
 Recovery prints the patch path beside the pool state and releases the
@@ -528,10 +528,10 @@ helper tree. It never runs the check again or applies the patch. A
 repeat request finds the saved copy. Inspect the patch with
 `git apply --stat <patch>` and test it with `git apply --check <patch>`
 in the intended tree. Reconcile conflicting edits before applying.
-If the original caller disappeared, run `herdr-pool gc` after reconnecting
+If the original caller disappeared, run `hp gc` after reconnecting
 to identify abandoned checks. For an unsafe result, inspect the leased
 tree on the helper. Only after saving any work you need elsewhere, use
-`herdr-pool results <operation> --discard` to release it without a patch.
+`hp results <operation> --discard` to release it without a patch.
 
 ## Following a job
 
@@ -540,10 +540,10 @@ shared launches use the agent program name or `job`, adding a number as
 needed. This keeps words from the task out of shared terminal labels.
 
 ```sh
-herdr-pool run --name parser codex "Check the parser"
-herdr-pool status
-herdr-pool ls --all
-herdr-pool wait parser
+hp run --name parser codex "Check the parser"
+hp status
+hp ls --all
+hp wait parser
 ```
 
 `status` shows live slots against their limits and lists pending reservations

@@ -144,6 +144,7 @@ jobs:
           mkdir -p "$home/.claude"
           HOME="$home" HERDR_POOL_INSTALL_DIR="$RUNNER_TEMP/src" sh scripts/install.sh
           "$RUNNER_TEMP/src/herdr-pool" --version
+          "$RUNNER_TEMP/src/hp" --version
           test -f "$home/.claude/skills/herdr-pool/SKILL.md"
       # The download path of `curl … | sh`, against a release packaged here.
       - name: A release download, piped to sh
@@ -160,6 +161,7 @@ jobs:
           home="$RUNNER_TEMP/home"
           HOME="$home" sh < scripts/install.sh
           "$RUNNER_TEMP/rel/herdr-pool" --version
+          "$RUNNER_TEMP/rel/hp" --version
           # A damaged download installs nothing.
           rm "$RUNNER_TEMP/rel/herdr-pool"
           echo damaged >> "dist/herdr-pool-$target.tar.gz"

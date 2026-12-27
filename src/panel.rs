@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 const INTERVAL: Duration = Duration::from_secs(2);
 
-const HELP: &str = "herdr-pool panel [--once | --json]
+const HELP: &str = "hp panel [--once | --json]
 
 See computers, agent logins, load, limits and work across the pool.
 
@@ -47,7 +47,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
         return Ok(0);
     }
     if !a.rest.is_empty() {
-        return Err(Error::usage("panel takes no positional arguments. See herdr-pool panel --help"));
+        return Err(Error::usage("panel takes no positional arguments. See hp panel --help"));
     }
     let mut panel = Panel { cfg: Arc::new(config::load()?), ..Panel::default() };
     if a.flag("once") || a.flag("json") || !ui::pretty() || !ui::can_ask() {

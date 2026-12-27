@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 pub fn status(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["json"], &[], false)?;
     if a.flag("help") {
-        println!("herdr-pool status [--json]\n\nShow roles, load, memory, live and reserved slots, and where each agent's checks run.");
+        println!("hp status [--json]\n\nShow roles, load, memory, live and reserved slots, and where each agent's checks run.");
         return Ok(0);
     }
     let cfg = config::load()?;
@@ -122,9 +122,9 @@ pub fn status(argv: &[String]) -> Result<i32> {
         println!("{}: {}{}", m.name, m.state, m.why.as_ref().map(|w| format!(" ({w})")).unwrap_or_default());
     }
     if world.machines.len() == 1 {
-        println!("only this machine so far: herdr-pool init (or herdr-pool add <ssh-host>)");
+        println!("only this machine so far: hp init (or hp add <ssh-host>)");
     }
-    println!("{live_jobs} pool job(s) running · herdr-pool ls");
+    println!("{live_jobs} pool job(s) running · hp ls");
     Ok(0)
 }
 
@@ -246,9 +246,9 @@ fn status_cards(world: &World, info: &[MachineInfo], view: &View, live_jobs: usi
     foot.push(format!("{} running", plural(live_jobs, "terminal")));
     println!("  {}", ui::dim(foot.join(&format!(" {} ", g.sep))));
     if world.machines.len() == 1 {
-        println!("  {} add your other machines: {}", ui::accent(g.arrow), ui::bold("herdr-pool init"));
+        println!("  {} add your other machines: {}", ui::accent(g.arrow), ui::bold("hp init"));
     } else if live_jobs > 0 {
-        println!("  {} {}", ui::accent(g.arrow), ui::dim("herdr-pool ls"));
+        println!("  {} {}", ui::accent(g.arrow), ui::dim("hp ls"));
     }
     println!();
 }
@@ -308,7 +308,7 @@ pub fn each(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["json"], &["on", "needs", "timeout", "lines"], true)?;
     if a.flag("help") || a.rest.is_empty() {
         println!(
-            "herdr-pool each [--on M,N] [--needs T] [--timeout S] [--lines N] -- <command>\n\nRuns a shell command on every machine at once (with each one's login PATH)\nand prints the end of what each wrote. Exits 1 if any failed."
+            "hp each [--on M,N] [--needs T] [--timeout S] [--lines N] -- <command>\n\nRuns a shell command on every machine at once (with each one's login PATH)\nand prints the end of what each wrote. Exits 1 if any failed."
         );
         return Ok(if a.flag("help") { 0 } else { 2 });
     }
@@ -582,8 +582,8 @@ pub fn doctor(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &["refresh", "fix", "yes"], &["on", "needs"], false)?;
     if a.flag("help") {
         println!(
-            "herdr-pool doctor [--on M,N] [--needs T] [--refresh] [--fix [--yes]]
-herdr-pool doctor --checks
+            "hp doctor [--on M,N] [--needs T] [--refresh] [--fix [--yes]]
+hp doctor --checks
 
 Check roles, hc, Git, disk, agent logins, helper Python 3 and direct links.
 --refresh reads the login PATH again. --fix offers to update hc, repair hc
@@ -662,14 +662,14 @@ first on PATH. Use ls --all to see where a check actually ran."
                         what: "Python 3 unavailable for agent checks".into(),
                         fix: Some(readiness::PYTHON_HINT.into()) }),
                     None => f.push(Finding { tone: Tone::Warn, what: "Couldn't check the Python 3 runtime".into(),
-                        fix: Some("Check the connection and run herdr-pool doctor --refresh.".into()) }),
+                        fix: Some("Check the connection and run hp doctor --refresh.".into()) }),
                 }
             }
             for name in &policy.agents {
                 if !h.tools.iter().any(|(t, _)| readiness::basename(t) == name) {
                     parts.push(format!("{name} (missing)"));
                     f.push(Finding { tone: Tone::Bad, what: format!("{name} is missing from the login PATH"),
-                        fix: Some(format!("install {name} on {} and run herdr-pool doctor --refresh", m.name)) });
+                        fix: Some(format!("install {name} on {} and run hp doctor --refresh", m.name)) });
                 }
             }
             match &h.routes {
@@ -705,7 +705,7 @@ first on PATH. Use ls --all to see where a check actually ran."
                     (format!("couldn't verify the {t} login"), "check that agent's login on that computer")
                 }
                 AgentState::Missing | AgentState::Unavailable => {
-                    (format!("couldn't check {t}"), "check its login PATH and run herdr-pool doctor --refresh")
+                    (format!("couldn't check {t}"), "check its login PATH and run hp doctor --refresh")
                 }
                 _ => continue,
             };
@@ -732,7 +732,7 @@ first on PATH. Use ls --all to see where a check actually ran."
             });
         }
         if h.disk_gb.is_some_and(|gb| gb < 10) {
-            f.push(Finding { tone: Tone::Warn, what: "under 10 GB free".into(), fix: Some("herdr-pool gc --purge frees warm trees".into()) });
+            f.push(Finding { tone: Tone::Warn, what: "under 10 GB free".into(), fix: Some("hp gc --purge frees warm trees".into()) });
         }
         if m.on.is_some() && m.version != world.me.version {
             f.push(Finding {
@@ -748,9 +748,9 @@ first on PATH. Use ls --all to see where a check actually ran."
         local.push(Finding { tone: Tone::Bad, what: format!("config: {e}"), fix: Some(format!("fix {}", config::path().display())) });
     }
     if need_skill && skills.is_empty() {
-        local.push(Finding { tone: Tone::Warn, what: "the agent skill isn't installed".into(), fix: Some("herdr-pool skill install".into()) });
+        local.push(Finding { tone: Tone::Warn, what: "the agent skill isn't installed".into(), fix: Some("hp skill install".into()) });
     } else if stale_skill {
-        local.push(Finding { tone: Tone::Warn, what: "the agent skill is out of date".into(), fix: Some("herdr-pool skill install".into()) });
+        local.push(Finding { tone: Tone::Warn, what: "the agent skill is out of date".into(), fix: Some("hp skill install".into()) });
     }
     let problems: usize = found.iter().map(|(_, f, _)| f.len()).sum::<usize>() + local.len();
     if !ui::pretty() {
@@ -821,7 +821,7 @@ first on PATH. Use ls --all to see where a check actually ran."
             "  {} {}  {}",
             ui::bad(g.bad),
             ui::bad(plural(n, "problem")),
-            ui::dim(if n == agent_issues || a.flag("fix") { "follow the steps above" } else { "herdr-pool doctor --fix puts right what it can" })
+            ui::dim(if n == agent_issues || a.flag("fix") { "follow the steps above" } else { "hp doctor --fix puts right what it can" })
         ),
     }
     println!();
@@ -865,7 +865,7 @@ fn version_of(text: &str) -> String {
 pub fn refresh(argv: &[String]) -> Result<i32> {
     let a = args::parse(argv, &[], &["on", "needs"], false)?;
     if a.flag("help") {
-        println!("herdr-pool refresh [--on M,N]: refresh login PATH, copy eligible hc templates to agent hosts and update the files in mirror there");
+        println!("hp refresh [--on M,N]: refresh login PATH, copy eligible hc templates to agent hosts and update the files in mirror there");
         return Ok(0);
     }
     let cfg = config::load()?;
@@ -1079,7 +1079,7 @@ pub fn skill(argv: &[String]) -> Result<i32> {
         }
         _ => {
             println!(
-                "herdr-pool skill            print the agent skill (also: herdr-pool --skill)\nherdr-pool skill install    install it in every ~/.claude*/skills and, for Codex, in\n                            ~/.agents/skills (or --dir D)"
+                "hp skill            print the agent skill (also: hp --skill)\nhp skill install    install it in every ~/.claude*/skills and, for Codex, in\n                    ~/.agents/skills (or --dir D)"
             );
             Ok(if a.flag("help") { 0 } else { 2 })
         }

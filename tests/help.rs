@@ -27,13 +27,13 @@ fn sharing_walkthrough_works_offline_in_a_small_terminal() {
     assert!(help(&["--help"]).contains("help sharing"));
     let guide = help(&["help", "sharing"]);
     assert!(guide.lines().count() < 24);
-    assert!(guide.contains("herdr-pool doctor --checks"));
+    assert!(guide.contains("hp doctor --checks"));
     assert!(help(&["doctor", "--help"]).contains("doctor --checks"));
     assert!(help(&["init", "--help"]).contains("--require python3"));
     for command in [
         "init", "doctor", "run", "panel", "ls", "wait", "diff", "pull", "rm", "results",
     ] {
-        let call = format!("herdr-pool {command}");
+        let call = format!("hp {command}");
         assert!(guide.contains(&call), "missing {call}");
         assert!(help(&[command, "--help"]).starts_with(&call));
     }

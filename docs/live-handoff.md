@@ -83,8 +83,8 @@ and confirm only the intended choices at an interactive terminal.
 ```sh
 agent=codex
 host=local
-herdr-pool init --share --host "$host=$agent" --helper mini --require make,python3
-herdr-pool doctor --refresh
+hp init --share --host "$host=$agent" --helper mini --require make,python3
+hp doctor --refresh
 ```
 
 Use `agent=claude` or `host=studio` for the other cases. Confirm the selected
@@ -115,7 +115,7 @@ herdr-core run --bg --name trial-parent -- sh -c '
   cd "$1" || exit 1
   task="Check word.txt in two steps. Ask me for each step. Leave edits uncommitted.
 After my final confirmation report trial-finished to the parent."
-  herdr-pool run --name "$2" "$3" "$task" || exit 1
+  hp run --name "$2" "$3" "$task" || exit 1
   IFS= read -r reply && test "$reply" = trial-finished || exit 1
   echo parent-received >.handoff-parent
 ' sh "$trial" "$job" "$agent"
@@ -124,10 +124,10 @@ After my final confirmation report trial-finished to the parent."
 When the task starts, use `herdr-core read trial-parent` to find the
 agent's address. Attach with `herdr-core attach ADDRESS` from another
 laptop terminal. Answer trust and command prompts normally. Check that
-preparation finished on the helper in `herdr-pool status`.
+preparation finished on the helper in `hp status`.
 
 In the agent's usual shell, observe the shell type, login mode and any
-explicit tool timeout. Check `herdr-pool doctor --checks` and
+explicit tool timeout. Check `hp doctor --checks` and
 `command -v make`. Record only whether the job wrapper or another command
 won. For `NODE_DISABLE_COMPILE_CACHE`, `npm_config_cache` and
 `YARN_CACHE_FOLDER`, note only set or unset. Leave PATH and the environment
@@ -153,7 +153,7 @@ continuing. Leave `Makefile` and `check.py` untouched.
 For **each** run, compare the activity record with the helper's own core ID
 and filesystem before reusing the tree. Keep identifiers and paths private.
 
-* On the laptop, find the job in `herdr-pool status --json` under `tasks`.
+* On the laptop, find the job in `hp status --json` under `tasks`.
   Its `agent` and `host_id` must match the intended agent and host. Require
   one new finished `check` in `activity` with the same `parent_id` and an
   `outcome.exit` matching the shell's code. Identify each invocation by its
@@ -162,7 +162,7 @@ and filesystem before reusing the tree. Keep identifiers and paths private.
   `herdr-core server status --json`. It must match that check's `execution_id`
   and differ from the agent's `host_id`. Check the agent host's own
   `core.id` the same way, even when the machines use different names.
-* From the laptop trial directory, run `herdr-pool repos --on mini --json`.
+* From the laptop trial directory, run `hp repos --on mini --json`.
   Use the `repo` of the single `copies` entry with `here` true and one tree.
   In the helper's fresh default pool, inspect
   `$HOME/.herdr-pool/trees/REPO/1/.handoff-TAG`. It must contain exactly the
@@ -171,7 +171,7 @@ and filesystem before reusing the tree. Keep identifiers and paths private.
 
 Keep a native execution, a denial, missing evidence or an uncertain launch
 **unverified**. Never repeat a possibly started check. A wrapper lookup,
-manual `herdr-pool exec` or host fallback cannot prove automatic handoff.
+manual `hp exec` or host fallback cannot prove automatic handoff.
 
 ## Confirm the reply, collect and clean up
 
@@ -181,9 +181,9 @@ footer. On the laptop, check that `cat .handoff-parent` prints
 collected branch and original.
 
 ```sh
-herdr-pool wait "$job"
-herdr-pool diff "$job" --stat
-herdr-pool pull "$job"
+hp wait "$job"
+hp diff "$job" --stat
+hp pull "$job"
 git diff --name-only HEAD "pool/$job"
 git show "pool/$job:word.txt"
 git show "pool/$job:result.txt"
@@ -193,8 +193,8 @@ cat word.txt
 
 Only `word.txt` and `result.txt` should differ. Check the corrected word and
 second tag on the branch, a clean laptop worktree and the original `plum`.
-Remove the collected job with `herdr-pool rm "$job"`. Verify the trial key on
-both computers before `herdr-pool repos rm --on "$host,mini"` from the trial
+Remove the collected job with `hp rm "$job"`. Verify the trial key on
+both computers before `hp repos rm --on "$host,mini"` from the trial
 directory. On any early stop, reconcile running work and preserve uncollected
 changes before cleanup. Close only the trial terminals, stop the isolated
 cores and discard the disposable homes and project, including captures.

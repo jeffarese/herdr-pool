@@ -278,7 +278,7 @@ impl World {
             })
             .collect();
         format!(
-            "no machine has room ({}). Free some (herdr-pool ls; herdr-pool rm <job>), raise max_{what} in the config, or wait with --wait-slot",
+            "no machine has room ({}). Free some (hp ls; hp rm <job>), raise max_{what} in the config, or wait with --wait-slot",
             rows.join(", ")
         )
     }

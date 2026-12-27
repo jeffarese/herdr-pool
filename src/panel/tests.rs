@@ -187,7 +187,7 @@ fn distinguish_checking_empty_paused_partial_stale_and_offline() {
     assert!(frame(&mut p, 80, 24).contains("Checking"));
     p.apply(Update::Peer("local-id".into(), Box::default(), report("local-id")));
     let empty = frame(&mut p, 80, 24);
-    assert!(empty.contains("Capacity unknown") && empty.contains("herdr-pool init"));
+    assert!(empty.contains("Capacity unknown") && empty.contains("hp init"));
     let mut p = fixture();
     let policy = p.view.peers.get_mut("studio-id").unwrap().capacity.as_mut().unwrap().policy.as_mut().unwrap();
     policy.paused = true;
@@ -207,7 +207,7 @@ fn limits_and_each_login_explain_what_can_start() {
     for (state, remedy) in [
         (AgentState::Expired, "claude auth login"),
         (AgentState::Missing, "Install claude on studio"),
-        (AgentState::Unverified, "herdr-pool doctor --refresh"),
+        (AgentState::Unverified, "hp doctor --refresh"),
         (AgentState::SignedIn, "Working"),
     ] {
         p.reports.get_mut("studio-id").unwrap().agents.get_mut("claude").unwrap().state = state;
@@ -257,7 +257,7 @@ fn narrow_resize_help_scrolling_and_long_names() {
     p.key(Key::PageDown);
     assert!(p.scroll > 0);
     p.key(Key::End);
-    assert!(frame(&mut p, 40, 9).contains("herdr-pool ls --all"));
+    assert!(frame(&mut p, 40, 9).contains("hp ls --all"));
     p.key(Key::PageUp);
     assert!(frame(&mut p, 40, 9).contains("mini/t7"));
     frame(&mut p, 120, 36);

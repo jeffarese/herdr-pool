@@ -97,7 +97,7 @@ impl Call<'_> {
                 match release(&first).or_else(|_| release(&limit)) {
                     Ok(true) => tree.cleanup_before_start(&limit),
                     Ok(false) => return Err(self.unknown(&m)),
-                    Err(_) => eprintln!("herdr-pool: could not confirm slot cleanup after rejection. Check herdr-pool ls."),
+                    Err(_) => eprintln!("herdr-pool: could not confirm slot cleanup after rejection. Check hp ls."),
                 }
                 return Err(self.stopped(Reason::Denied));
             }
@@ -129,7 +129,7 @@ impl Call<'_> {
             done = done.because(Reason::ResultPending);
             let passed = if outcome == Outcome::Exit(0) { "check passed, but " } else { "" };
             let warning = format!("herdr-pool: {passed}{why}.");
-            let command = format!("herdr-pool results {}", tree.op);
+            let command = format!("hp results {}", tree.op);
             eprintln!("{}", if ui::live() { ui::warn(warning) } else { warning });
             eprintln!("Changes kept on {}.", crate::activity::name(&m.name));
             eprintln!("Recover the patch with {}", if ui::live() { ui::accent(command) } else { command });

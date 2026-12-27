@@ -47,7 +47,7 @@ pub(crate) fn validate_flags(a: &Args) -> Result<()> {
     }
     if share && a.value("host").is_none() && (a.flag("yes") || a.value("helper").is_some() || !ui::can_ask()) {
         return Err(Error::usage(
-            "name the agent host explicitly, for example herdr-pool init --share --host studio=codex,claude --helper mini --yes",
+            "name the agent host explicitly, for example hp init --share --host studio=codex,claude --helper mini --yes",
         ));
     }
     if values(a, "require").any(|t| !tool_name(t)) || (a.value("require").is_some() && a.value("helper").is_none()) {
@@ -206,7 +206,7 @@ pub(super) fn save(hc: &mut impl Documents, changes: &[Change<'_>]) -> Result<us
                 }
             }
             fail!(
-                "couldn't confirm sharing on {}. Reload with herdr-pool doctor --on {} before retrying",
+                "couldn't confirm sharing on {}. Reload with hp doctor --on {} before retrying",
                 change.machine.name,
                 verify.join(",")
             );

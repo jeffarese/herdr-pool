@@ -67,7 +67,7 @@ fn current(hc: &mut Hc, cfg: &Config, change: &Proposal) -> Result<World> {
 fn check_grants(change: &Proposal, world: &World, cfg: &Config, m: &Machine, limit: &Deadline) -> Result<bool> {
     let mut request = Request { tools: ["git".to_string()].into(), refresh: true, ..Request::default() };
     for agent in change.draft.agents.iter().filter(|a| change.new_agent(a)) {
-        let path = change.programs.get(agent).ok_or("Unknown agent. Check defaults.agents or use herdr-pool init --share.")?;
+        let path = change.programs.get(agent).ok_or("Unknown agent. Check defaults.agents or use hp init --share.")?;
         if !cfg.defaults.agents.contains(path) {
             fail!("Configured agents changed. Reopen the panel before saving.");
         }
@@ -144,7 +144,7 @@ fn save(change: &Proposal, budget: &Deadline) -> Result<String> {
         && m.on.is_some()
         && fleet::prepare_for(&mut hc, &world.machines[0], m, &fleet::local_templates(), Some(&change.draft)).is_err()
     {
-        message += &format!(". Retry templates with herdr-pool refresh --on {}", change.name);
+        message += &format!(". Retry templates with hp refresh --on {}", change.name);
     } else if change.draft.paused {
         message += " · Paused";
     }

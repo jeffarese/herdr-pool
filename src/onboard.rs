@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-pub const INIT_HELP: &str = "herdr-pool init [user@host ...] [--yes]
+pub const INIT_HELP: &str = "hp init [user@host ...] [--yes]
 
 Connect computers by ssh and install hc with your approval. Choose
 signed-in hosts and trusted helpers, or keep native launches and check
@@ -26,16 +26,16 @@ Git identities and the agent skill. Run again to check the pool.
   --yes    add only the machines named and fix what can be fixed
            sharing still needs an explicit --share and named hosts";
 
-pub const ADD_HELP: &str = "herdr-pool add [ssh-target] [--name N] [--tags a,b] [--defer] [--yes]
-               [--max-agents N] [--max-jobs N]
-herdr-pool add --via '<command>' --name N ... [--defer] [--yes]
+pub const ADD_HELP: &str = "hp add [ssh-target] [--name N] [--tags a,b] [--defer] [--yes]
+       [--max-agents N] [--max-jobs N]
+hp add --via '<command>' --name N ... [--defer] [--yes]
 
 Connect one computer and record its pool settings. With no target at a
 terminal, pick a machine from your ssh config or Tailscale. The pool needs
 ssh to reconnect on its own. Guided setup can help you configure access,
 install hc and choose roles before copying eligible templates.
 
-  --defer  connect only. Choose roles later with herdr-pool init --share
+  --defer  connect only. Choose roles later with hp init --share
            before copying templates or checking agents.
   --yes    also allow hc installation without a question. Does not enroll
            this computer in sharing.";
@@ -73,12 +73,12 @@ pub fn init(argv: &[String]) -> Result<i32> {
         let world = World::discover(&mut hc, &cfg)?;
         ui::intro("herdr-pool", "choose how your computers participate");
         sharing::configure(&mut hc, &world, &cfg, Some(&a))?;
-        ui::outro("Check participation with herdr-pool doctor");
+        ui::outro("Check participation with hp doctor");
         return Ok(0);
     }
     let yes = a.flag("yes");
     if !yes && !ui::can_ask() {
-        return Err(Error::usage("init asks as it goes, and there is no terminal to ask in: herdr-pool init --yes [user@host ...]"));
+        return Err(Error::usage("init asks as it goes, and there is no terminal to ask in: hp init --yes [user@host ...]"));
     }
     ui::intro("herdr-pool", "your machines as one pool for agents and tests");
     local_hc(yes)?;
@@ -94,7 +94,7 @@ pub fn init(argv: &[String]) -> Result<i32> {
     let (added, failed) = join(joining, yes)?;
     let world = World::discover(&mut hc, &cfg)?;
     if prepare_joined(&mut hc, &world, &cfg, &added, yes, false)? {
-        ui::outro("Check participation with herdr-pool doctor");
+        ui::outro("Check participation with hp doctor");
         return Ok(i32::from(failed > 0));
     }
     tune(&mut hc, &world, &cfg, yes, None)?;
@@ -120,14 +120,14 @@ pub fn add(argv: &[String]) -> Result<i32> {
     let world = World::discover(&mut hc, &cfg)?;
     let Some(target) = a.rest.first() else {
         if !ui::can_ask() || a.flag("yes") {
-            return Err(Error::usage("add needs a machine (there is no terminal to pick one in): herdr-pool add user@host"));
+            return Err(Error::usage("add needs a machine (there is no terminal to pick one in): hp add user@host"));
         }
         ui::intro("herdr-pool", "add machines");
         let joining = choose(&world)?;
         let (added, failed) = join(joining, false)?;
         let world = World::discover(&mut hc, &cfg)?;
         if prepare_joined(&mut hc, &world, &cfg, &added, false, a.flag("defer"))? {
-            ui::outro("Check participation with herdr-pool doctor");
+            ui::outro("Check participation with hp doctor");
             return Ok(i32::from(failed > 0));
         }
         tune(&mut hc, &world, &cfg, false, Some(&added))?;
@@ -214,7 +214,7 @@ pub fn add(argv: &[String]) -> Result<i32> {
     if ask {
         tune(&mut hc, &world, &cfg, false, Some(&added))?;
     } else {
-        println!("next: herdr-pool doctor --on {name}");
+        println!("next: hp doctor --on {name}");
     }
     Ok(0)
 }
@@ -606,7 +606,7 @@ fn join(mut joining: Vec<Joining>, yes: bool) -> Result<(Vec<String>, usize)> {
     let missing: Vec<String> = joining.iter().filter(|j| j.found.reach == Reach::Ready && j.found.hc.is_none()).map(|j| j.name.clone()).collect();
     let mut install: Vec<String> = Vec::new();
     if !missing.is_empty() {
-        match agree(yes, &format!("Install hc {version} on {}?", words(&missing)), how, "herdr-pool add <machine> --yes")? {
+        match agree(yes, &format!("Install hc {version} on {}?", words(&missing)), how, "hp add <machine> --yes")? {
             true => install = missing,
             false => {
                 ui::step(Tone::Warn, &format!("Leaving out {}: the pool needs hc there", words(&missing)), &[]);
@@ -634,7 +634,7 @@ fn join(mut joining: Vec<Joining>, yes: bool) -> Result<(Vec<String>, usize)> {
                 "hc_missing" => format!("{} has no hc. Install hc {version} there?", j.name),
                 _ => format!("{} has an hc that can't work with this one. Put hc {version} there?", j.name),
             };
-            if !agree(yes, &q, how, "herdr-pool add <machine> --yes")? {
+            if !agree(yes, &q, how, "hp add <machine> --yes")? {
                 ui::step(Tone::Warn, &format!("Left out {}: the pool needs hc there", j.name), &[]);
                 continue;
             }
@@ -720,7 +720,7 @@ fn join_plainly(j: Joining, yes: bool) -> Result<Vec<String>> {
 
 fn prepare_joined(hc: &mut Hc, world: &World, cfg: &Config, names: &[String], yes: bool, defer: bool) -> Result<bool> {
     if defer {
-        ui::done("Connected only. Choose roles with herdr-pool init --share before sending templates.");
+        ui::done("Connected only. Choose roles with hp init --share before sending templates.");
         return Ok(true);
     }
     if !yes && ui::can_ask() && ui::confirm(
@@ -785,7 +785,7 @@ pub fn tune(hc: &mut Hc, world: &World, cfg: &Config, yes: bool, only: Option<&[
             ),
             Some((n, e)) => {
                 let q = format!("Set git's user on {} to {n} <{e}>?", words(&names));
-                if agree(yes, &q, "agents commit there, and git needs a name to", "herdr-pool doctor --fix --yes sets it")? {
+                if agree(yes, &q, "agents commit there, and git needs a name to", "hp doctor --fix --yes sets it")? {
                     for m in &nameless {
                         match fleet::set_identity(hc, m, n, e) {
                             Ok(()) => ui::done(&format!("git on {} commits as {n} <{e}>", m.name)),
@@ -801,7 +801,7 @@ pub fn tune(hc: &mut Hc, world: &World, cfg: &Config, yes: bool, only: Option<&[
     if !behind.is_empty() {
         fine = false;
         let names: Vec<String> = behind.iter().map(|m| format!("{} ({})", m.name, m.version)).collect();
-        if agree(yes, &format!("Update hc on {} to {ours}?", words(&names)), "its terminals keep running", "herdr-pool doctor --fix --yes updates it")? {
+        if agree(yes, &format!("Update hc on {} to {ours}?", words(&names)), "its terminals keep running", "hp doctor --fix --yes updates it")? {
             for m in behind {
                 let s = ui::spin(format!("Updating hc on {}", m.name));
                 let out = Command::new(hc::binary()).args(["machine", "update", "--json", &m.name]).stdin(Stdio::null()).output()?;
@@ -867,7 +867,7 @@ pub fn skill(yes: bool) -> Result<()> {
     let missing: Vec<&Path> = dirs.iter().map(|d| d.as_path()).filter(|d| !file(d).is_file()).collect();
     if !stale.is_empty() {
         let q = format!("The agent skill changed. Update it in {}?", plural(stale.len(), "folder"));
-        if agree(yes, &q, "your copies are replaced with this version's", "herdr-pool skill install")? {
+        if agree(yes, &q, "your copies are replaced with this version's", "hp skill install")? {
             for d in &stale {
                 std::fs::write(file(d), fleet::SKILL)?;
             }
@@ -885,11 +885,11 @@ pub fn skill(yes: bool) -> Result<()> {
     let about = "it teaches agents how to start, follow and collect work when a task calls for it";
     let go = match yes {
         true => had_agent,
-        false => agree(false, &q, about, "herdr-pool skill install")?,
+        false => agree(false, &q, about, "hp skill install")?,
     };
     if !go {
         if yes || ui::can_ask() {
-            ui::step(Tone::Warn, "No agent skill: herdr-pool skill install, when you want it", &[]);
+            ui::step(Tone::Warn, "No agent skill: hp skill install, when you want it", &[]);
         }
         return Ok(());
     }
@@ -925,11 +925,11 @@ fn finish(hc: &mut Hc, cfg: &Config) -> Result<i32> {
     if cfg.defaults.trust && sharing::uses_skill(hc, &world)? && !fleet::skill_dirs().is_empty() {
         lines.push(String::new());
         lines.push(ui::dim("Claude Code and Codex started by the pool are told to trust their work tree, so they won't stop to ask"));
-        lines.push(ui::dim("(trust = false turns that off: herdr-pool help config)"));
+        lines.push(ui::dim("(trust = false turns that off: hp help config)"));
     }
     lines.push(String::new());
     lines.push(ui::dim("Try"));
-    for t in ["herdr-pool status", "herdr-pool run claude \"Fix the flaky test in src/auth.ts\"", "herdr-pool test -- npx vitest run"] {
+    for t in ["hp status", "hp run claude \"Fix the flaky test in src/auth.ts\"", "hp test -- npx vitest run"] {
         lines.push(format!("  {}", ui::accent(t)));
     }
     let size = match (cores, mem) {
@@ -942,7 +942,7 @@ fn finish(hc: &mut Hc, cfg: &Config) -> Result<i32> {
         false => format!("{} of {} machines up", up.len(), world.machines.len()),
     };
     ui::step(Tone::Good, &format!("Your pool: {count}{size}"), &lines);
-    ui::outro(&format!("Ready. Agents learn the pool from the skill; you, from {}", ui::bold("herdr-pool help")));
+    ui::outro(&format!("Ready. Agents learn the pool from the skill; you, from {}", ui::bold("hp help")));
     Ok(0)
 }
 

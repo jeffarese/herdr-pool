@@ -682,7 +682,7 @@ def agents(host):
     remove(host)
     argv = launch(host, "reviewer", text, parent=True)
     assert len(argv) == 2 and argv[0] == "reviewer" and argv[1].startswith(text + "\n\n[herdr-pool]")
-    assert "hc send laptop/t9" in argv[1] and "herdr-pool exec" in argv[1]
+    assert "hc send laptop/t9" in argv[1] and "hp exec" in argv[1]
     assert host.params["caller"] == "t9" and host.job["reports_to"] == "laptop/t9"
     profile = json.loads((pool.root / "studio/.claude.json").read_text())
     project, = profile["projects"].values()
@@ -759,7 +759,7 @@ def laptop(host):
         pool.policy(s, "local")["helpers"] = []
     pool.cli("run", "codex", "Review the parser", tree=True)
     last = pool.snapshot()["runs"][-1]
-    assert last["env"]["PATH"] == original and "herdr-pool exec" not in last["argv"][-1]
+    assert last["env"]["PATH"] == original and "hp exec" not in last["argv"][-1]
 
 
 def fixture(binary, scenario):
