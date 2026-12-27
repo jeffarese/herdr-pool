@@ -39,7 +39,7 @@ status, failure output and any explicitly requested artifacts below.
 
 | Requirement | Evidence or units |
 | --- | --- |
-| `os=macos`, `os=linux`, `os=wsl` | Operating system of the executing shell |
+| `os=macos`, `os=linux`, `os=wsl`, `os=windows` | Operating system of the executing shell |
 | `arch=arm64`, `arch=x86_64` | Architecture of the executing host |
 | `cores=4`, `ram-gib=8`, `free-ram-mib=1024` | Minimum observed CPU count, total memory and estimated available memory, including detected Linux cgroup v2 limits |
 | `disk-gib=20` | Minimum free GiB on the home filesystem |
@@ -59,6 +59,14 @@ The scanner checks the local environment and common SDK locations. It
 doesn't install software, start adb, boot a device or sign in. A WSL
 worker needs working tools inside that environment. A Windows installation
 alone does not qualify it.
+
+[Windows hosts](../README.md#native-windows-x64) sample processor
+utilization over 150 ms and report it in logical cores. Physical memory
+comes from the Windows memory API. The scanner checks Windows executables,
+`JAVA_HOME`, `ANDROID_HOME` and the per-user Android SDK directory. It
+accepts compatible local AVDs with working acceleration and reports
+NVIDIA free memory when `nvidia-smi` succeeds. The embedded interpreter
+is private to the pool. It does not qualify the machine for Python jobs.
 
 ## Device work
 

@@ -128,6 +128,8 @@ You can use `hc wait --children any` there. See [working with hc](#working-with-
 
 ## Install
 
+For [native Windows x64](#native-windows-x64), use the PowerShell installer in this checkout.
+
 ```sh
 brew install jeffarese/tap/herdr-pool
 herdr-pool init          # connect machines and choose roles
@@ -538,10 +540,52 @@ for local checks, required inputs and exact build outputs.
 - Trust is hc's: anyone who can reach your hc socket can run commands on every
   machine you added. Sessions are not a security boundary.
 
+## Native Windows x64
+
+Use native herdr-core, Git for Windows in its default directory, Rust
+with the MSVC C++ build tools, and a checkout of this branch. Run in
+PowerShell as the Windows user who runs hc.
+
+```powershell
+.\scripts\install-windows.ps1
+herdr-pool capabilities --on local
+```
+
+The installer builds `herdr-pool.exe` under `$HOME\.local\bin`. Keep that
+folder on the user's PATH. Use `-Update` to replace an earlier build.
+A checksummed, private [embedded Python](https://www.python.org/downloads/release/python-31411/)
+under `$HOME\.local\share\herdr-pool` handles inventory, account status
+and artifact checks. It stays off PATH. The runner uses Git Bash for the
+snapshot protocol, setup scripts and shell test lines. Windows processes
+receive native paths and run under the account on the destination.
+
+Connect the PC in hc first. Use this build on both sides. For a peer
+named `desktop`, these commands check the connection, ship the current
+repository, run a test and bring changes back.
+
+```sh
+herdr-pool capabilities --on desktop --require os=windows
+herdr-pool run --on desktop --name platform node -p process.platform
+herdr-pool wait platform
+herdr-pool pull platform
+herdr-pool test --on desktop --shards 1 -- 'git status --short'
+```
+
+To host agents, install the native clients on the PC and sign in there.
+For Agent Prism, add each local profile with `agp add ID` or
+`agp add --codex ID` and follow the printed login command. Run `agp setup`
+for existing logins. Check `agp status` before opting in to the
+[agent roles](docs/sharing.md). Login data stays on the PC. Claude can
+ask for approval the first time a Windows worktree opens.
+
+Windows supports direct jobs, test shards, file collection and agent
+launches. Checks run on the Windows agent's machine. Automatic forwarding
+of individual checks (`exec`, wrappers and `results`) needs a Unix agent
+host. Use `run` or `test` for explicit placement on Windows.
+
 ## Linux and WSL
 
-Every machine in the pool, this one included, can be a Mac or a Linux box;
-hc runs on both, x86_64 and arm64. `status` shows each one's system, chip,
+macOS and Linux support x86_64 and arm64. `status` shows each one's system, chip,
 cores and memory either way; on Linux the pool reads load and memory from
 `/proc`. When git is missing, `doctor` gives the install command for the
 machine's system.
@@ -559,10 +603,10 @@ sign in to agents there only if WSL hosts them.
 - **Code stays in the Linux file system.** Work in `~/src/...`, not
   `/mnt/c/...`: snapshots, work trees and installs are much faster there.
 - **A WSL as another machine.** To give a Windows PC's WSL jobs, other
-  machines need ssh into WSL itself, not into Windows: run `sshd` in WSL
-  and reach it through Tailscale in WSL or WSL's mirrored networking, then
-  `herdr-pool add` it like any Linux box. A Windows device that Tailscale
-  lists (OS `windows`) can't join as it is; `init` says so.
+  machines need ssh into WSL itself. Run `sshd` in WSL and reach it through
+  Tailscale in WSL or WSL's mirrored networking, then `herdr-pool add` it
+  like any Linux box. A [native Windows](#native-windows-x64) worker is a
+  separate target.
 
 ## Development
 
