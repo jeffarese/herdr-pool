@@ -59,6 +59,7 @@ pub struct Planner<'a> {
 }
 
 struct Candidate {
+    reusable: usize,
     shared: Option<Capacity>,
     report: Option<Report>,
     extra: u32,
@@ -91,6 +92,7 @@ impl Candidate {
             }
         };
         Ok(Self {
+            reusable: 0,
             shared,
             report: None,
             extra: 0,
@@ -164,6 +166,7 @@ impl<'a> Planner<'a> {
         // A tree can outlive its terminal, including on a machine that
         // isn't eligible for this job. Preserve names across the whole pool.
         let work = self.work();
+        let key = self.source.repo.filter(|_| !self.source.fresh).map(|r| r.key.as_str());
         let mut candidates = Vec::with_capacity(world.machines.len());
         for group in world.machines.chunks(8) {
             let peers = std::thread::scope(|s| {
@@ -190,14 +193,19 @@ impl<'a> Planner<'a> {
                             Ok(hc) => hc,
                             Err(e) => return (Err(e), Vec::new()),
                         };
-                        let candidate = match excluded {
+                        let mut candidate = match excluded {
                             Some(e) => Err(e),
                             None => Candidate::inspect(&mut hc, world, m, work, configured),
                         };
                         let mut used = Vec::new();
-                        if names {
+                        if names || (key.is_some() && candidate.is_ok()) {
                             if let Ok((leases, _)) = sync::leases(&mut hc, m) {
-                                used.extend(leases.trees.values().flat_map(|t| t.values()).flatten().map(|l| l.job.clone()));
+                                if names {
+                                    used.extend(leases.trees.values().flat_map(|t| t.values()).flatten().map(|l| l.job.clone()));
+                                }
+                                if let (Ok(c), Some(slots)) = (&mut candidate, key.and_then(|k| leases.trees.get(k))) {
+                                    c.reusable = slots.iter().filter(|(k, l)| k.parse::<u32>().is_ok() && l.is_none()).count();
+                                }
                             }
                         }
                         (candidate, used)
@@ -461,10 +469,16 @@ impl<'a> Planner<'a> {
         let once = each || count.is_none();
         let mut parent = None;
         loop {
-            let ranking = capacity::rank(&world.machines, |i, m| match &candidates[i] {
-                Ok(c) => self.score(m, c),
-                Err(e) => Err(Error::new(&e.msg)),
-            });
+            // A free tree is only a hint. Admission, pressure and configured
+            // weights win first. Setup still validates the SDK and inputs.
+            let ranking = pool::rank_with_preference(
+                &world.machines,
+                |i, m| match &candidates[i] {
+                    Ok(c) => self.score(m, c),
+                    Err(e) => Err(Error::new(&e.msg)),
+                },
+                |i| candidates[i].as_ref().is_ok_and(|c| c.reusable > 0),
+            );
             if !self.requirements.is_empty() {
                 self.exclusions = ranking
                     .excluded
@@ -506,6 +520,7 @@ impl<'a> Planner<'a> {
             let candidate = candidates[i].as_mut().expect("ranked candidate");
             match self.claim(world, i, candidate, parent.as_deref()) {
                 Ok(slot) => {
+                    candidate.reusable = candidate.reusable.saturating_sub(1);
                     if parent.is_none() {
                         parent = slot.parent().map(str::to_owned);
                     }
