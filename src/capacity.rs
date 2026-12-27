@@ -763,18 +763,32 @@ impl Permit {
         Ok(result)
     }
 
+    /// Only after an explicit launch rejection. A contradictory terminal
+    /// is different from a transport failure during the cleanup itself.
+    pub(crate) fn release_rejected(&mut self, hc: &mut impl Monitor, m: &Machine) -> Result<bool> {
+        if self.record.phase != Phase::Starting || self.find(hc, m)?.is_some() {
+            return Ok(false);
+        }
+        self.change(hc, m, None, Some(Confirmed::NeverStarted))?;
+        Ok(true)
+    }
+
     /// Only after an authoritative non-start or confirmed exit (including
     /// a failed install). Keep the slot in place between steps of one lane.
     pub fn finish(&mut self, hc: &mut impl Monitor, m: &Machine, proof: Confirmed) -> Result<()> {
         if self.record.phase == Phase::Held {
             fail!("no start to finish");
         }
-        if (proof == Confirmed::NeverStarted && self.record.phase != Phase::Starting)
-            || self.find(hc, m)?.is_some_and(|t| proof == Confirmed::NeverStarted || !exited(&t))
-        {
+        if proof == Confirmed::NeverStarted {
+            if !self.release_rejected(hc, m)? {
+                fail!("terminal contradicts the reported outcome");
+            }
+            return Ok(());
+        }
+        if self.find(hc, m)?.is_some_and(|t| !exited(&t)) {
             fail!("terminal contradicts the reported outcome");
         }
-        let next = (proof == Confirmed::Exited && self.record.after == AfterExit::Hold)
+        let next = (self.record.after == AfterExit::Hold)
             .then(|| Record { phase: Phase::Held, ..self.record.clone() });
         self.change(hc, m, next, Some(proof))
     }

@@ -87,10 +87,16 @@ impl Call<'_> {
             Ok(t) => t,
             Err(e) if e.rejected() || e.kind == "permission_denied" => {
                 let limit = self.budget.cleanup();
-                if Hc::connect_until(&limit).and_then(|mut hc| permit.finish(&mut hc, &m, Confirmed::NeverStarted)).is_err() {
-                    return Err(self.unknown(&m));
+                // The rejection is definitive even if a later cleanup RPC
+                // stalls. Only contrary terminal evidence changes the outcome.
+                // Retry the ownership check, never the command.
+                let mut release = |d| Hc::connect_until(d).and_then(|mut hc| permit.release_rejected(&mut hc, &m));
+                let first = limit.capped(limit.remaining() / 2);
+                match release(&first).or_else(|_| release(&limit)) {
+                    Ok(true) => tree.cleanup_before_start(&limit),
+                    Ok(false) => return Err(self.unknown(&m)),
+                    Err(_) => eprintln!("herdr-pool: could not confirm slot cleanup after rejection. Check herdr-pool ls."),
                 }
-                tree.cleanup_before_start(&limit);
                 return Err(self.stopped(Reason::Denied));
             }
             Err(_) => Value::Null,
