@@ -16,6 +16,11 @@ either role.
 
 ## Setup from the laptop
 
+See [the two layouts](../README.md#one-login-two-ways-to-start) or
+`herdr-pool help sharing` for a first run. The [workflow test](three-core-test.md)
+used simulated hc with stand-ins. [Signed-in sessions](live-handoff.md#verification-status)
+remain unverified for both Codex and Claude Code.
+
 Connect each machine with hc first. For a new computer,
 `herdr-pool add --defer user@host` connects it without copying templates
 or checking agents. A script must pass `--yes` to allow installing hc.
@@ -30,18 +35,30 @@ Hosts and helpers may keep Git history, edits, untracked files and builds.
 They can execute setup and pool commands. Checks can return output and
 declared files. Keep secrets out of the repository, templates, commands
 and output. Agent logins and profiles stay on the host. A helper needs
-hc, Git and the tools for its checks. It needs no agent, template or Git
-author identity.
+hc, Git and the project's tools on its login PATH. It needs no agent,
+template, Git author identity or herdr-pool binary. For automatic checks,
+match the host's OS and CPU architecture and install each check tool on
+both computers.
+
+**Python on the helper.** Agent checks also need a working `python3` with
+the standard library available under `-I -S`. Python 3.9.6 was the oldest
+version exercised in the simulated three-computer run. A path lookup
+alone cannot confirm that Python runs. On macOS, if `python3` resolves
+to `/usr/bin/python3`, check `xcode-select -p` first. If it fails, that
+path can be an installer stub. Provide a working Python before enrolling.
+Verify `python3 -I -S --version` on the helper. Direct `run` commands
+and `test` lanes do not use the Python check supervisor.
 
 For example, to coordinate from the laptop, host Codex and Claude on
 `studio` and let them use `mini` for checks that require Cargo, run
 
 ```sh
-herdr-pool init --share --host studio=codex,claude --helper mini --require cargo --yes
+herdr-pool init --share --host studio=codex,claude --helper mini --require cargo,python3 --yes
 herdr-pool doctor
 ```
 
-In a script, omit `--yes` to validate and preview. A pending change exits
+Use `--require` to check named tools on helpers. In a script, omit
+`--yes` to validate and preview. A pending change exits
 with status 2. A script never prompts or repairs a missing prerequisite.
 Repeating a saved plan checks it again without rewriting it or recopying
 templates. Use `herdr-pool refresh --on studio` to refresh the login PATH
@@ -312,9 +329,13 @@ This also works without an initial task. `--raw` leaves the task text alone.
 The pool adds a private directory to the agent terminal's PATH only for
 tools already installed on the host. A login shell, alias, previous PATH
 entry or explicit executable path can select the native tool instead.
-The pool never edits a shell profile. Use `command -v cargo` in the agent’s
-shell to see which copy won. Use `herdr-pool ls --all` to see where a check
-actually ran and why a check stayed on the host.
+The pool never edits a shell profile. Use `command -v cargo` in the agent's
+shell to see which copy won. In the [macOS fixture](three-core-test.md#limits-observed-on-macos),
+a clean Bash login sent `cargo test --locked` to the helper. Prepending
+`~/.cargo/bin` in the profile selected the host's Cargo, which ran once
+without a pool record. Use `herdr-pool ls --all` to check actual execution
+and placement reasons for routed checks. An empty history proves neither
+a helper start nor idle capacity.
 
 Automatic routing accepts only the following noninteractive forms.
 
@@ -345,9 +366,9 @@ herdr-pool exec -- cargo test -- "parser handles spaces" </dev/null
 ```
 
 The check sees that directory and the latest Git snapshot, including
-uncommitted edits and new files. A terminal, pipe or redirected input
-file keeps the original command in the current environment. Interactive
-work needs the agent's own terminal.
+uncommitted edits and new files. Only checks with `/dev/null` as standard
+input can use a helper. A terminal, pipe or input file keeps the command
+in the current environment. Interactive work needs the agent's own terminal.
 
 A routed check reserves a compute slot on a compatible, ready helper or,
 if none is ready, on the agent host. A helper needs Git, Python 3 and
@@ -475,7 +496,9 @@ If a sandbox blocks hc, a native fallback runs on the agent host outside
 pool limits. Its reporter can write only in a private directory reserved
 in the agent's leased tree. Git ignores its report and local ignore file.
 There is no report directory in a user checkout selected with `--here` or
-`--cwd`. A missing or unreadable report shows as unknown. If the sandbox
+`--cwd`. A missing or unreadable report leaves local activity unknown.
+Activity updates are best effort. A lost final update can leave an older
+state such as waiting visible after a timeout. If the sandbox
 denies a write, that command may be absent from the history or lack a final
 result. Its output and exit status still belong to the command. An empty
 history cannot establish spare capacity.
