@@ -82,6 +82,8 @@ echo ACCOUNT_MARKER >&2
 printf '__HERDR_POOL_PATH__%s:/bin:/usr/bin__\n' "$HOME""#,
         );
         dir.program("uname", r#"case $1 in -s) echo Darwin ;; -m) echo arm64 ;; esac"#);
+        // Linux has none: without it /usr/bin/python3 looks like Apple's stub.
+        dir.program("xcode-select", "exit 0");
         dir.program(
             "sysctl",
             r#"case $2 in
