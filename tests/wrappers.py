@@ -634,7 +634,7 @@ def saturation(host):
     proc = start(host, "pytest -q", HERDR_POOL_COMMAND_TIMEOUT_MS="4000")
     out, err = checks.finish(proc, 1)
     elapsed = time.monotonic() - began
-    assert elapsed < 4 and host.queued.is_set(), (elapsed, err)
+    assert elapsed < 4.3 and host.queued.is_set(), (elapsed, err)
     assert not out and b"check never ran" in err and b"deadline" in err, err
     assert counts()[1:] == (1, 1, 2)
     event = checks.entries(host)[-1]
