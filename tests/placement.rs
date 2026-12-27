@@ -38,3 +38,8 @@ fn agents_and_stalled_peer() {
 fn verified_device_placement_and_rechecks() {
     exercise("capabilities");
 }
+
+#[test]
+fn separate_agp_providers() {
+    exercise("providers");
+}

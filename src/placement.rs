@@ -211,6 +211,23 @@ impl<'a> Planner<'a> {
                 candidates.push(candidate);
             }
         }
+        // Poll cheap, current capacity on every wait iteration. Avoid waking
+        // a provider or SDK while its host has no slots to offer.
+        if self.agp().is_some() || !self.requirements.is_empty() {
+            for (m, candidate) in world.machines.iter().zip(&mut candidates) {
+                let Some(cap) = candidate.as_ref().ok().and_then(|c| c.shared.as_ref()) else {
+                    continue;
+                };
+                let Some(policy) = &cap.policy else { continue };
+                let kind = work.kind();
+                let used = if kind == Kind::Agent { cap.agents } else { cap.jobs };
+                let caller = Limits::for_caller(&self.cfg.defaults, &m.conf);
+                if used.used() >= policy.limits.narrow(caller).cap(kind) {
+                    let role = if kind == Kind::Agent { "agent" } else { "job" };
+                    *candidate = Err(Error::new(format!("{role} limit reached")));
+                }
+            }
+        }
         for shared in [true, false] {
             let mut ids = BTreeMap::new();
             let machines: Vec<_> = candidates
@@ -237,7 +254,9 @@ impl<'a> Planner<'a> {
                     request = readiness::Request::for_program(p);
                 }
             }
-            request.refresh = retry;
+            // Reuse a still-fresh provider observation while polling. Slot
+            // always verifies the selected account again at dispatch.
+            request.refresh = retry && self.agp().is_none();
             self.cache.probe(&machines, &request, &limit, |m, report| {
                 if let Ok(c) = &mut candidates[ids[m.name.as_str()]] {
                     c.report = Some(report);
