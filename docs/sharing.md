@@ -1,8 +1,9 @@
 # Participation and job settings
 
 Sharing requires a one-time choice in setup or the panel. Reading a pool
-doesn't enroll a computer. A missing policy keeps the existing launch
-behavior. A saved policy starts with no hosted agents, no compute lending
+doesn't enroll a computer. A missing policy keeps legacy native launches
+available. AGP and exclusive device reservations require explicit sharing.
+A saved policy starts with no hosted agents, no compute lending
 and no approved helpers. A computer can coordinate work without taking
 either role.
 
@@ -18,8 +19,8 @@ either role.
 
 See [the two layouts](../README.md#one-login-two-ways-to-start) or
 `herdr-pool help sharing` for a first run. The [workflow test](three-core-test.md)
-used simulated hc with stand-ins. [Signed-in sessions](live-handoff.md#verification-status)
-remain unverified for both Codex and Claude Code.
+used simulated hc with stand-ins. The [live trials](live-handoff.md#verification-status)
+describe what has been verified with signed-in agents.
 
 Connect each machine with hc first. For a new computer,
 `herdr-pool add --defer user@host` connects it without copying templates
@@ -92,6 +93,43 @@ and eligible templates.
   and active reservations stay in place.
 
 ## Agent readiness
+
+### Agent Prism
+
+Each AGP host keeps its own accounts. Sign in there and check `agp status`
+locally. The pool supports the AGP 0.3 status format. It asks AGP on the
+destination whether the selected profile for the requested provider is
+usable and unexpired. It checks again just before launch. The response
+sent back to the coordinator contains a state such as signed in or expired.
+Profile names, account lists and raw status responses stay on the host.
+
+| Host role | Launch | Session |
+| --- | --- | --- |
+| `agp` | `herdr-pool run agp "Review the parser"` | Claude selected by AGP |
+| `agp-codex` | `herdr-pool run agp codex "Review the parser"` | Codex selected by AGP |
+| `codex` | `herdr-pool run codex "Review the parser"` | Native Codex |
+| `claude` | `herdr-pool run claude "Review the parser"` | Native Claude Code |
+
+Use the scripted setup to choose AGP roles. For example, to keep Claude
+accounts in AGP and use the native Codex login on the same host, preview
+the selection from a non-interactive shell.
+
+```sh
+herdr-pool init --share --host studio=agp,codex --helper mini </dev/null
+```
+
+Review the complete list of roles, then add `--yes` to save it. Include
+`agp-codex` only if AGP has an eligible Codex profile too. That name is
+a role. Use `agp codex` to launch it. Templates can use the literal
+commands `agp` and `agp codex`. Account selection and quota handling
+belong to AGP. Per-invocation account overrides are unsupported.
+The host's agent limit still controls total concurrency across all profiles.
+
+To keep a laptop for coordination, leave it out of both role lists. If it
+already accepts work, remove those roles in the panel. For compute work
+with SDKs or emulators, see [capabilities](capabilities.md).
+
+### Login checks
 
 `herdr-pool doctor` shows each installed agent's version and login state
 on agent hosts. Codex and Claude report their own status on that computer.
