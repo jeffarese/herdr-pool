@@ -273,7 +273,7 @@ real=$(on_b "cd '$work/root-b' && pwd -P")
 log=$(printf '%s' "$real/trees/$key/1" | sed 's/[^A-Za-z0-9]/-/g')
 on_b "mkdir -p '$work/claude/projects/$log'"
 out=$("$bin" repos rm --on b 2>&1); code=$?
-if [ $code = 0 ] && has "$out" "^b: deleted $key (" && has "$out" "session log stays: .*$log (herdr-pool repos rm $key --agent-logs" \
+if [ $code = 0 ] && has "$out" "^b: deleted $key (" && has "$out" "session log stays: .*$log (hp repos rm $key --agent-logs" \
   && ! on_b "test -e '$work/root-b/repos/$key.git' || test -e '$work/root-b/trees/$key'" && on_b "test -d '$work/claude/projects/$log'"; then
   ok "repos rm deletes b's copy and says where agents' logs stay"
 else bad "repos rm deletes b's copy and says where agents' logs stay" "$out"; fi
