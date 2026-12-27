@@ -199,6 +199,12 @@ up already. Python 3 on the agent host checks for concurrent edits and replaces
 the file there. Only a status word comes back. With `trust = false`, missing
 Python 3 or a symlinked config, answer the question with `hc attach <address>`.
 
+**Codex's folder trust.** Codex asks too, and a trusted folder's settings can run
+code without a model request. When you `run codex` in a pool tree, herdr-pool passes
+that one tree as trusted for that run (`-c 'projects={"<tree>"={trust_level="trusted"}}'`).
+Codex's config doesn't change. `trust = false` turns this off too. An hc template that
+starts Codex can't take the flag, so answer it with `hc attach <address>`.
+
 ## A session
 
 This earlier synthetic session shows native placement and sharded tests.
@@ -389,7 +395,7 @@ there: their session logs (`~/.claude/projects/<tree>`) stay unless you add
 | `add [target]` | Add a machine by ssh or `--via '<command>' --name N`. Use `--defer` to choose roles later |
 | `doctor [--fix]` | Check hc, Git, agent logins, direct helper connections and disk. Offer fixes with `--fix` |
 | `refresh` | Read each login PATH again and copy eligible hc templates to agent hosts |
-| `skill [install]` | The agent skill: print it, or install it in every `~/.claude*/skills` |
+| `skill [install]` | The agent skill: print it, or install it in every `~/.claude*/skills` and, for Codex, `~/.agents/skills` |
 
 Use `herdr-pool help sharing` for a walkthrough and `<command> --help`
 for flags. `run`, `panel`, `status`, `ls` and `wait` support `--json`. Use

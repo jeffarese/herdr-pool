@@ -21,7 +21,7 @@ pub const INIT_HELP: &str = "herdr-pool init [user@host ...] [--yes]
 
 Connect computers by ssh and install hc with your approval. Choose
 signed-in hosts and trusted helpers, or keep native launches and check
-Git identities and the Claude Code skill. Run again to check the pool.
+Git identities and the agent skill. Run again to check the pool.
 
   --yes    add only the machines named and fix what can be fixed
            sharing still needs an explicit --share and named hosts";
@@ -854,10 +854,10 @@ pub fn tune(hc: &mut Hc, world: &World, cfg: &Config, yes: bool, only: Option<&[
     Ok(())
 }
 
-/// The agent skill in every Claude Code folder here, current.
+/// The agent skill in every folder an agent here reads, current.
 pub fn skill(yes: bool) -> Result<()> {
-    let mut dirs = fleet::claude_dirs();
-    let had_claude = !dirs.is_empty();
+    let mut dirs = fleet::skill_dirs();
+    let had_agent = !dirs.is_empty();
     if dirs.is_empty() {
         dirs.push(config::home().join(".claude/skills"));
     }
@@ -866,7 +866,7 @@ pub fn skill(yes: bool) -> Result<()> {
     let stale: Vec<&Path> = dirs.iter().map(|d| d.as_path()).filter(|d| file(d).is_file() && !current(d)).collect();
     let missing: Vec<&Path> = dirs.iter().map(|d| d.as_path()).filter(|d| !file(d).is_file()).collect();
     if !stale.is_empty() {
-        let q = format!("The agent skill changed. Update it in {}?", plural(stale.len(), "Claude Code folder"));
+        let q = format!("The agent skill changed. Update it in {}?", plural(stale.len(), "folder"));
         if agree(yes, &q, "your copies are replaced with this version's", "herdr-pool skill install")? {
             for d in &stale {
                 std::fs::write(file(d), fleet::SKILL)?;
@@ -876,15 +876,15 @@ pub fn skill(yes: bool) -> Result<()> {
     }
     if missing.is_empty() {
         if stale.is_empty() {
-            ui::done("The agent skill is installed for Claude Code");
+            ui::done("The agent skill is installed");
         }
         return Ok(());
     }
     let where_: Vec<String> = missing.iter().map(|d| tilde(&d.to_string_lossy())).collect();
-    let q = format!("Install the herdr-pool skill for Claude Code ({})?", where_.join(", "));
+    let q = format!("Install the herdr-pool skill for your agents ({})?", where_.join(", "));
     let about = "it teaches agents how to start, follow and collect work when a task calls for it";
     let go = match yes {
-        true => had_claude,
+        true => had_agent,
         false => agree(false, &q, about, "herdr-pool skill install")?,
     };
     if !go {
@@ -922,9 +922,9 @@ fn finish(hc: &mut Hc, cfg: &Config) -> Result<i32> {
             format!("{dot} {}  {}", ui::pad(&fleet::label(m, &world), width), ui::dim(about))
         })
         .collect();
-    if cfg.defaults.trust && sharing::uses_skill(hc, &world)? && !fleet::claude_dirs().is_empty() {
+    if cfg.defaults.trust && sharing::uses_skill(hc, &world)? && !fleet::skill_dirs().is_empty() {
         lines.push(String::new());
-        lines.push(ui::dim("Claude Code started by the pool is told to trust its work tree, so it won't stop to ask"));
+        lines.push(ui::dim("Claude Code and Codex started by the pool are told to trust their work tree, so they won't stop to ask"));
         lines.push(ui::dim("(trust = false turns that off: herdr-pool help config)"));
     }
     lines.push(String::new());

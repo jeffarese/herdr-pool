@@ -91,7 +91,7 @@ const GROUPS: &[(&str, &[Command])] = &[
             ("doctor", "[--fix]", "check tools, agent logins and helper connections"),
             ("refresh", "", "refresh login PATHs and agent host templates"),
             ("repos", "[rm [repo]]", "list or remove retained copies of repositories"),
-            ("skill", "[install]", "print the agent skill or install it for Claude Code"),
+            ("skill", "[install]", "print the agent skill or install it for your agents"),
         ],
     ),
 ];
