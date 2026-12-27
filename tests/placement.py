@@ -122,6 +122,12 @@ def rpc(method, p):
         return {"templates": [{"name": "reviewer", "command": "claude --model large"}]}
     if method in ("doc.get", "doc.set"):
         key = p["name"]
+        if case == "slow-coordinator" and method == "doc.get" and key == CAP:
+            with state() as s:
+                first = name not in s.setdefault("metadata", [])
+                s["metadata"].append(name)
+            if first:
+                time.sleep(0.65 if name == "local" else 0.55)
         assert 1 <= len(key) <= 32 and key[0].isalnum() and all(c in "abcdefghijklmnopqrstuvwxyz0123456789-_." for c in key)
         if key == CAP and method == "doc.set" and name == "mini" and p["version"] == 1:
             barrier("claim")
@@ -500,6 +506,9 @@ def sharing():
 
 
 def affinity():
+    reset()
+    job, = json.loads(cli("run", "--json", "true", case="slow-coordinator"))
+    assert job["machine"] != "local" and len(snapshot()["runs"]) == 1
     reset()
     def check(*opts):
         run = json.loads(cli("test", "--json", "--shards", "1", *opts, "true", tree=True))

@@ -67,8 +67,22 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn inspect(hc: &mut Hc, world: &World, m: &Machine, work: Work<'_>, configured: bool) -> Result<Self> {
-        let snap = read_policy(hc, m)?;
+    fn inspect(
+        hc: &mut Hc,
+        world: &World,
+        m: &Machine,
+        work: Work<'_>,
+        configured: bool,
+        local: Option<&crate::policy::Snapshot>,
+    ) -> Result<Self> {
+        let remote;
+        let snap = match local {
+            Some(local) => local,
+            None => {
+                remote = read_policy(hc, m)?;
+                &remote
+            }
+        };
         let shared = match snap.policy() {
             None if matches!(work, Work::Agent(exe) if matches!(readiness::basename(exe), "agp" | "agp-codex")) => {
                 fail!("AGP requires an explicit provider role on the destination");
@@ -85,7 +99,7 @@ impl Candidate {
                     _ => {}
                 }
                 Some(if snap.reservations().is_empty() {
-                    capacity::inspect(world, m, &snap)?
+                    capacity::inspect(world, m, snap)?
                 } else {
                     capacity::refresh(hc, m)?
                 })
@@ -147,9 +161,13 @@ impl<'a> Planner<'a> {
     /// not run login checks on helpers or unconfigured machines.
     fn scan(&mut self, world: &World, retry: bool) -> Result<Vec<Result<Candidate>>> {
         let limit = budget(self.until);
-        let metadata = limit.capped(Duration::from_millis(1000));
         let local = &world.machines[0];
-        let configured = read_policy(&mut Hc::connect_until(&metadata)?, local)?.policy().is_some();
+        let first = limit.capped(Duration::from_millis(1200));
+        let local_policy = read_policy(&mut Hc::connect_until(&first)?, local)?;
+        let configured = local_policy.policy().is_some();
+        // A slow coordinator lookup should not consume every peer's metadata
+        // budget. The overall placement deadline still covers all phases.
+        let metadata = limit.capped(Duration::from_millis(1300));
         let pins = self.on.iter().map(|name| world.find(name)).collect::<Result<HashSet<_>>>()?;
         let pinned = !pins.is_empty();
         let names = self.program.is_some() && self.taken.is_empty();
@@ -185,6 +203,7 @@ impl<'a> Planner<'a> {
                         None
                     };
                     let deadline = &metadata;
+                    let local = (i == 0).then_some(&local_policy);
                     handles.push(s.spawn(move || {
                         if let Some(e) = excluded.as_ref().filter(|_| !m.reachable() || !names) {
                             return (Err(Error::new(&e.msg)), Vec::new());
@@ -195,7 +214,7 @@ impl<'a> Planner<'a> {
                         };
                         let mut candidate = match excluded {
                             Some(e) => Err(e),
-                            None => Candidate::inspect(&mut hc, world, m, work, configured),
+                            None => Candidate::inspect(&mut hc, world, m, work, configured, local),
                         };
                         let mut used = Vec::new();
                         if names || (key.is_some() && candidate.is_ok()) {
