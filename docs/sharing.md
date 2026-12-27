@@ -124,6 +124,9 @@ a role. Use `agp codex` to launch it. Templates can use the literal
 commands `agp` and `agp codex`. Account selection and quota handling
 belong to AGP. Per-invocation account overrides are unsupported.
 The host's agent limit still controls total concurrency across all profiles.
+Folder trust belongs to the selected Claude profile. The native Claude
+trust step does not edit AGP profiles. If an interactive agent stops for
+a prompt, attach to its terminal with `hc attach ADDRESS`.
 
 To keep a laptop for coordination, leave it out of both role lists. If it
 already accepts work, remove those roles in the panel. For compute work

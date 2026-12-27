@@ -26,8 +26,29 @@ A separate trial used the submitting Mac only as coordinator. The second
 Mac ran native Codex and then Claude Opus 5.6 via AGP from its existing
 local sessions. Both unpinned jobs read a modified tracked file and a new
 untracked file and returned their exact combined contents with exit 0.
-The two inputs changed between jobs. The coordinator sent a matching
-temporary build and the synthetic project. No login files were copied.
+The two inputs changed between jobs. The test harness staged a matching
+temporary build. The pool sent the project automatically. No login files
+were copied.
+
+### Three hc sessions
+
+An agent on a second Mac also handed `make test` to a separate account-free
+hc session on that same Mac. Another trial used three isolated sessions
+on a single Mac. Both used the permission settings above. The temporary
+helper allowed one job, with a higher load threshold for the light test.
+
+| Computers | Agent host | Check outcome |
+| --- | --- | --- |
+| Two Macs | Native Codex | Helper executed once, result returned and pulled |
+| Two Macs | Claude via AGP | No capacity, check never started |
+| One Mac | Codex via AGP | Helper executed once, result returned and pulled |
+| One Mac | Native Claude | Helper executed once, result returned and pulled |
+
+In each successful case, the activity record identified the helper's core.
+Its receipt matched the current tracked edit and untracked file. The
+agent saw that value and the coordinator recovered it on the job branch.
+Check available capacity from the agent host as well as the coordinator.
+The stricter limit applies when the two have different settings.
 
 The interactive trial below is still open. In particular, a remote agent
 handing off to a third computer, an interactive failure and retry, delivery
