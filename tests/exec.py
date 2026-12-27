@@ -19,6 +19,9 @@ SCRIPT = Path(__file__).resolve()
 
 
 def rpc(method, args):
+    if method == "doc.get" and args["name"] == pool.CAP and (pool.root / "stall-local-recheck").exists():
+        sys.stdin.read()
+        sys.exit(0)
     if method == "terminal.list" and (pool.root / "stall-after-denial").exists():
         (pool.root / "stall-after-denial").unlink()
         sys.stdin.read()
@@ -124,6 +127,7 @@ def rpc(method, args):
             and not any(r["kind"] == "job" for r in args["value"]["reservations"].values())):
         # The local supervisor released the slot but the reply was lost.
         (pool.root / "stall-local-release").unlink()
+        (pool.root / "stall-local-recheck").touch()
         sys.stdin.read()
         sys.exit(0)
     if method == "terminal.wait" and args["terminal"].startswith("workhorse/") and result["reason"] == "exit":
@@ -796,8 +800,11 @@ def local_cleanup(host):
     stalled = pool.root / "stall-local-release"
     stalled.touch()
     before = time.monotonic()
-    out, err = finish(start(host, "no-such-pool-program", timeout=2100), 127)
-    assert time.monotonic() - before < 2.1 and not out and b"never ran" in err, err
+    out, err = finish(start(host, "no-such-pool-program", timeout=5000), 127)
+    elapsed = time.monotonic() - before
+    # One 1.6 second cleanup window for both processes, never two.
+    assert elapsed < 2.9 and not out and b"never ran" in err, (elapsed, err)
+    (pool.root / "stall-local-recheck").unlink()
     assert not stalled.exists() and not checks()
     assert entries(host)[-1]["state"] == "never_started" and entries(host)[-1]["reason"] == "missing_tool"
     idle(host)
