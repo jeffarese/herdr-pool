@@ -146,8 +146,7 @@ trap '"$trial/bin/hc" server stop >/dev/null' EXIT
    or `hc run --bg --name trial -- claude` and `hc attach trial`. Exit the
    agent and the fresh shell to stop the core. Discard the disposable test
    directory. Keep no account output, paths, terminal captures or profiles.
-3. Once sharing is implemented, repeat the laptop journey with an unpinned
-   plain run and an ordinary project check for each agent. Independently
-   verify a different helper core with no login, the latest dirty edit,
-   separate streams, success and failure codes, parent report and collected
-   changes. A wrapper hit, manual exec or local fallback proves none of that.
+3. Use a fresh project for the [signed-in handoff trial](live-handoff.md)
+   with each CLI. This probe tests shell permissions on a single host.
+   The integrated trial checks the helper's own core ID and an ignored
+   receipt in its worktree, then verifies the parent reply and collected files.
