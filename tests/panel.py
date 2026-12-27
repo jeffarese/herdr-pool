@@ -73,13 +73,21 @@ def resize(fd, cols, rows):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
+def settings(fd):
+    # After raw mode, the macOS kernel sets PENDIN until the next program
+    # looks for input. It is not a setting that a program leaves behind.
+    values = termios.tcgetattr(fd)
+    values[3] &= ~getattr(termios, "PENDIN", 0)
+    return values
+
+
 class Screen:
     """Hold the slave open so termios can be compared after process exit."""
     def __init__(self, case="", cols=80, rows=24, args=(), terminal_input=True, command="panel", **env):
         self.master, self.slave = pty.openpty()
         self.gate, sender = os.pipe()
         resize(self.slave, cols, rows)
-        self.initial = termios.tcgetattr(self.slave)
+        self.initial = settings(self.slave)
         variables = dict(pool.env, LANG="en_US.UTF-8", TERM="xterm-256color", CASE=case, PANEL_GATE=str(sender))
         variables.pop("HERDR_POOL_PLAIN", None)
         variables.update(env)
@@ -140,7 +148,7 @@ class Screen:
         elapsed = time.monotonic() - started
         assert result == code, (result, self.data[-500:])
         assert elapsed < 1, elapsed
-        assert termios.tcgetattr(self.slave) == self.initial, "raw mode left enabled"
+        assert settings(self.slave) == self.initial, "raw mode left enabled"
         if interactive:
             assert ALTERNATE + HIDE in self.data and self.data.index(LEAVE) < self.data.index(SHOW)
         return elapsed
