@@ -1,6 +1,23 @@
 # Can an agent shell dispatch a check?
 
-## What we observed
+## Real hc regression check
+
+Run this optional check on a machine with herdr-core, Git, Make, and
+Python 3 on PATH. It creates two local hc sessions with separate homes,
+links them through a local pipe and runs a stand-in agent with a
+noninteractive shell command. No account or SSH connection is needed.
+
+```sh
+cargo build --locked
+python3 -I -S tests/isolated_cores.py target/debug/herdr-pool
+```
+
+The check requires the helper to see the current edits, return one receipt
+and preserve the caller's checkout during pull. It also exercises the
+32-character document name limit enforced by hc. The test stops the
+private sessions and removes the fixture on exit.
+
+## What we observed in the original sandbox
 
 On macOS arm64, Codex CLI 0.180.0, Claude Code 2.1.358 and hc 0.1.23
 answered `--version` with empty homes. Account access was unavailable.
