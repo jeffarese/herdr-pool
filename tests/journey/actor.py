@@ -68,7 +68,8 @@ def check(name, args):
     home = Path.home()
     assert here.is_relative_to(home / ".herdr-pool/trees")
     assert name in ("cargo", "pytest")
-    assert ".herdr-pool-checks-" not in os.environ["PATH"] or name == "cargo"
+    for key in ("PATH", "BASH_ENV", "ZDOTDIR", "HERDR_POOL_SHELL_DIR"):
+        assert ".herdr-pool-checks-" not in os.environ.get(key, ""), key
     assert (here / ".cache/ready").read_text().strip() == marker()
     with (home / "checks").open("a") as out:
         print(marker(), name, *args, file=out)

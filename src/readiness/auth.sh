@@ -18,8 +18,8 @@ claude_status() {
   esac
   # Use an isolated JSON parser when available. Only a top-level boolean
   # counts. In particular neither an e-mail nor the string "true" is a login.
-  if command -v python3 >/dev/null; then
-    flag=$(printf '%s' "$reply" | python3 -I -S -c '
+  if hp_find_python; then
+    flag=$(printf '%s' "$reply" | "$hp_python" -I -S -c '
 import json, sys
 data = json.load(sys.stdin)
 value = data.get("loggedIn")

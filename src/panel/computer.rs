@@ -21,6 +21,7 @@ pub(super) struct Computer<'a> {
     pub capacity: Option<&'a Capacity>,
     pub load: Option<&'a Load>,
     pub agents: BTreeMap<&'a str, AgentState>,
+    pub python: Option<bool>,
     pub helpers: Vec<&'a str>,
     pub work: Vec<Group<'a>>,
     pub checking: bool,
@@ -89,6 +90,7 @@ impl Panel {
                     info,
                     capacity,
                     load,
+                    python: report.and_then(|r| r.tools.get("python3").copied()),
                     agents,
                     helpers,
                     work,
@@ -186,6 +188,9 @@ impl Computer<'_> {
         }
         if self.agents.values().any(|s| *s == AgentState::Missing) {
             return (Warn, "Agent missing");
+        }
+        if self.python == Some(false) {
+            return (Warn, "Needs Python 3");
         }
         if self
             .agents

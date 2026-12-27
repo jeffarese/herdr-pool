@@ -28,7 +28,11 @@ def rpc(method, args):
     if os.environ.get("HC_TERMINAL_ID", "").startswith("t") and source == "studio":
         with pool.state() as s:
             s["requests"] = s.get("requests", 0) + 1
-        assert PREFIX not in os.environ["PATH"]
+        for key in ("PATH", "ZDOTDIR", "BASH_ENV", "HERDR_POOL_SHELL_DIR"):
+            assert PREFIX not in os.environ.get(key, ""), key
+    if method == "machine.exec" and args.get("on") == "studio" and "__wrappers" in args["argv"][2]:
+        if (pool.root / "studio/existing.env").exists():
+            args["argv"][2] = 'export BASH_ENV="$HOME/existing.env" ZDOTDIR="$HOME/dots"\n' + args["argv"][2]
     if method == "machine.exec" and args.get("on") in ("workhorse", "mini"):
         script = args["argv"][2]
         if "__HERDR_POOL_PATH__" in script and "hp_login=" not in script:
@@ -58,7 +62,12 @@ def tool():
                   override=os.environ.get("RUSTFLAGS"), marker=os.environ.get("PRIVATE_INPUT") == pool.MARKER)
     with (home / "starts").open("a") as out:
         print(json.dumps(record), file=out)
-    assert PREFIX not in record["path"]
+    for key in ("PATH", "ZDOTDIR", "BASH_ENV", "HERDR_POOL_SHELL_DIR"):
+        assert PREFIX not in os.environ.get(key, ""), key
+    if home.name == "mini":
+        for key in ("BASH_ENV", "ZDOTDIR", "NODE_DISABLE_COMPILE_CACHE", "npm_config_cache", "YARN_CACHE_FOLDER",
+                    "RUSTFLAGS", "NODE_OPTIONS"):
+            assert key not in os.environ, key
     if (home / "hold").exists():
         subprocess.run([home / "gate", (home / "hold").read_text()], check=True)
     if argv == ["npm", "run", "build"]:
@@ -97,7 +106,8 @@ printf 'Allow this check? [y/N] ' >&2
 read -r answer && test "$answer" = y || exit 83
 exec /bin/bash "$STARTUP" "$CHECK" </dev/null''')
     boot = pool.repo / "bootstrap.sh"
-    boot.write_text('case "$PATH" in *' + PREFIX + '*) exit 95;; esac\n' + boot.read_text())
+    boot.write_text('case "$PATH:${BASH_ENV-}:${ZDOTDIR-}:${HERDR_POOL_SHELL_DIR-}" in *'
+                    + PREFIX + '*) exit 95;; esac\n' + boot.read_text())
     pool.cfg.write_text(pool.cfg.read_text().replace("trust=false", "trust=true"))
     # Pre-existing, isolated login settings. A shell may put tools ahead of
     # the inherited PATH. No product code reads or rewrites this profile.
@@ -142,17 +152,18 @@ def launch(host, *argv, parent=False, watch=False, source="studio"):
     return host.params["argv"]
 
 
-def start(host, command, *, login=False, agent=False, cwd=None, stdin=subprocess.DEVNULL, **extra):
+def start(host, command, *, login=False, interactive=False, shell="/bin/bash", agent=False, cwd=None,
+          stdin=subprocess.DEVNULL, **extra):
     source = host.job["machine"]
     home = pool.root / source
     env = dict(pool.env, CORE=source, HOME=str(home), HC_TERMINAL_ID=host.job["address"].split("/")[-1],
                HERDR_POOL_CONFIG=str(home / "config.toml"), HERDR_POOL_STATE=str(home / "cache"))
     env.update(host.params["env"])
-    env.update(STARTUP="-lc" if login else "-c", CHECK=command)
+    env.update(STARTUP="-" + ("i" if interactive else "") + ("l" if login else "") + "c", CHECK=command)
     if login and sys.platform != "darwin":
         env["SESSION_PATH"] = env["PATH"]
     env.update(extra)
-    args = host.params["argv"] if agent else ["/bin/bash", env["STARTUP"], command]
+    args = host.params["argv"] if agent else [shell, env["STARTUP"], command]
     proc = subprocess.Popen(args, cwd=cwd or host.agent, env=env, stdin=subprocess.PIPE if agent else stdin,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     pool.processes.append(proc)
@@ -194,9 +205,9 @@ def ordinary(host):
     # shell proves every name after login startup, not just a unique probe.
     assert launch(host, "codex") == ["codex", "--no-daemon"]
     before = counts()
-    command = 'for n in ' + ' '.join(TOOLS) + '; do command -v "$n"; done; make test'
+    command = 'for n in ' + ' '.join(TOOLS) + '; do command -v "$n"; done; make --version'
     out, err = checks.finish(start(host, command, login=True, agent=True), data=b"y\n")
-    expected = [str((pool.root / "studio/login" if n == "make" else host.commands) / n) for n in TOOLS]
+    expected = [str(host.commands / n) for n in TOOLS]
     assert out.decode().splitlines() == expected + ["installed-make"], out
     assert (pool.root / "studio/precedence").read_text() == "local\n"
     assert err == PROMPT and counts() == before
@@ -222,6 +233,225 @@ def ordinary(host):
         assert len(checks.checks()) == 2 and checks.entries(host)[-1]["execution_id"] == "mini-id"
         assert (pool.root / "studio/precedence").read_text() == "local\n"
         print("installed Make verified the helper HOME and the latest agent edit")
+    checks.idle(host)
+
+
+def shells(host):
+    home = pool.root / "studio"
+    folder = home / ".cargo/bin"
+    folder.mkdir(parents=True)
+    script(folder / "tool-manager", r'''set -eu
+test "${0##*/}" = cargo
+test "$BASH_ENV" = "$HOME/existing.env"
+test "$ZDOTDIR" = "$HOME/dots"
+test -z "${HERDR_POOL_SHELL_DIR-}"
+case "$PATH" in *.herdr-pool-checks-*) exit 85;; esac
+echo "$0" >> "$HOME/selected"
+printf 'native cargo %s\n' "$*"''')
+    (folder / "cargo").symlink_to("tool-manager")
+    dots = home / "dots"
+    dots.mkdir()
+    initial = "" if sys.platform == "darwin" else 'export PATH="$SESSION_PATH"\n'
+    prepend = 'export PATH="$HOME/.cargo/bin:$PATH"\n'
+    existing = home / "existing.env"
+    profiles = {
+        host.profile: initial + 'echo profile >> "$HOME/startup"\n' + prepend,
+        existing: 'echo env >> "$HOME/startup"\n' + 'if ! shopt -q login_shell; then\n' + prepend + 'fi\n',
+    }
+    for name in ("zshenv", "zprofile", "zshrc", "zlogin"):
+        text = '[[ $ZDOTDIR = "$HOME/dots" ]] || exit 87\necho ' + name + ' >> "$HOME/startup"\n'
+        if name == "zshenv":
+            text += 'if [[ ! -o login ]]; then\n' + prepend + 'fi\n'
+        elif name == "zprofile":
+            text += initial + prepend
+        elif name == "zshrc":
+            text += prepend
+        profiles[dots / ("." + name)] = text
+    for path, text in profiles.items():
+        path.write_text(text)
+    launch(host, "codex")
+    startup, selected = home / "startup", home / "selected"
+    blocked = home / "no-exec"
+    blocked.touch(mode=0o600)
+    original = dict(BASH_ENV=str(existing), ZDOTDIR=str(dots), PATH=host.path.split(":", 1)[1])
+    command = "cargo test --locked"
+    bash = "/bin/bash"
+    zsh = shutil.which("zsh", path=pool.TOOLS)
+    for shell in filter(None, (bash, zsh)):
+        for login in (False, True):
+            options = dict(shell=shell, login=login)
+            expected = (["profile", "env"] if login else ["env"]) if shell == bash else (
+                ["zshenv", "zprofile", "zlogin"] if login else ["zshenv"])
+            startup.write_text("")
+            before = counts()
+            reference = checks.finish(start(host, command, **options, **original, SESSION_PATH=original["PATH"]))
+            assert reference == (b"native cargo test --locked\n", b"")
+            assert startup.read_text().splitlines() == expected
+            assert selected.read_text().splitlines() == [str(folder / "cargo")]
+            selected.unlink()
+            startup.write_text("")
+            out, err = checks.finish(start(host, 'echo "$PATH"; command -v cargo; ' + command, **options))
+            path, selected_tool, content = out.splitlines()
+            assert path.split(b":").count(os.fsencode(host.commands)) == 1, path
+            assert selected_tool == os.fsencode(host.commands / "cargo") and content == b"current" and err == NOTE, (out, err)
+            assert startup.read_text().splitlines() == expected and not selected.exists()
+            assert len(starts("mini")) == before[2] + 1 and starts("mini")[-1]["argv"] == shlex.split(command)
+            before = counts()
+            startup.write_text("")
+            assert checks.finish(start(host, command, **options, HERDR_POOL_HC=str(blocked))) == reference
+            assert selected.read_text().splitlines() == [str(folder / "cargo")]
+            assert startup.read_text().splitlines() == expected and counts() == before
+            selected.unlink()
+            print("helper and native symlink verified", shell, "-lc" if login else "-c")
+    if zsh:
+        # A session snapshot can restore PATH *after* normal login startup.
+        startup.write_text("")
+        save = r"""printf 'export PATH=%q\n' "$PATH" > "$HOME/saved" """
+        checks.finish(start(host, save, shell=zsh, login=True, interactive=True, TERM="dumb"))
+        assert startup.read_text().splitlines() == ["zshenv", "zprofile", "zshrc", "zlogin"]
+        before = counts()
+        replay = '. "$HOME/saved"; eval "cargo test --locked"'
+        assert checks.finish(start(host, replay, shell=zsh, login=True)) == (b"current\n", NOTE)
+        assert len(starts("mini")) == before[2] + 1 and not selected.exists()
+        assert checks.finish(start(host, replay, shell=zsh, login=True, RUSTFLAGS="-Dwarnings")) == reference
+        assert selected.read_text().splitlines() == [str(folder / "cargo")]
+        selected.unlink()
+    else:
+        print("zsh unavailable. Skipped zsh and saved interactive PATH checks")
+    with pool.state() as s:
+        pool.policy(s, "mini")["paused"] = True
+    result = checks.finish(start(host, command, login=True))
+    assert result == reference, (result, reference, checks.entries(host)[-1])
+    assert selected.read_text().splitlines() == [str(folder / "cargo")]
+    assert checks.entries(host)[-1]["execution_id"] == "studio-id"
+    assert all(path.read_text() == text for path, text in profiles.items())
+    assert not starts("studio")
+    checks.idle(host)
+    remove(host)
+
+
+def stub(host):
+    # Simulate the launcher taking precedence after a positive probe.
+    # Both automatic trust and the supervisor must check again.
+    checks.apple_stub()
+    launch(host, "claude")
+    assert checks.finish(start(host, "cargo test --locked")) == (b"current\n", NOTE)
+    assert {"trust", "stage"} <= set(pool.snapshot()["stub_calls"])
+    assert not any((pool.root / n / "started-stub").exists() for n in ("mini", "studio"))
+    assert not json.loads((pool.root / "studio/.claude.json").read_text())["projects"]
+    assert len(starts("studio")) == 1 and not starts("mini") and not checks.checks()
+    assert checks.entries(host)[-1]["reason"] == "missing_python"
+    checks.idle(host)
+
+
+def shadow(host):
+    home = pool.root / "studio"
+    folder = home / ".cargo/bin"
+    folder.mkdir(parents=True)
+    script(folder / "cargo", 'echo local >> "$HOME/selected"; echo installed-cargo')
+    original = 'export PATH="$HOME/.cargo/bin:$SESSION_PATH"\n'
+    (home / ".profile").write_text(original)
+    launch(host, "codex")
+    before = counts()
+    diag = "herdr-pool doctor --checks"
+    command = diag + "; cargo test --locked"
+    session = dict(SESSION_PATH=host.path)
+    out, err = checks.finish(start(host, command, shell="/bin/sh", login=True, **session))
+    assert not err and b"cargo  local. The shell finds another executable first" in out, (out, err)
+    assert out.endswith(b"installed-cargo\n") and (home / "selected").read_text() == "local\n"
+    # Aliases and functions win even when the job directory is first.
+    host.profile.write_text(original + 'cargo() { echo function; }\n')
+    assert checks.finish(start(host, "cargo test --locked", login=True, **session)) == (b"function\n", b"")
+    host.profile.write_text(original + "shopt -s expand_aliases\nalias cargo='echo alias'\n")
+    assert checks.finish(start(host, "cargo test --locked", login=True, **session)) == (b"alias test --locked\n", b"")
+    # A full replacement of PATH is deliberate. Do not insert anything.
+    host.profile.write_text('export PATH="$HOME/.cargo/bin:$PLAIN"\n')
+    out, err = checks.finish(start(host, command, login=True, PLAIN=host.path.split(":", 1)[1]))
+    assert b"cargo  local. The shell removed the job directory from PATH" in out and not err, (out, err)
+    assert (home / "selected").read_text() == "local\nlocal\n"
+    cached = shlex.quote(str(host.commands / "cargo")) + " test --locked"
+    assert checks.finish(start(host, cached, login=True, PLAIN=host.path.split(":", 1)[1])) == (b"installed-cargo\n", b"")
+    assert (home / "selected").read_text() == "local\n" * 3
+    assert counts() == before and not checks.entries(host)
+    # A user-supplied startup setting can replace the temporary hook.
+    # Honor it even if the command still finds the job link first.
+    other = home / "other.env"
+    other.write_text('echo custom >> "$HOME/startup"\n')
+    out, err = checks.finish(start(host, command, BASH_ENV=str(other)))
+    assert err == NOTE and b"cargo  local. Custom shell startup settings" in out, (out, err)
+    assert (home / "startup").read_text() == "custom\n"
+    assert counts() == (*before[:3], 1)
+    zsh = shutil.which("zsh", path=pool.TOOLS)
+    if zsh:
+        # With no prior ZDOTDIR, its absence is visible to .zshenv.
+        # If that file redirects startup, let zsh read the new profile.
+        (home / ".zshenv").write_text('[[ -z ${ZDOTDIR+x} ]] || exit 87\nexport ZDOTDIR="$HOME/dots"\n')
+        (home / "dots").mkdir()
+        (home / "dots/.zprofile").write_text(original)
+        out, err = checks.finish(start(host, command, shell=zsh, login=True, **session))
+        assert not err and b"cargo  local. The shell finds another executable first" in out, (out, err)
+        assert (home / "selected").read_text() == "local\n" * 4
+        assert counts() == (*before[:3], 1)
+    remove(host)
+
+
+def discovery(host):
+    launch(host, "codex")
+    home = pool.root / "studio"
+    folder = home / ".cargo/bin"
+    folder.mkdir(parents=True)
+    script(folder / "tool-manager", 'printf "%s %s\\n" "$0" "$*" >> "$HOME/selected"')
+    (folder / "cargo").symlink_to("tool-manager")
+    host.profile.write_text(host.profile_bytes.decode() + 'export PATH="$HOME/.cargo/bin:$PATH"\n')
+    fake = home / "disconnected"
+    command = "cargo test --locked"
+    before = counts()
+    for read in (False, True):
+        body = 'echo start >> "$HOME/transport"\n'
+        if read:
+            body += 'IFS= read -r line && echo read >> "$HOME/transport"\n'
+        script(fake, body + 'echo "connect: Operation not permitted" >&2\nexit 1')
+        out, err = checks.finish(start(host, command, login=True, HERDR_POOL_HC=str(fake)), 1)
+        assert not out and b"check never ran" in err and b"sandbox may be blocking hc" in err, err
+        assert b"normal approval" in err and b"Operation not permitted" not in err, err
+        direct = err.decode().splitlines()[-1]
+        assert ".cargo/bin/cargo" in direct and "tool-manager" not in direct and str(home) not in direct
+        assert counts() == before and not (home / "selected").exists()
+    assert (home / "transport").read_text() == "start\nstart\nread\n"
+    script(fake, 'IFS= read -r line\ncat >/dev/null')
+    out, err = checks.finish(start(host, command, login=True, HERDR_POOL_HC=str(fake),
+                                    HERDR_POOL_COMMAND_TIMEOUT_MS="900"), 1)
+    assert not out and b"deadline" in err and b"run directly" not in err, err
+    assert counts() == before and not (home / "selected").exists()
+    assert checks.finish(start(host, direct, login=True)) == (b"", b"")
+    assert (home / "selected").read_text() == str(folder / "cargo") + " test --locked\n"
+    assert counts() == before and not checks.entries(host)
+
+
+def environment(host):
+    launch(host, "codex", "Review the parser")
+    cache = dict(NODE_DISABLE_COMPILE_CACHE="1", npm_config_cache="/tmp/npm-cache", YARN_CACHE_FOLDER="/tmp/yarn")
+    for command, unrelated in (("cargo test --locked", dict(NODE_OPTIONS="--no-warnings")),
+                               ("pytest -q", dict(NODE_OPTIONS="--no-warnings", RUSTFLAGS="-Dwarnings")),
+                               ("npm run lint", dict(RUSTFLAGS="-Dwarnings"))):
+        assert checks.finish(start(host, command, **cache, **unrelated)) == (b"current\n", NOTE)
+        assert starts("mini")[-1]["argv"] == shlex.split(command)
+    before = counts()
+    assert before[1:] == (3, 3, 0), before
+    for command, override in (("cargo test --locked", dict(RUSTFLAGS="-Dwarnings")),
+                              ("npm run lint", dict(NODE_OPTIONS="--no-warnings"))):
+        assert checks.finish(start(host, command, **cache, **override)) == (b"current\n", NOTE)
+        assert starts("studio")[-1]["argv"] == shlex.split(command)
+    assert counts() == (*before[:3], 2)
+    view = pool.cli("status", "--json")
+    assert "-Dwarnings" not in view and "--no-warnings" not in view
+    task, = json.loads(view)["tasks"]
+    local = [r for r in task["activity"] if r["kind"] == "fallback"]
+    assert len(local) == 2, local
+    for row in local:
+        assert row["reason"] == "environment" and row["execution_id"] == "studio-id"
+        assert row["outcome"] == {"exit": 0}
+    assert "local environment override" in pool.cli("panel", "--once")
     checks.idle(host)
 
 
@@ -346,7 +576,7 @@ def faults(host):
     with pool.state() as s:
         s["fault"] = "hidden"
     out, err = checks.finish(start(host, command), 1)
-    assert not out and b"outcome unknown" in err and b"sandbox" not in err, err
+    assert not out and b"outcome unknown" in err and b"sandbox" not in err and b"run directly" not in err, err
     assert checks.entries(host)[-1]["reason"] == "lost_reply"
     address, proc = list(host.installs.items())[-1]
     assert proc.wait(timeout=4) == 0
@@ -471,6 +701,21 @@ def lifecycle(host):
         s.pop("watch")
     host.allow[2].set()
     assert prepare.joined(host, host.labels)["outcome"] == "success"
+    assert not host.commands.exists() and neighbor.is_dir()
+    pool.cli("gc", tree=True)
+    # An early preparation veto must not skip the job lifetime cleanup.
+    host.arrived[2].clear()
+    host.allow[2].clear()
+    with pool.state() as s:
+        s["missing"] = "python3"
+    launch(host, "codex", watch=True)
+    assert (host.commands / ".bash_env").is_file() and (host.commands / ".zprofile").is_file()
+    with pool.state() as s:
+        s["terminals"][host.job["address"]].update(state="exited", exit_code=0)
+        s.pop("watch")
+        s.pop("missing")
+    host.allow[2].set()
+    assert prepare.joined(host, host.labels)["reason"] == "missing_python"
     assert not host.commands.exists() and neighbor.is_dir()
     pool.cli("gc", tree=True)
     launch(host, "codex")

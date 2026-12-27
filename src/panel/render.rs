@@ -105,7 +105,8 @@ fn table(p: &Panel, rows: &[Computer<'_>], width: usize, height: usize) -> (Vec<
     let prefix = if count < rows.len() { format!("{}-{} of {}", first + 1, first + count, rows.len()) } else { String::new() };
     let meter = if width >= 112 { 7 } else { 0 };
     let extra = if meter > 0 { meter + 1 } else { 0 };
-    let name_width = width.saturating_sub(64).clamp(10, if wide { 17 } else { 20 });
+    // At 120 columns leave room for both the job and its helper role.
+    let name_width = width.saturating_sub(64).clamp(10, if wide { 16 } else { 20 });
     let mut lines = Vec::new();
     if compact {
         lines.push(sides(&ui::dim("COMPUTERS"), &ui::dim(prefix), width));
@@ -283,6 +284,10 @@ fn resources(row: &Computer<'_>, width: usize, expanded: bool) -> Vec<String> {
         return lines;
     }
     let limits = row.info.limits;
+    if row.python == Some(false) {
+        wrap(&mut lines, &ui::warn("Install Python 3 for agent checks."), width, 0);
+        wrap(&mut lines, "Run herdr-pool doctor --refresh", width, 0);
+    }
     if expanded {
         lines.push(String::new());
         lines.push(ui::accent("Capacity"));
@@ -632,7 +637,7 @@ pub(super) fn snapshot(p: &Panel, json: bool) -> Result<()> {
                 let extra = json!({
                     "name":r.name, "state":r.status().1, "reachable":r.machine.reachable(),
                     "agents":r.capacity.map(|c|c.agents.live), "jobs":r.capacity.map(|c|c.jobs.live),
-                    "readiness":r.agents, "helpers":r.helpers, "load":r.load.map(|l|l.load1),
+                    "readiness":r.agents, "helpers":r.helpers, "python3":r.python, "load":r.load.map(|l|l.load1),
                     "cpus":r.load.map(|l|l.ncpu),"mem_free":r.load.map(|l|l.mem_free),"mem_gb":r.load.map(|l|l.mem_gb)
                 });
                 if let (Some(row), serde_json::Value::Object(fields)) = (item.as_object_mut(), extra) {

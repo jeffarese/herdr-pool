@@ -19,8 +19,8 @@ laptop and once on a separate host. All four cases produced separate streams
 and exits 2 and 0, with matching receipts only on the helper. The generated
 result reached the agent and the collected branch. The laptop worktree
 stayed clean. The [three-core test](three-core-test.md) separately covers
-the simulated parent reply and a login profile where an installed tool
-took precedence and ran locally.
+the simulated parent reply, automatic routing after a login profile adds
+Cargo to PATH and use of the profile-selected tool for a native run.
 
 ## Before a live trial
 
@@ -86,8 +86,11 @@ laptop terminal. Answer trust and command prompts normally. Check that
 preparation finished on the helper in `herdr-pool status`.
 
 In the agent's usual shell, observe the shell type, login mode and any
-explicit tool timeout. Check `command -v make` and record only whether the
-job wrapper or another command won. Leave PATH as the shell set it.
+explicit tool timeout. Check `herdr-pool doctor --checks` and
+`command -v make`. Record only whether the job wrapper or another command
+won. For `NODE_DISABLE_COMPILE_CACHE`, `npm_config_cache` and
+`YARN_CACHE_FOLDER`, note only set or unset. Leave PATH and the environment
+as the shell set them. Never collect variable values.
 
 ## Check the failure and the fix
 

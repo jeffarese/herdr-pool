@@ -1,7 +1,7 @@
 //! Only the supervisor is a terminal. The PTY never handles command
 //! bytes. Idempotent range reads fit in a single bounded machine.exec.
 use super::tree::Tree;
-use crate::activity::Outcome;
+use crate::activity::{Outcome, Reason};
 use crate::error::Result;
 use crate::hc::{Env, Hc};
 use crate::pool::Machine;
@@ -9,7 +9,9 @@ use serde::Deserialize;
 use std::io::{self, Write};
 
 const SUPERVISOR: &str = include_str!("supervise.py");
-const START: &str = r#"exec /usr/bin/env -i HOME="$HOME" PATH="$PATH" python3 -I -S -c "$@""#;
+const START: &str = concat!(include_str!("../readiness/python.sh"), r#"
+hp_find_python || exit 127
+exec /usr/bin/env -i HOME="$HOME" PATH="$PATH" "$hp_python" -I -S -c "$@""#);
 const BLOCK: usize = 512 * 1024;
 
 fn argv(m: &Machine, op: &str, action: &str) -> Vec<String> {
@@ -39,10 +41,18 @@ impl Tree<'_> {
         args
     }
 
-    pub(super) fn stage(&self, hc: &mut Hc, relative: &str, program: &str) -> Result<()> {
+    pub(super) fn stage(&self, hc: &mut Hc, relative: &str, program: &str) -> std::result::Result<(), Reason> {
         let args = self.program("stage", relative, &[program.into()]);
-        if request(hc, self.m, &args, &self.env)? != b"ready\n" {
-            fail!("cannot stage check");
+        let reply = hc.exec(self.m.on.as_deref(), &args, None, &self.env, None, 3.0).map_err(|_| {
+            if hc.disconnected() { Reason::LostReply } else { Reason::MissingTool }
+        })?;
+        // The helper's PATH may have changed since the readiness probe.
+        // The guarded launcher exits 127 before Python receives any code.
+        if reply.code == Some(127) {
+            return Err(Reason::MissingPython);
+        }
+        if !reply.ok() || reply.truncated || !reply.stderr.is_empty() || reply.stdout != b"ready\n" {
+            return Err(Reason::MissingTool);
         }
         Ok(())
     }

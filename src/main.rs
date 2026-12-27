@@ -156,6 +156,7 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
     match cmd {
         "__wrappers" => wrappers::command(rest),
         "__prepare" => prepare::command(rest),
+        "__local" => exec::supervise_local(rest),
         "__activity" => activity::command(rest),
         "__sharing-check" => sharing::check_here(rest),
         "init" => onboard::init(rest),

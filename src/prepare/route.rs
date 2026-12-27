@@ -48,7 +48,7 @@ impl Plan {
         }
         let files = sync::root_files(repo, sha).map_err(|_| Reason::MissingInput)?;
         let setup = sync::setup_plan(&files, settings.setup.clone(), settings.setup_when.clone());
-        let mut tools = BTreeSet::from(["git".into()]);
+        let mut tools = BTreeSet::from(["git".into(), "python3".into()]);
         if let Some((cmd, _)) = &setup {
             tools.insert("sh".into());
             // Only a simple executable name is meaningful on PATH. The
@@ -79,6 +79,9 @@ impl Plan {
     pub(super) fn compatible(&self, host: &Report, dest: &Report) -> Result<(), Reason> {
         if host.os == Os::Unknown || host.arch == Arch::Unknown || host.os != dest.os || host.arch != dest.arch {
             return Err(Reason::Incompatible);
+        }
+        if dest.tools.get("python3") != Some(&true) {
+            return Err(Reason::MissingPython);
         }
         if !self.tools.iter().all(|tool| dest.tools.get(tool) == Some(&true)) {
             return Err(Reason::MissingTool);

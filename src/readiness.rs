@@ -23,6 +23,9 @@ const TTL: Duration = Duration::from_secs(5);
 const MAX_WORKERS: usize = 8;
 const HOST: &str = include_str!("readiness/host.sh");
 const AUTH: &str = include_str!("readiness/auth.sh");
+const PYTHON: &str = include_str!("readiness/python.sh");
+const RUNTIME: &str = include_str!("readiness/runtime.sh");
+pub const PYTHON_HINT: &str = "Install Python 3 on the login PATH for agent checks. Run herdr-pool doctor --refresh.";
 
 pub fn deadline() -> Deadline {
     Deadline::new(Instant::now() + BUDGET)
@@ -383,7 +386,15 @@ fn script_for(m: &Machine, path: Option<&str>, checks: &[Check]) -> (String, Env
             // part of the probe reply. Match pool::env_for on a cold machine.
             script.push_str(&format!("hp_login=$(\n{}\n)\n", pool::LOGIN_PATH));
         }
-        if checks.iter().any(|c| matches!(c.kind, CheckKind::Login) && has_login_check(c.program)) {
+        let auth = checks.iter().any(|c| matches!(c.kind, CheckKind::Login) && has_login_check(c.program));
+        let runtime = checks.iter().any(|c| matches!(c.kind, CheckKind::Tool) && c.program == "python3");
+        if auth || runtime {
+            script.push_str(PYTHON);
+        }
+        if runtime {
+            script.push_str(RUNTIME);
+        }
+        if auth {
             script.push_str(AUTH);
         }
     }

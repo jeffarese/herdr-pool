@@ -1,69 +1,158 @@
-//! An admitted fallback runs directly inside the invoking sandbox. Do not
-//! ask hc to reopen the program with a different environment or permissions.
-use super::{describe, machine_name, reconnect, Call, Failure, Project};
+//! An admitted fallback stays in the invoking sandbox. A private supervisor
+//! owns the slot and watches the CLI's pipe even if that CLI is SIGKILLed.
+//! Neither hc nor a terminal starts the program on the user's behalf.
+use super::{describe, machine_name, never, reconnect, Call, Failure, Project};
 use crate::activity::{Entry, Kind, Outcome, Reason, State};
 use crate::capacity::Permit;
-use crate::error::Error;
+use crate::error::{Error, Result};
+use crate::hc::{Deadline, Hc};
+use crate::pool::{Machine, World};
+use crate::{signal, state};
+use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+fn release(permit: &mut Permit, host: &Machine) {
+    let mut cancel = || reconnect().and_then(|mut hc| permit.cancel(&mut hc, host));
+    let _ = cancel().or_else(|_| cancel());
+}
+
+fn outcome(status: ExitStatus) -> Outcome {
+    status.signal().map(Outcome::Signal).unwrap_or_else(|| Outcome::Exit(status.code().unwrap_or(1)))
+}
 
 impl Call<'_> {
-    pub(super) fn local(&self, mut permit: Permit, why: Reason, project: &Project) -> Result<Outcome, Failure> {
-        let cancel = |permit: &mut Permit| {
-            let mut release = || reconnect().and_then(|mut hc| permit.cancel(&mut hc, self.host));
-            let _ = release().or_else(|_| release());
-        };
+    pub(super) fn local(&self, mut permit: Permit, why: Reason, project: &Project) -> std::result::Result<Outcome, Failure> {
         if let Err(reason) = self.revalidate(project) {
-            cancel(&mut permit);
+            release(&mut permit, self.host);
             return Err(self.stopped(reason));
         }
-        if self.budget.admission.remaining().is_zero() {
-            cancel(&mut permit);
+        let left = self.budget.admission.remaining();
+        if left.is_zero() {
+            release(&mut permit, self.host);
             return Err(self.stopped(Reason::TimedOut));
         }
+        let end = state::now_ms().saturating_add(left.as_millis() as u64);
+        let launch = std::env::current_exe().and_then(|bin| {
+            // macOS may return the job's "cargo" symlink here. This
+            // process must enter the supervisor, never the tool wrapper.
+            Command::new(bin.canonicalize()?)
+                .arg0("herdr-pool")
+                .args(["__local", &self.job.operation_id, &self.job.parent_id])
+                .arg(serde_json::to_string(&why)?)
+                .arg(end.to_string())
+                .args(self.argv)
+                .stdin(Stdio::piped())
+                .process_group(0)
+                .spawn()
+        });
+        let Ok(mut guard) = launch else {
+            release(&mut permit, self.host);
+            return Err(self.stopped(Reason::Denied));
+        };
         self.parent.supervise();
-        let launch = Command::new(&self.argv[0]).args(&self.argv[1..]).process_group(0).spawn();
-        let mut child = match launch {
-            Ok(child) => child,
-            Err(error) => {
-                cancel(&mut permit);
-                let missing = error.kind() == std::io::ErrorKind::NotFound;
-                let reason = if missing { Reason::MissingTool } else { Reason::Denied };
-                let _ = self.entry(State::NeverStarted).because(reason).record();
-                return Err(Error {
-                    code: if missing { 127 } else { 126 },
-                    msg: format!("check never ran on {}. {}", machine_name(self.host), reason.label()),
+        let status = loop {
+            match guard.try_wait() {
+                Ok(Some(status)) => break status,
+                Err(_) => return Err(self.unknown(self.host)),
+                Ok(None) => {}
+            }
+            if let Err(why) = self.parent.check().and_then(|_| self.parent.wait(0.10)) {
+                let code = match why {
+                    Reason::ParentExited => 1,
+                    Reason::Disconnected => 2,
+                    _ => 0,
+                };
+                if let Some(mut pipe) = guard.stdin.take() {
+                    let _ = pipe.write_all(&[code]);
                 }
-                .into());
+                break guard.wait().map_err(|_| self.unknown(self.host))?;
             }
         };
-        let activity = |state| Entry::new(&self.job, Kind::Fallback, state).on(&self.job.host_id);
-        let _ = activity(State::Running).because(why).record();
-        let (outcome, reason) = loop {
-            let stop = match child.try_wait() {
-                Ok(Some(status)) => {
-                    let result = status
-                        .signal()
-                        .map(Outcome::Signal)
-                        .unwrap_or_else(|| Outcome::Exit(status.code().unwrap_or(1)));
-                    break (result, why);
-                }
-                Ok(None) => self.parent.check().and_then(|_| self.parent.wait(0.15)),
-                Err(_) => Err(Reason::Disconnected),
-            };
-            if let Err(reason) = stop {
-                // SAFETY: this child is our process group leader. Keep it
-                // unreaped until after the group signal so its ID cannot be reused.
-                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-                if child.wait().is_err() {
-                    return Err(self.unknown(self.host));
-                }
-                break (Outcome::Cancelled, reason);
-            }
-        };
-        cancel(&mut permit);
-        let _ = activity(State::Finished).because(reason).outcome(outcome).record();
-        describe(self.host, outcome);
-        Ok(outcome)
+        if !status.success() {
+            // Cover failure before handoff. The exact owner comparison
+            // prevents a stale token from freeing the supervisor's slot.
+            release(&mut permit, self.host);
+        }
+        Ok(outcome(status))
     }
+}
+
+/// A byte is an explicit cancellation. EOF includes an uncatchable signal
+/// on the caller. The check itself receives only /dev/null as before.
+fn cancelled(timeout_ms: i32) -> Option<Reason> {
+    let mut fd = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
+    // SAFETY: fd is a single live descriptor entry for this call.
+    let ready = unsafe { libc::poll(&mut fd, 1, timeout_ms) };
+    if signal::stopped() || ready < 0 {
+        return Some(Reason::Cancelled);
+    }
+    if ready == 0 {
+        return None;
+    }
+    let mut byte = [0];
+    let _ = std::io::stdin().read_exact(&mut byte);
+    Some(match byte[0] {
+        1 => Reason::ParentExited,
+        2 => Reason::Disconnected,
+        _ => Reason::Cancelled,
+    })
+}
+
+pub(crate) fn supervise_local(args: &[String]) -> Result<i32> {
+    let [op, parent, reason, end, program, rest @ ..] = args else { fail!("invalid local check") };
+    let why: Reason = serde_json::from_str(reason).map_err(|_| never(Reason::Denied))?;
+    let end: u64 = end.parse().map_err(|_| never(Reason::Denied))?;
+    let left = Duration::from_millis(end.saturating_sub(state::now_ms()).min(super::MAX_ADMISSION_MS));
+    let limit = Deadline::new(Instant::now() + left);
+    signal::install();
+    // SAFETY: getppid has no arguments or preconditions.
+    let caller = unsafe { libc::getppid() } as u32;
+    let mut hc = Hc::connect_until(&limit).map_err(|_| never(Reason::Disconnected))?;
+    let world = World::discover(&mut hc, &Default::default()).map_err(|_| never(Reason::Disconnected))?;
+    let host = &world.machines[0];
+    let mut permit = Permit::supervise_local(&mut hc, host, op, parent, caller).map_err(|_| never(Reason::Denied))?;
+    let stopped = |reason| {
+        let _ = Entry::for_ids(parent, op, &host.id, Kind::Check, State::NeverStarted).because(reason).record();
+        never(reason)
+    };
+    if let Some(reason) = cancelled(0).or_else(|| limit.remaining().is_zero().then_some(Reason::TimedOut)) {
+        release(&mut permit, host);
+        return Err(stopped(reason));
+    }
+    let launch = Command::new(program).args(rest).stdin(Stdio::null()).process_group(0).spawn();
+    let mut child = launch.map_err(|error| {
+        release(&mut permit, host);
+        let missing = error.kind() == std::io::ErrorKind::NotFound;
+        let reason = if missing { Reason::MissingTool } else { Reason::Denied };
+        let _ = stopped(reason);
+        Error {
+            code: if missing { 127 } else { 126 },
+            msg: format!("check never ran on {}. {}", machine_name(host), reason.label()),
+        }
+    })?;
+    let activity = |state| Entry::for_ids(parent, op, &host.id, Kind::Fallback, state).on(&host.id);
+    hc.supervise();
+    let _ = activity(State::Running).because(why).record_with(&mut hc);
+    let (result, reason) = loop {
+        let reason = match child.try_wait() {
+            Ok(Some(status)) => break (outcome(status), why),
+            Ok(None) => cancelled(60),
+            Err(_) => Some(Reason::Disconnected),
+        };
+        if let Some(reason) = reason {
+            // SAFETY: the unreaped child leads this private process group.
+            // Its ID cannot be recycled before we have waited for it.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            child.wait()?;
+            break (Outcome::Cancelled, reason);
+        }
+    };
+    release(&mut permit, host);
+    let done = activity(State::Finished).because(reason).outcome(result);
+    let _ = done.record_with(&mut hc).or_else(|_| done.record());
+    drop(hc); // Reap the transport before possibly re-raising a child signal.
+    describe(host, result);
+    Ok(super::exit_code(result))
 }

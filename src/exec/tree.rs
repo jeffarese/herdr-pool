@@ -143,13 +143,7 @@ impl<'a> Tree<'a> {
             }
         }
         self.staged = true;
-        self.stage(hc, &project.relative, &call.argv[0]).map_err(|_| {
-            if hc.disconnected() {
-                Reason::LostReply
-            } else {
-                Reason::MissingTool
-            }
-        })?;
+        self.stage(hc, &project.relative, &call.argv[0])?;
         if !snap.outputs.is_empty() {
             self.outputs = self.before(hc, &snap.outputs).map_err(|_| failure)?;
             sync::update(hc, m, self.key, self.slot, &self.name, |l| {

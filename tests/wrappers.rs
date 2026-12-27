@@ -21,6 +21,31 @@ fn login_precedence_prompt_and_no_task() {
 }
 
 #[test]
+fn shell_profiles_saved_path_and_native_symlink() {
+    exercise(0, "shells");
+}
+
+#[test]
+fn changed_path_cannot_launch_apple_python_during_trust_or_staging() {
+    exercise(1, "stub");
+}
+
+#[test]
+fn aliases_functions_and_intentional_path_replacements_win() {
+    exercise(1, "shadow");
+}
+
+#[test]
+fn indistinguishable_hc_failures_do_not_start_or_repeat_checks() {
+    exercise(0, "discovery");
+}
+
+#[test]
+fn cache_settings_and_unrelated_overrides_do_not_veto_checks() {
+    exercise(1, "environment");
+}
+
+#[test]
 fn environment_cwd_permissions_and_input_stay_native() {
     exercise(1, "native");
 }

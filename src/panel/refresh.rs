@@ -124,6 +124,9 @@ fn read(cfg: &Config, world: &World, m: &Machine, limit: &Deadline, force: bool)
     if let Some(cap) = &reading.capacity {
         let programs = &cfg.defaults.agents;
         if let Some(policy) = &cap.policy {
+            if policy.lend_compute {
+                request.tools.insert("python3".into());
+            }
             for name in policy.agents.iter().filter(|n| activity::safe_name(n)) {
                 let program = programs.iter().find(|p| readiness::basename(p) == name);
                 request.agents.insert(program.unwrap_or(name).clone());

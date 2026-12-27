@@ -95,7 +95,13 @@ def rpc(method, p):
     name = p.get("on", "local")
     home = root / name
     env = {"HOME": str(home), "PATH": TOOLS, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
-    assert set(p.get("env", {})) <= {"PATH"}
+    allowed = {"PATH"}
+    if method == "terminal.run" and p["labels"].get(KIND) == "agent":
+        allowed.update(("BASH_ENV", "ZDOTDIR"))
+        for key in ("BASH_ENV", "ZDOTDIR"):
+            if key in p["env"]:
+                assert ".herdr-pool-checks-" + p["labels"][OP] in p["env"][key]
+    assert set(p.get("env", {})) <= allowed
     env.update(p.get("env", {}))
     if method == "server.status":
         return {"core": {"id": "local-id", "name": "laptop"}, "version": "0.1.23"}
@@ -541,19 +547,27 @@ def races():
     began = time.monotonic()
     assert "timed out" in cli(*run, "--wait-slot=0.5", "true", expected=1, case="stalled")
     assert time.monotonic() - began < 1
+    cli("run", "--on", "studio", "--name", "busy", "true")
+    began = time.monotonic()
+    full = cli("run", "--wait-slot=1", "--name", "lint", "cargo", "clippy", expected=1)
+    assert 0.9 < time.monotonic() - began < 1.5
+    assert "timed out" in full and all(name + "  job limit" in full for name in ("studio", "mini")), full
+    assert "connection" not in full and "herdr-pool ls" in full and len(snapshot()["runs"]) == 2, full
+    cli("rm", "busy")
     cli("rm", "build")
+    before_lane = len(snapshot()["runs"])
     owner = start(*lane, tree=True, checkpoint="watching")
     between = checkpoint("watching")
     # The first terminal already exited. The same lane still owns the slot.
     assert "limit" in cli(*run, "true", expected=1)
     assert "limit" in cli(*lane, tree=True, expected=1)
-    assert len(snapshot()["runs"]) == 2
+    assert len(snapshot()["runs"]) == before_lane + 1
     waiter = start(*run, "--wait-slot=5", "--name", "next", "true", checkpoint="selecting")
     release(checkpoint("selecting"))
     release(between)
     finish(owner)
     assert "on mini" in finish(waiter)[0]
-    assert len(snapshot()["runs"]) == 4 and len(reservations(snapshot(), "mini")) == 1
+    assert len(snapshot()["runs"]) == before_lane + 3 and len(reservations(snapshot(), "mini")) == 1
     reset()
     with state() as s:
         s["logins"]["studio"] = "signed_out"
