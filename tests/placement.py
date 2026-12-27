@@ -101,7 +101,7 @@ def rpc(method, p):
         for key in ("BASH_ENV", "ZDOTDIR"):
             if key in p["env"]:
                 assert ".herdr-pool-checks-" + p["labels"][OP] in p["env"][key]
-    if method == "terminal.run" and p["env"].get("HERDR_POOL_ANDROID_AVD") == "Pixel_35":
+    if method == "terminal.run" and p.get("env", {}).get("HERDR_POOL_ANDROID_AVD") == "Pixel_35":
         allowed.update(("ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "HERDR_POOL_TOOLCHAIN", "HERDR_POOL_ANDROID_AVD"))
     assert set(p.get("env", {})) <= allowed
     env.update(p.get("env", {}))
