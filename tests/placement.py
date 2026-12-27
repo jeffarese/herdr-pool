@@ -103,6 +103,8 @@ def rpc(method, p):
                 assert ".herdr-pool-checks-" + p["labels"][OP] in p["env"][key]
     if method == "terminal.run" and p.get("env", {}).get("HERDR_POOL_ANDROID_AVD") == "Pixel_35":
         allowed.update(("ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "HERDR_POOL_TOOLCHAIN", "HERDR_POOL_ANDROID_AVD"))
+    if method == "terminal.run" and p["labels"].get(KIND) == "shard":
+        allowed.add("HERDR_POOL_ARTIFACTS")
     assert set(p.get("env", {})) <= allowed
     env.update(p.get("env", {}))
     if method == "server.status":
@@ -488,6 +490,36 @@ def sharing():
     assert not reservations(snapshot(), "mini")
 
 
+def artifacts():
+    reset()
+    flags = ["test", "--on", "mini", "--json"]
+    for bad in ("../src.txt", ".env", "private.key", "dir/run", "config*", "", "token.txt"):
+        assert "artifact" in cli(*flags, "--artifact", bad, "true", tree=True, expected=2)
+    assert not snapshot()["runs"]
+    dest = root / "logs"
+    args = [*flags, "--artifact", "frame.png", "--artifacts-dir", str(dest)]
+    line = r'''printf '\000{shard}\377' > "$HERDR_POOL_ARTIFACTS/frame.png"; test {shard} = 1'''
+    out, _ = finish(start(*args, "--shards", "2", line, tree=True), 1)
+    summary = json.loads(out)
+    assert not summary["passed"] and summary["artifacts_dir"] == str(dest)
+    assert [s["passed"] for s in summary["shards"]] == [True,False], summary
+    assert (dest/"1/frame.png").read_bytes() == b"\x001\xff"
+    assert (dest/"2/frame.png").read_bytes() == b"\x002\xff"
+    assert "writable directory" in cli(*args, "true", tree=True, expected=1)
+    assert len(snapshot()["runs"]) == 2
+    for i, line in enumerate(('ln -s "$PWD/src.txt"', 'ln "$PWD/src.txt"', 'mkfifo',
+                              'dd if=/dev/zero bs=1048576 count=5 of=', 'true')):
+        reset()
+        directory = root / ("blocked" + str(i))
+        args = [*flags, "--artifact", "shot", "--artifacts-dir", str(directory)]
+        cmd = line + ("" if line.endswith("=") else " ") + '"$HERDR_POOL_ARTIFACTS/shot"'
+        out, _ = finish(start(*args, cmd, tree=True), 1)
+        result = json.loads(out)
+        assert not result["passed"] and "artifact collection failed" in result["shards"][0]["result"]
+        assert not (directory/"1/shot").exists() and len(snapshot()["runs"]) == 1
+        assert not reservations(snapshot(), "mini")
+
+
 def providers():
     reset()
     with state() as s:
@@ -677,7 +709,7 @@ if __name__ == "__main__":
             repo, cfg, env, processes = root / "orchard", root / "config.toml", {}, []
             setup()
             try:
-                for test in (routing, sharing, lanes, races, compatibility, capabilities, providers):
+                for test in (routing, sharing, lanes, races, compatibility, capabilities, providers, artifacts):
                     if len(sys.argv) == 2 or test.__name__ in sys.argv[2:]:
                         test()
                         print("ok", test.__name__, flush=True)

@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod artifacts;
+use artifacts::{Artifacts, Folder};
+
 pub const HELP: &str = "herdr-pool test [options] [--] [command]
 
 Runs the command on a snapshot of this repository (uncommitted changes
@@ -35,6 +38,9 @@ exits 1 if any failed.
   --on M,N         only these machines
   --needs T        only machines tagged T (repeatable)
   --require F      require a verified capability for every lane
+  --artifact NAME  collect a file from $HERDR_POOL_ARTIFACTS after each shard
+                   (repeatable, max 8 files of 4 MiB each, 128 MiB per run)
+  --artifacts-dir D  new local directory (default a private temporary directory)
   --timeout S      end a shard after S seconds
   --tail N         lines shown from a failed shard (default 30)
   --clean          snapshot HEAD only
@@ -44,12 +50,14 @@ exits 1 if any failed.
 
 pub fn test(argv: &[String]) -> Result<i32> {
     let flags = ["each", "clean", "fresh", "no-setup", "json"];
-    let a = args::parse(argv, &flags, &["shards", "on", "needs", "timeout", "tail", "require"], true)?;
+    let a = args::parse(argv, &flags, &["shards", "on", "needs", "timeout", "tail", "require", "artifact", "artifacts-dir"], true)?;
     if a.flag("help") {
         println!("{HELP}");
         return Ok(0);
     }
     let requirements = crate::capabilities::Requirements::from_args(&a)?;
+    let run = run_id()?;
+    let artifacts = Artifacts::parse(&a, &run)?;
     let repo = Repo::find(&std::env::current_dir()?).ok_or("run test inside a repository: shards run on a snapshot of it")?;
     signal::install(); // from here, Ctrl-C ends what this run started instead of orphaning it
     let cfg = config::load()?;
@@ -79,10 +87,13 @@ pub fn test(argv: &[String]) -> Result<i32> {
         false => split(&command, total)?,
     };
 
+    if let Some(output) = &artifacts {
+        output.create()?;
+        if !a.flag("json") {
+            println!("Shard artifacts in {}", output.directory.display());
+        }
+    }
     let snap = repo.snapshot(a.flag("clean"))?;
-    // Keep the short test-<alphanumeric> name even when two callers
-    // start in the same millisecond.
-    let run = run_id()?;
     let mut hc = Hc::connect()?;
     repo.pin(&run, &snap.sha)?;
     let mut machines: Vec<usize> = lanes.iter().map(|slot| slot.index).collect();
@@ -154,6 +165,7 @@ pub fn test(argv: &[String]) -> Result<i32> {
     let running = AtomicUsize::new(0);
     let view = Arc::new(Mutex::new(View { shards: vec![Line::Waiting; total], setups: Vec::new() }));
     let lane = Lane {
+        artifacts: artifacts.as_ref(),
         world: &world,
         repo: &repo,
         sha: &snap.sha,
@@ -249,10 +261,12 @@ pub fn test(argv: &[String]) -> Result<i32> {
     let failed = results.iter().filter(|r| !r.passed).count() + not_run.len();
     if a.flag("json") {
         let shards: Vec<Value> = results.iter().map(Shard::json).collect();
-        println!(
-            "{}",
-            json!({"run": run, "passed": failed == 0, "total": total, "shards": shards, "not_run": not_run, "errors": errors, "base": snap.sha})
-        );
+        let mut summary = json!({"run": run, "passed": failed == 0, "total": total, "shards": shards,
+                                 "not_run": not_run, "errors": errors, "base": snap.sha});
+        if let Some(output) = &artifacts {
+            summary["artifacts_dir"] = json!(output.directory);
+        }
+        println!("{summary}");
         return Ok(if failed == 0 { 0 } else { 1 });
     }
     let took = out::span(began.elapsed().as_millis() as u64);
@@ -280,6 +294,7 @@ pub fn test(argv: &[String]) -> Result<i32> {
 }
 
 struct Lane<'a> {
+    artifacts: Option<&'a Artifacts>,
     world: &'a World,
     repo: &'a Repo,
     sha: &'a str,
@@ -493,6 +508,13 @@ impl Lane<'_> {
                 "line": line, "cwd": dir, "name": format!("{}-{shard}", self.run), "env": env, "no_notify": true,
                 "labels": {JOB: self.run, KIND: "shard", RUN: self.run, TREE: format!("{key}/{slot}"), BASE: self.sha},
             });
+            let folder = if self.artifacts.is_some() {
+                let folder = Folder::prepare(hc, m, env, &dir)?;
+                p["env"]["HERDR_POOL_ARTIFACTS"] = json!(folder.path);
+                Some(folder)
+            } else {
+                None
+            };
             if let Some(on) = &m.on {
                 p["on"] = on.as_str().into();
             }
@@ -520,13 +542,19 @@ impl Lane<'_> {
                 v.shards[shard - 1] = Line::Running(m.name.clone(), Instant::now());
             }
             let _ = sync::update(hc, m, key, slot, job, |l| l.terminal = Some(there.to_string()));
-            let shard = match self.watch(hc, place, shard, &address) {
+            let mut shard = match self.watch(hc, place, shard, &address) {
                 Ok(shard) => shard,
                 Err(e) => {
                     self.unconfirmed(shard, &m.name, &address);
                     return Err(e.context(&format!("shard {shard} on {} has no confirmed result", m.name)));
                 }
             };
+            if let (Some(output), Some(folder)) = (self.artifacts, folder) {
+                if let Err(e) = output.collect(hc, m, env, &self.repo.root, shard.shard, &folder) {
+                    shard.passed = false;
+                    shard.what.push_str(&format!(", artifact collection failed ({})", crate::transfer::diagnostic(&e.msg)));
+                }
+            }
             if let Ok(mut v) = self.view.lock() {
                 let line = Line::Done { passed: shard.passed, machine: shard.machine.clone(), ms: shard.ms, what: shard.what.clone() };
                 v.shards[shard.shard - 1] = line;

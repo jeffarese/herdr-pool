@@ -43,3 +43,8 @@ fn verified_device_placement_and_rechecks() {
 fn separate_agp_providers() {
     exercise("providers");
 }
+
+#[test]
+fn exact_shard_artifacts() {
+    exercise("artifacts");
+}
