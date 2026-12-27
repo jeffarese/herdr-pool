@@ -41,6 +41,11 @@ fn saturation_deadline_and_release() {
 }
 
 #[test]
+fn local_nonstart_cleanup_shares_the_command_deadline() {
+    exercise(0, "local_cleanup");
+}
+
+#[test]
 fn failed_final_activity_does_not_leave_a_queue() {
     exercise(0, "reporting");
 }
