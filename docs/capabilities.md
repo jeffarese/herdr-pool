@@ -104,6 +104,10 @@ accepts compatible local AVDs with working acceleration and reports
 NVIDIA free memory when `nvidia-smi` succeeds. The embedded interpreter
 is private to the pool. It does not qualify the machine for Python jobs.
 
+An AVD is idle when no emulator holds its lock files. On macOS and Linux
+the files a finished or crashed emulator leaves behind don't count. On
+Windows any lock file in the AVD folder still marks it busy.
+
 ## Device work
 
 Use the same build on all callers and enable shared compute on each worker.
