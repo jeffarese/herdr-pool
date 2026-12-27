@@ -19,6 +19,10 @@ SCRIPT = Path(__file__).resolve()
 
 
 def rpc(method, args):
+    if method == "terminal.list" and (pool.root / "stall-after-denial").exists():
+        (pool.root / "stall-after-denial").unlink()
+        sys.stdin.read()
+        sys.exit(0)
     if method == "doc.set" and args["name"].startswith(prepare.ACTIVITY) and args["value"]:
         rows = args["value"]["entries"]
         if rows and rows[-1]["kind"] == "fallback" and rows[-1]["state"] == "running":
@@ -62,6 +66,9 @@ def rpc(method, args):
             with pool.state() as s:
                 report_at = s.pop("report_at")
             time.sleep(max(0, report_at - time.monotonic()))
+            raise pool.Refused("permission_denied")
+        if fault == "deny_stalled_lookup":
+            (pool.root / "stall-after-denial").touch()
             raise pool.Refused("permission_denied")
         if fault == "deny":
             raise pool.Refused("permission_denied")
@@ -765,6 +772,14 @@ def late(host):
     assert entries(host)[-1]["state"] == "never_started" and entries(host)[-1]["reason"] == "denied", entries(host)
     assert (pool.root / "studio/starts").read_text() == "once\n" and not checks()
     assert not pool.reservations(pool.snapshot(), "mini")
+    with pool.state() as s:
+        s["fault"] = "deny_stalled_lookup"
+    before = time.monotonic()
+    out, err = finish(start(host, "sh", "-ec", command, timeout=3000), 1)
+    assert time.monotonic() - before < 3.3 and not out and b"permission denied" in err, err
+    assert entries(host)[-1]["state"] == "never_started" and entries(host)[-1]["reason"] == "denied"
+    assert (pool.root / "studio/starts").read_text() == "once\n" and not checks()
+    assert not pool.reservations(pool.snapshot(), "mini") and not (pool.root / "stall-after-denial").exists()
 
 
 def revalidation(host):
