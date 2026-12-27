@@ -103,8 +103,8 @@ shadowed command in `sh` stays local.
 
 The [scratch startup probe](handoff-probe.md) reported
 `Operation not permitted` before hc created a socket in the macOS sandbox.
-The local run therefore leaves real hc startup, direct links, PTY delivery,
-parent reporting and cleanup unverified on macOS, Linux and WSL. Linux and
-WSL CI include the real-core path. macOS CI runs the simulated case.
-Signed-in Codex and Claude sessions and their normal permission prompts
-require separate verification.
+That run could not verify the full three-core path. Linux and WSL CI
+include the real-core path. macOS CI runs the simulated case. Separate
+[signed-in trials](live-handoff.md#verification-status) verified automatic
+handoff on two Macs with Codex and Claude. The three-core interactive
+case and delivery to a parent still need live verification.
