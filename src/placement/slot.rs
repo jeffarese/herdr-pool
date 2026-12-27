@@ -16,7 +16,6 @@ pub struct Slot {
     /// The caller must keep the tree, including on an inconclusive watch.
     pub retain_tree: bool,
     dispatch: String,
-    native_agp: Option<String>,
     binding: Option<crate::capabilities::Binding>,
 }
 
@@ -32,13 +31,12 @@ struct Shared {
 }
 
 impl Slot {
-    pub(super) fn native(index: usize, agp: Option<&str>) -> Self {
+    pub(super) fn native(index: usize) -> Self {
         Self {
             index,
             shared: None,
             retain_tree: false,
             dispatch: String::new(),
-            native_agp: agp.map(str::to_owned),
             binding: None,
         }
     }
@@ -63,7 +61,6 @@ impl Slot {
             shared: Some(Box::new(shared)),
             retain_tree: false,
             dispatch: String::new(),
-            native_agp: None,
             binding: None,
         }
     }
@@ -157,11 +154,6 @@ impl Slot {
             params["labels"][HOST] = s.job.host_id.clone().into();
             s.permit.dispatch(hc, m, &mut params["labels"], after)?;
         } else {
-            if let Some(agent) = &self.native_agp {
-                if probe(m, Some(agent), env)?.agent(agent) != readiness::AgentState::SignedIn {
-                    fail!("AGP can no longer select a profile on {}", m.name);
-                }
-            }
             self.dispatch = context::new_id()?;
             params["labels"][OPERATION] = self.dispatch.clone().into();
         }

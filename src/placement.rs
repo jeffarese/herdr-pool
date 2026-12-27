@@ -69,6 +69,9 @@ impl Candidate {
     fn inspect(hc: &mut Hc, world: &World, m: &Machine, work: Work<'_>, configured: bool) -> Result<Self> {
         let snap = read_policy(hc, m)?;
         let shared = match snap.policy() {
+            None if matches!(work, Work::Agent(exe) if matches!(readiness::basename(exe), "agp" | "agp-codex")) => {
+                fail!("AGP requires an explicit provider role on the destination");
+            }
             None if configured => fail!("sharing is not configured"),
             None => None,
             Some(p) => {
@@ -237,8 +240,7 @@ impl<'a> Planner<'a> {
                 .enumerate()
                 .filter_map(|(i, result)| {
                     let candidate = result.as_ref().ok()?;
-                    if candidate.shared.is_some() != shared
-                        || (!shared && pinned && self.program.is_some() && self.agp().is_none() && self.requirements.is_empty())
+                    if candidate.shared.is_some() != shared || (!shared && pinned && self.program.is_some() && self.requirements.is_empty())
                     {
                         return None;
                     }
@@ -251,7 +253,7 @@ impl<'a> Planner<'a> {
                 continue;
             }
             let mut request = readiness::Request::default();
-            if let Some(p) = self.program.filter(|_| shared || self.agp().is_some()) {
+            if let Some(p) = self.program.filter(|_| shared) {
                 if p.kind == Kind::Agent || !relative_command(&p.executable) {
                     request = readiness::Request::for_program(p);
                 }
@@ -341,11 +343,6 @@ impl<'a> Planner<'a> {
             }
             return Ok(score);
         }
-        if let Some(agent) = self.agp() {
-            if c.report.as_ref().is_none_or(|r| r.agent(agent) != readiness::AgentState::SignedIn) {
-                fail!("no verified AGP profile for this provider");
-            }
-        }
         if self.program.is_some() && !self.on.is_empty() {
             return Ok(0.0); // Explicit, legacy manual-only target.
         }
@@ -361,7 +358,7 @@ impl<'a> Planner<'a> {
         let m = &world.machines[i];
         let Some(cap) = &mut c.shared else {
             c.extra += 1;
-            let mut slot = Slot::native(i, self.agp());
+            let mut slot = Slot::native(i);
             if !self.requirements.is_empty() {
                 slot.bind(&c.inventory, &self.requirements)?;
             }

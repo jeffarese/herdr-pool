@@ -16,7 +16,11 @@ impl Program {
     /// Pass the result of templates.list. hc gives a template priority over
     /// a same-named executable. Keep the original argv for terminal.run.
     pub fn resolve(requested: &str, templates: &Value, defaults: &Defaults) -> Self {
-        let template = templates["templates"].as_array().into_iter().flatten().find(|t| t["name"] == requested);
+        let template = templates["templates"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|t| t["name"] == requested);
         let mut executable = match template {
             Some(t) => t["command"].as_str().and_then(program_of).unwrap_or_default(),
             None => requested.to_string(),
@@ -33,16 +37,31 @@ impl Program {
             }
         }
         let template = template.is_some();
-        let kind =
-            if template || matches!(basename(&executable), "agp" | "agp-codex") || defaults.agents.iter().any(|a| a == requested || a == basename(requested)) { Kind::Agent } else { Kind::Job };
-        Self { executable, template, kind }
+        let kind = if template
+            || matches!(basename(&executable), "agp" | "agp-codex")
+            || defaults.agents.iter().any(|a| a == requested || a == basename(requested))
+        {
+            Kind::Agent
+        } else {
+            Kind::Job
+        };
+        Self {
+            executable,
+            template,
+            kind,
+        }
     }
 
     pub fn launch(argv: &[String], templates: &Value, defaults: &Defaults) -> crate::error::Result<Self> {
         let mut program = Self::resolve(&argv[0], templates, defaults);
         if program.template {
-            if program.executable.is_empty() && templates["templates"].as_array().into_iter().flatten().any(|t| {
-                t["name"] == argv[0] && t["command"].as_str().and_then(program_of).is_some_and(|s| basename(&s) == "agp")
+            if templates["templates"].as_array().into_iter().flatten().any(|t| {
+                t["name"] == argv[0]
+                    && t["command"].as_str().and_then(program_of).is_some_and(|s| match basename(&s) {
+                        "agp-codex" => true,
+                        "agp" => program.executable.is_empty(),
+                        _ => false,
+                    })
             }) {
                 fail!("use a literal agp or agp codex template so the provider can be verified");
             }
@@ -63,12 +82,14 @@ impl Program {
                         fail!("AGP routing requires the host's default account pool and policy");
                     }
                     "--on-limit" | "--max-wait" | "--dock" => {
-                        if !word.contains('=') { args.next(); }
+                        if !word.contains('=') {
+                            args.next();
+                        }
                     }
                     "exec" if codex => break,
                     "status" | "pick" | "doctor" | "learn" | "_learn" | "_nudge" | "help" | "--help" | "-h" | "--version" | "-V"
-                    | "setup" | "add" | "adopt" | "settings" | "exec" | "reset" | "resets" | "dashboard" | "hook"
-                    | "herdr" | "skill" | "bg" | "--bg" | "login" | "logout" => fail!("run AGP management commands on the host"),
+                    | "setup" | "add" | "adopt" | "settings" | "exec" | "reset" | "resets" | "dashboard" | "hook" | "herdr" | "skill"
+                    | "bg" | "--bg" | "login" | "logout" => fail!("run AGP management commands on the host"),
                     _ => break,
                 }
             }
@@ -130,7 +151,10 @@ mod tests {
             ("FOO=1 BAR=x exec /opt/bin/claude", "/opt/bin/claude"),
             ("env A=b codex", "codex"),
             ("sh /tmp/x=y/fake.sh", "sh"),
-            (r#"env KEY='private value here' exec "/Apps/Tool Bin/codex" --arg hidden"#, "/Apps/Tool Bin/codex"),
+            (
+                r#"env KEY='private value here' exec "/Apps/Tool Bin/codex" --arg hidden"#,
+                "/Apps/Tool Bin/codex",
+            ),
         ] {
             assert_eq!(program_of(command).as_deref(), Some(expected));
         }
@@ -154,7 +178,10 @@ mod tests {
 
     #[test]
     fn honor_configured_names_paths_and_template_priority() {
-        let defaults = Defaults { agents: vec!["custom".into(), "/opt/bin/second".into()], ..Defaults::default() };
+        let defaults = Defaults {
+            agents: vec!["custom".into(), "/opt/bin/second".into()],
+            ..Defaults::default()
+        };
         for requested in ["custom", "/opt/custom", "/opt/bin/second"] {
             let p = Program::resolve(requested, &Value::Null, &defaults);
             assert_eq!(p.kind, Kind::Agent);
