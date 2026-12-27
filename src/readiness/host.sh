@@ -1,3 +1,36 @@
+# Bound host-wide /proc readings by the active cgroup v2 limits. Walk
+# parents too, as a leaf may be unlimited inside a capped container.
+hp_limits() {
+  hp_base=$1
+  hp_dir=$2
+  while [ -d "$hp_dir" ]; do
+    if [ -r "$hp_dir/cpu.max" ]; then
+      read -r quota period < "$hp_dir/cpu.max"
+      if [ "$quota" != max ] && [ "$period" -gt 0 ] && [ "$quota" -gt 0 ]; then
+        n=$((quota / period))
+        [ "$n" -gt 0 ] || n=1
+        if [ "$n" -lt "$cpus" ]; then cpus=$n; fi
+      fi
+    fi
+    if [ -r "$hp_dir/memory.max" ]; then
+      read -r cap < "$hp_dir/memory.max"
+      if [ "$cap" != max ] && [ "$cap" -gt 0 ]; then
+        if [ "$cap" -lt "$bytes" ]; then bytes=$cap; fi
+        if read -r used < "$hp_dir/memory.current"; then
+          left=$((cap - used))
+          [ "$left" -ge 0 ] || left=0
+          if [ "$left" -lt "$available" ]; then available=$left; fi
+        else
+          available=0
+        fi
+      fi
+    fi
+    [ "$hp_dir" != "$hp_base" ] || break
+    hp_dir=${hp_dir%/*}
+  done
+  if [ "$bytes" -gt 0 ]; then free=$((100 * available / bytes)); fi
+}
+
 # Run on the candidate. Never echo a path, status response, or error.
 export LC_ALL=C
 case ${hp_login:-} in
@@ -21,9 +54,17 @@ case $os in
     cpus=$(nproc || getconf _NPROCESSORS_ONLN)
     load=$(cut -d' ' -f1 /proc/loadavg)
     memory=$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2}
-        END{if(t>0 && a!="") printf "%d %.0f",a*100/t,t*1024}' /proc/meminfo)
-    free=${memory%% *}
+        END{if(t>0 && a!="") printf "%.0f %.0f",a*1024,t*1024}' /proc/meminfo)
+    available=${memory%% *}
     bytes=${memory#* }
+    free=
+    cg=/sys/fs/cgroup
+    group=$(sed -n 's/^0:://p' /proc/self/cgroup)
+    case "$group" in
+      /*/../*|/../*|*/..|/) group= ;;
+    esac
+    [ -d "$cg$group" ] || group=
+    if [ -n "$memory" ]; then hp_limits "$cg" "$cg$group"; fi
     model=$(awk -F': *' '/^model name/{print $2; exit}' /proc/cpuinfo)
     if grep -qi microsoft /proc/sys/kernel/osrelease; then os=WSL; fi ;;
   *) os=unknown; cpus=; load=; free=; bytes=; model= ;;
