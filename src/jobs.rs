@@ -17,6 +17,7 @@ use crate::pool::{self, Kind, World, BASE, JOB, KIND, PROBE_LABEL, TREE};
 use crate::readiness::{basename, Program};
 use crate::state::now_ms;
 use crate::sync::{self, Lease, Outcome, Setup, Then};
+use crate::trust::Via;
 use crate::ui;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -71,7 +72,11 @@ pub fn run(argv: &[String]) -> Result<i32> {
     let mut program = a.rest.clone();
     let resolved = Program::launch(&program, &templates, &cfg.defaults)?;
     // Claude Code, which asks before working in a folder it hasn't seen.
-    let claude = resolved.name() == "claude";
+    let claude = match resolved.name() {
+        "claude" => Some(Via::Claude),
+        "agp" => Some(Via::Agp),
+        _ => None,
+    };
     // A template's words are its task, so it can't take Codex's own flag.
     let codex = resolved.name() == "codex" && !resolved.template;
     let kind = resolved.kind;
@@ -222,8 +227,8 @@ struct Launch<'a> {
     job: &'a str,
     agent: Option<&'a str>,
     kind: Kind,
-    /// It runs Claude Code: its tree gets trusted first.
-    claude: bool,
+    /// It runs Claude Code, started this way: its tree gets trusted first.
+    claude: Option<Via>,
     /// It runs Codex, which is told about its tree when it starts.
     codex: bool,
     program: &'a [String],
@@ -298,8 +303,8 @@ impl Launch<'_> {
                     repo.unpin(self.job);
                 }
             })?;
-            if self.claude && cfg.defaults.trust {
-                match crate::trust::ensure(hc, m, &repo.key, &env) {
+            if let Some(via) = self.claude.filter(|_| cfg.defaults.trust) {
+                match crate::trust::ensure(hc, m, &repo.key, via, &env) {
                     // A person's terminal only: stdout is the job's line (or JSON).
                     Ok(crate::trust::Trust::Added) if ui::live() => {
                         ui::done(&format!("Claude Code on {} trusts this repository's trees now", m.name))
@@ -384,7 +389,7 @@ impl Launch<'_> {
         }
         // Claude Code didn't take its task: if it is asking about trust after
         // all (its config was reset), the next run looks again.
-        if self.claude && r["first_message"]["sent"] == false {
+        if self.claude.is_some() && r["first_message"]["sent"] == false {
             if let Some(repo) = self.repo {
                 crate::trust::forget(m, &repo.key);
             }

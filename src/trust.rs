@@ -8,6 +8,11 @@
 //! The pool adds it for repositories you send work from, only where Claude
 //! Code is set up already, and remembers having done so.
 //!
+//! Claude Code started by AGP reads the config of the account AGP selects.
+//! AGP gives an account the trust its other accounts have before each start,
+//! so the record goes to the one it would pick now, by way of AGP itself: the
+//! account's name and folder stay on that machine.
+//!
 //! Codex asks the same question but takes the answer when it starts, so its
 //! config stays as it is: see `codex`.
 
@@ -20,7 +25,16 @@ use crate::pool::Machine;
 /// Redirect interpreter errors there too, including a missing interpreter.
 const EDIT: &str = concat!(include_str!("readiness/python.sh"), r#"
 hp_find_python || exit 127
-result=$("$hp_python" -I -S -c "$1" "$2" "$3" 2>/dev/null) || exit $?
+if [ "$4" = agp ]; then
+  account=$(agp pick --json 2>/dev/null </dev/null | "$hp_python" -I -S -c '
+import json, sys
+name = json.load(sys.stdin)["chosen"]
+print(name if isinstance(name, str) and not name.startswith("-") else "")' 2>/dev/null)
+  [ -n "$account" ] || { echo account; exit 0; }
+  result=$(agp exec "$account" -- "$hp_python" -I -S -c "$1" "$2" "$3" 2>/dev/null </dev/null) || exit $?
+else
+  result=$("$hp_python" -I -S -c "$1" "$2" "$3" 2>/dev/null) || exit $?
+fi
 case "$result" in
   added|already|none|link|changed|missing|unavailable) printf '%s\n' "$result" ;;
   *) echo unavailable ;;
@@ -44,12 +58,19 @@ pub enum Trust {
     NoClaude,
 }
 
+/// Who starts Claude Code, and so whose config it reads.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Via {
+    Claude,
+    Agp,
+}
+
 /// Makes sure Claude Code on `m` trusts repository `key`'s trees.
-pub fn ensure(hc: &mut Hc, m: &Machine, key: &str, env: &Env) -> Result<Trust> {
+pub fn ensure(hc: &mut Hc, m: &Machine, key: &str, via: Via, env: &Env) -> Result<Trust> {
     if crate::windows_peer::known(m.on.as_deref()) {
         fail!("approve this checkout in Claude Code on the Windows host");
     }
-    let done = crate::state::load().machines.get(&m.id).is_some_and(|k| k.trusted.contains(&record(m, key)));
+    let done = crate::state::load().machines.get(&m.id).is_some_and(|k| k.trusted.contains(&record(m, key, via)));
     if done {
         return Ok(Trust::Already);
     }
@@ -57,7 +78,7 @@ pub fn ensure(hc: &mut Hc, m: &Machine, key: &str, env: &Env) -> Result<Trust> {
         fail!("invalid repository key");
     }
     let out = hc
-        .sh(m.on.as_deref(), EDIT, &[LOCAL_EDIT, m.root(), key], env, 30.0)
+        .sh(m.on.as_deref(), EDIT, &[LOCAL_EDIT, m.root(), key, if via == Via::Agp { "agp" } else { "" }], env, 30.0)
         .map_err(|_| Error::new("couldn't run the trust check on the agent host"))?;
     if !out.ok() || out.truncated {
         fail!("the agent host needs Python 3 for automatic trust");
@@ -69,21 +90,25 @@ pub fn ensure(hc: &mut Hc, m: &Machine, key: &str, env: &Env) -> Result<Trust> {
         b"added\n" => Trust::Added,
         b"link\n" => fail!("Claude Code's config is a symlink"),
         b"changed\n" => fail!("Claude Code's config kept changing"),
+        b"account\n" => fail!("AGP has no Claude account ready on the agent host"),
         b"missing\n" => fail!("the repository mirror is missing"),
         _ => fail!("couldn't safely update Claude Code's config on the agent host"),
     };
-    remember(m, key);
+    remember(m, key, via);
     Ok(result)
 }
 
 /// What is remembered: the repository under the pool's root there (another
 /// root is another mirror, which Claude Code hasn't been told about).
-fn record(m: &Machine, key: &str) -> String {
-    format!("{}|{key}", m.root())
+fn record(m: &Machine, key: &str, via: Via) -> String {
+    match via {
+        Via::Claude => format!("{}|{key}", m.root()),
+        Via::Agp => format!("agp|{}|{key}", m.root()),
+    }
 }
 
-fn remember(m: &Machine, key: &str) {
-    let (id, rec) = (m.id.clone(), record(m, key));
+fn remember(m: &Machine, key: &str, via: Via) {
+    let (id, rec) = (m.id.clone(), record(m, key, via));
     crate::state::update(|st| {
         let k = st.machines.entry(id).or_default();
         if !k.trusted.contains(&rec) {
@@ -95,10 +120,11 @@ fn remember(m: &Machine, key: &str) {
 /// Looks again next time: Claude Code didn't take its task there, which a
 /// config reset since (trust gone) would explain.
 pub fn forget(m: &Machine, key: &str) {
-    let (id, rec) = (m.id.clone(), record(m, key));
+    let id = m.id.clone();
+    let records = [Via::Claude, Via::Agp].map(|via| record(m, key, via));
     crate::state::update(|st| {
         if let Some(k) = st.machines.get_mut(&id) {
-            k.trusted.retain(|t| *t != rec);
+            k.trusted.retain(|t| !records.contains(t));
         }
     });
 }
@@ -124,6 +150,64 @@ mod tests {
     }
 
     #[test]
+    fn agp_trust_goes_to_the_account_it_would_pick() {
+        let dir = std::env::temp_dir().join(format!("herdr-trust-agp-{}", std::process::id()));
+        let home = dir.join("home");
+        let (bin, picked) = (dir.join("bin"), dir.join("picked"));
+        for d in [&home, &bin, &picked, &dir.join("root/repos/one.git")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let native = home.join(".claude.json");
+        fs::write(&native, "{}").unwrap();
+        fs::write(picked.join(".claude.json"), "{}").unwrap();
+        let agp = |chosen: &str| {
+            let file = bin.join("agp");
+            let script = format!(
+                "#!/bin/sh\ncase $1 in pick) echo '{{\"chosen\":{chosen}}}' ;; exec) [ \"$2 $3\" = 'work --' ] || exit 9; shift 3; CLAUDE_CONFIG_DIR='{}' exec \"$@\" ;; esac\n",
+                picked.display()
+            );
+            fs::write(&file, script).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let edit = || {
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+            let mut c = Command::new("sh");
+            c.args(["-c", EDIT, "sh", LOCAL_EDIT])
+                .arg(dir.join("root"))
+                .args(["one", "agp"]);
+            c.env_clear()
+                .env("PATH", path)
+                .env("HOME", &home)
+                .output()
+                .unwrap()
+        };
+        agp("null");
+        let none = edit();
+        if none.status.code() == Some(127) {
+            fs::remove_dir_all(&dir).unwrap();
+            return; // hosts without Python get the manual attach path
+        }
+        assert_eq!(none.stdout, b"account\n");
+        agp("\"work\"");
+        assert_eq!(edit().stdout, b"added\n");
+        assert_eq!(edit().stdout, b"already\n");
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(picked.join(".claude.json")).unwrap())
+                .unwrap();
+        let mirror = fs::canonicalize(dir.join("root/repos/one.git")).unwrap();
+        assert_eq!(
+            saved["projects"][mirror.to_str().unwrap()]["hasTrustDialogAccepted"],
+            true
+        );
+        assert_eq!(
+            fs::read_to_string(&native).unwrap(),
+            "{}",
+            "the native config is another login's"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn edits_stay_on_the_host_and_preserve_concurrent_changes() {
         let dir = std::env::temp_dir().join(format!("herdr-trust-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
@@ -138,7 +222,7 @@ mod tests {
         symlink(&real, home.join("root")).unwrap();
         let edit = |key: &str| {
             let mut c = Command::new("sh");
-            c.args(["-c", EDIT, "sh", LOCAL_EDIT, "~/root", key])
+            c.args(["-c", EDIT, "sh", LOCAL_EDIT, "~/root", key, ""])
                 .env_clear()
                 .env("PATH", std::env::var_os("PATH").unwrap())
                 .env("HOME", &home)

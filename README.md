@@ -198,6 +198,7 @@ after a run where Claude Code didn't take its task, and only where Claude Code i
 up already. Python 3 on the agent host checks for concurrent edits and replaces
 the file there. Only a status word comes back. With `trust = false`, missing
 Python 3 or a symlinked config, answer the question with `hc attach <address>`.
+`run agp` works the same way with the Claude account AGP would pick there.
 
 **Codex's folder trust.** Codex asks too, and a trusted folder's settings can run
 code without a model request. When you `run codex` in a pool tree, herdr-pool passes

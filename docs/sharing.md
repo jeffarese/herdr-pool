@@ -124,10 +124,13 @@ a role. Use `agp codex` to launch it. Templates can use the literal
 commands `agp` and `agp codex`. Account selection and quota handling
 belong to AGP. Per-invocation account overrides are unsupported.
 The host's agent limit still controls total concurrency across all profiles.
-Folder trust belongs to the selected Claude profile. The native Claude
-trust step does not edit AGP profiles, and the Codex flag is only added to
-a direct `run codex`. If an interactive agent stops for a prompt, attach to
-its terminal with `hc attach ADDRESS`.
+Folder trust belongs to the selected Claude profile. For `run agp` in a pool
+tree, the host asks AGP which account it would pick and records the trust of
+that one repository there with `agp exec`. AGP gives its other accounts the
+same trust when it starts them. `trust = false` turns this off. The Codex flag
+is only added to a direct `run codex`, not to `run agp codex`. If an
+interactive agent stops for a prompt, attach to its terminal with
+`hc attach ADDRESS`.
 
 To keep a laptop for coordination, leave it out of both role lists. If it
 already accepts work, remove those roles in the panel. For compute work
