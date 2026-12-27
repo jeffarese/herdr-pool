@@ -19,6 +19,8 @@ pub(super) struct Budget {
 }
 
 impl Budget {
+    pub(super) const CLEANUP_MS: u64 = 1600;
+
     pub fn new(now: Instant, timeout: Option<Duration>) -> Self {
         // Leave time for a definitive non-start and final activity write.
         let end = timeout.map(|limit| now + limit.min(Duration::from_secs(86_400)));
@@ -56,7 +58,7 @@ impl Budget {
         // One budget for all ownership-checked cleanup retries. Leave
         // room to publish the final outcome if the helper stalls again.
         let now = Instant::now();
-        let limit = now + Duration::from_millis(1600);
+        let limit = now + Duration::from_millis(Self::CLEANUP_MS);
         let until = self.end.filter(|&end| end > now)
             .map(|end| end - ((end - now) / 3).min(Duration::from_millis(180)))
             .unwrap_or_else(|| if self.end.is_some() { now + Duration::from_millis(250) } else { limit });
