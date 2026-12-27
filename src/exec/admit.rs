@@ -67,7 +67,10 @@ impl Call<'_> {
         // session state, a host profile, another agent or a nested pool.
         let executable = &self.argv[0];
         let name = readiness::basename(executable);
-        if matches!(name, "herdr-pool" | "hc" | "herdr-core")
+        if matches!(name, "herdr-pool" | "hc" | "herdr-core" | "agp" | "adb" | "emulator" | "simctl")
+            || (matches!(name, "xcrun" | "xcodebuild" | "gradle" | "gradlew")
+                && self.argv.iter().any(|a| matches!(a.as_str(), "simctl" | "-destination" | "test-without-building")
+                    || a.starts_with("connected") || a.contains(":connected")))
             || self.cfg.defaults.agents.iter().any(|a| a == name)
             || self.argv.iter().any(|arg| transfer::sensitive(arg))
             || transfer::sensitive(&project.relative)
