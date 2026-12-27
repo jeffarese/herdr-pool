@@ -610,6 +610,13 @@ def capabilities():
     assert row["matches"] and row["assessment"] == "reserved" and not row["compute"]["ready"]
     assert row["available_devices"]["android-emulator"] == 1 and row["unreserved_devices"]["android-emulator"] == 0
     assert "Pixel_35" not in json.dumps(row)
+    for mode in ["--tui", "--details"]:
+        report = cli("capabilities", "--on", "mini", *req, mode)
+        assert "Reserved" in report and "0 unreserved" in report and "\x1b" not in report
+        assert "Pixel_35" not in report and "/opt/java" not in report
+    line = cli("capabilities", "--on", "mini", *req)
+    assert line.startswith("mini  matching devices reserved  ") and "tool=java" in line
+    assert "No match" in cli("capabilities", "--details", "--on", "studio", *req, expected=1)
     out, _ = finish(start("run", "--on", "mini", *req, "--json", "true"), 1)
     assert json.loads(out)["excluded"][0]["capabilities"] == "reserved"
     out, _ = finish(start("test", "--on", "studio", *req, "--json", "true", tree=True), 1)

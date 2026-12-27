@@ -37,5 +37,7 @@ fn sharing_walkthrough_works_offline_in_a_small_terminal() {
         assert!(guide.contains(&call), "missing {call}");
         assert!(help(&[command, "--help"]).starts_with(&call));
     }
+    let compare = help(&["capabilities", "--help"]);
+    assert!(compare.contains("--tui") && compare.contains("--details"));
     assert!(help(&["help", "config"]).contains("local_commands"));
 }

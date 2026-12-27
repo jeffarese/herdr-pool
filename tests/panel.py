@@ -75,7 +75,7 @@ def resize(fd, cols, rows):
 
 class Screen:
     """Hold the slave open so termios can be compared after process exit."""
-    def __init__(self, case="", cols=80, rows=24, args=(), terminal_input=True, **env):
+    def __init__(self, case="", cols=80, rows=24, args=(), terminal_input=True, command="panel", **env):
         self.master, self.slave = pty.openpty()
         self.gate, sender = os.pipe()
         resize(self.slave, cols, rows)
@@ -86,7 +86,7 @@ class Screen:
         self.data = b""
         self.start = time.monotonic()
         try:
-            self.child = subprocess.Popen([pool.binary, "panel", *args], cwd=pool.repo, env=variables,
+            self.child = subprocess.Popen([pool.binary, command, *args], cwd=pool.repo, env=variables,
                                           stdin=self.slave if terminal_input else subprocess.DEVNULL,
                                           stdout=self.slave, stderr=self.slave, start_new_session=True, pass_fds=(sender,))
         finally:
@@ -167,8 +167,37 @@ def snapshots():
     print("ok  pipes, non-TTY input, --once, --json, TERM=dumb and HERDR_POOL_PLAIN return one private, read-only snapshot")
 
 
+def capabilities():
+    before = pool.snapshot()["docs"]
+    opts = dict(command="capabilities", NO_COLOR="1")
+    with Screen(cols=140, **opts) as term:
+        term.until("herdr-pool capabilities --tui")
+        term.child.wait(timeout=2)
+        assert term.child.returncode == 0 and ALTERNATE not in term.data
+        assert b"AVD 35" in term.data and b"tool=" not in term.data
+    with Screen(cols=120, args=["--tui"], **opts) as term:
+        term.until("AVD 35")
+        term.send(b"/java", "java_")
+        term.send(b"\r", "Enter details")
+        term.send(b"\r", "Esc back")
+        term.until("Android AVDs")
+        resize(term.slave, 42, 14)
+        term.child.send_signal(signal.SIGWINCH)
+        term.send(b"r", "Refreshing")
+        term.quit()
+        assert b"Pixel_35" not in term.data and b"/opt/java" not in term.data
+        assert not re.search(rb"\x1b\[[0-9;]*m", term.data)
+    with Screen("slow-mini", args=["--tui"], **opts) as term:
+        term.until("Checking computers")
+        term.blocked()
+        term.quit(b"\x03", 130)
+    assert pool.snapshot()["docs"] == before
+    print("ok  capabilities comparison, search, details, resize and cancellation")
+
+
 def exercise():
     snapshots()
+    capabilities()
     with Screen(NO_COLOR="1") as term:
         term.until("Live")
         term.until("check on mini/t7")
