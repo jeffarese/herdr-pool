@@ -68,6 +68,11 @@ impl Deadline {
         }
     }
 
+    /// A new time limit for a further step that `cancel` still stops.
+    pub fn renewed(&self, limit: Duration) -> Self {
+        Self { until: Instant::now() + limit, cancelled: self.cancelled.clone() }
+    }
+
     pub fn capped(&self, limit: Duration) -> Self {
         Self { until: self.until.min(Instant::now() + limit), cancelled: self.cancelled.clone() }
     }

@@ -519,7 +519,7 @@ fn scan(args: &Args, req: &Requirements, limit: &Deadline) -> Result<Vec<Value>>
             readiness::Cache::default().probe(
                 group,
                 &Default::default(),
-                &readiness::deadline(),
+                &limit.renewed(readiness::BUDGET),
                 |m, r| {
                     reports.insert(m.name.clone(), r);
                 },
