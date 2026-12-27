@@ -80,6 +80,12 @@ impl Budget {
     }
 }
 
+/// Why a connection closed during a reservation. At our own time limit we
+/// close it ourselves. Then no reply was lost.
+fn closed(limit: &Deadline) -> Reason {
+    if limit.remaining().is_zero() { Reason::TimedOut } else { Reason::LostReply }
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Snapshot {
     pub sha: String,
@@ -143,7 +149,7 @@ impl Call<'_> {
                 if let Ok(mut hc) = Hc::connect_until(&self.budget.cleanup()) {
                     let _ = capacity::abandon_unsent(&mut hc, self.host, &self.job);
                 }
-                Reason::LostReply
+                closed(limit)
             } else {
                 Reason::NoCapacity
             }
@@ -170,7 +176,7 @@ impl Call<'_> {
                         let probe = limit.capped(remaining - (remaining / 4).min(Duration::from_millis(450)));
                         let dest = match prepare::reserve(&targets, &snapshot.plan, self.cfg, &probe) {
                             Ok(d) => d,
-                            Err(Reason::LostReply) => return Err(self.stopped(Reason::LostReply)),
+                            Err(Reason::LostReply) => return Err(self.stopped(closed(&probe))),
                             Err(e) => {
                                 if why == Reason::NoHelper {
                                     why = e;
