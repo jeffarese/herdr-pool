@@ -152,6 +152,11 @@ def launch(host, *argv, parent=False, watch=False, source="studio"):
     return host.params["argv"]
 
 
+def codex(host, *argv):
+    """Codex is told to trust this one work tree, and nothing else."""
+    return ["codex", "--no-daemon", "-c", 'projects={"%s"={trust_level="trusted"}}' % host.agent, *argv]
+
+
 def start(host, command, *, login=False, interactive=False, shell="/bin/bash", agent=False, cwd=None,
           stdin=subprocess.DEVNULL, **extra):
     source = host.job["machine"]
@@ -203,7 +208,7 @@ def ordinary(host):
             '\t@printf "parser tests passed\\n"\n')
     # No routing flags, task, prompt hint or manual exec. The selected
     # shell proves every name after login startup, not just a unique probe.
-    assert launch(host, "codex") == ["codex", "--no-daemon"]
+    assert launch(host, "codex") == codex(host)
     before = counts()
     command = 'for n in ' + ' '.join(TOOLS) + '; do command -v "$n"; done; make --version'
     out, err = checks.finish(start(host, command, login=True, agent=True), data=b"y\n")
@@ -666,8 +671,13 @@ def remove(host):
 
 def agents(host):
     text = "Check parser behavior"
+    original = pool.cfg.read_text()
+    pool.cfg.write_text(original.replace("trust=true", "trust=false"))
+    assert launch(host, "--raw", "codex", text) == ["codex", "--no-daemon", text]
+    remove(host)
+    pool.cfg.write_text(original)
     raw = launch(host, "--raw", "codex", "--no-daemon", text)
-    assert raw == ["codex", "--no-daemon", text]
+    assert raw == codex(host, text)
     assert checks.finish(start(host, "go test ./...", agent=True), data=b"y\n") == (b"current\n", PROMPT + NOTE)
     remove(host)
     argv = launch(host, "reviewer", text, parent=True)
@@ -738,7 +748,7 @@ def laptop(host):
     pool.env["PATH"] = str(pool.root / "bin") + ":" + pool.TOOLS
     original = pool.env["PATH"]
     flags = ["--model", "local-model", "--ask-for-approval", "on-request"]
-    assert launch(host, "codex", *flags, source="local") == ["codex", "--no-daemon", *flags]
+    assert launch(host, "codex", *flags, source="local") == codex(host, *flags)
     assert host.path.split(":", 1)[1] == original
     assert checks.finish(start(host, "pytest -q", agent=True), data=b"y\n") == (b"current\n", PROMPT + NOTE)
     assert len(starts("mini")) == 1 and not starts("local")

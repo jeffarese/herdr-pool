@@ -7,6 +7,9 @@
 //! `projects[<path>].hasTrustDialogAccepted`, in the config the agent reads.
 //! The pool adds it for repositories you send work from, only where Claude
 //! Code is set up already, and remembers having done so.
+//!
+//! Codex asks the same question but takes the answer when it starts, so its
+//! config stays as it is: see `codex`.
 
 use crate::error::{Error, Result};
 use crate::hc::{Env, Hc};
@@ -23,6 +26,15 @@ case "$result" in
   *) echo unavailable ;;
 esac"#);
 const LOCAL_EDIT: &str = include_str!("trust.py");
+
+/// What tells Codex to trust the work tree at `dir` for this run only. Codex
+/// doesn't save it. It splits a dotted key at every dot, also inside quotes,
+/// so the path has to be a key in an inline table.
+pub fn codex(dir: &str) -> [String; 2] {
+    // A JSON string is a TOML basic string too.
+    let key = serde_json::Value::from(dir);
+    ["-c".into(), format!("projects={{{key}={{trust_level=\"trusted\"}}}}")]
+}
 
 pub enum Trust {
     /// Recorded before (here or by Claude Code itself).
@@ -98,6 +110,18 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn codex_gets_one_exact_folder_for_this_run() {
+        for dir in ["/data/pool/trees/a.b/3", "/home/a \"b\"/x\\y=]}/ñ\t/1"] {
+            let [flag, value] = codex(dir);
+            assert_eq!(flag, "-c");
+            let doc: toml::Table = value.parse().unwrap();
+            let projects = doc["projects"].as_table().unwrap();
+            assert_eq!((doc.len(), projects.len()), (1, 1));
+            assert_eq!(projects[dir]["trust_level"].as_str(), Some("trusted"));
+        }
+    }
 
     #[test]
     fn edits_stay_on_the_host_and_preserve_concurrent_changes() {

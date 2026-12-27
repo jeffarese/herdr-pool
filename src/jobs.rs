@@ -27,7 +27,8 @@ pub const RUN_HELP: &str = "herdr-pool run [options] <program|template> [task...
 Start an agent or command where there is room. In a Git repo the job gets
 a work tree with your uncommitted and untracked files. Use pull to collect it.
 The task footer tells the agent where it runs and how to report to its parent.
-For Claude Code, trust = false lets you answer the folder prompt via hc attach.
+For Claude Code and Codex, trust = false in the config lets you answer the
+folder prompt via hc attach.
 
 After init --share, use run codex or run claude to find a signed-in host.
 Ordinary checks in its pool tree can use approved helpers automatically.
@@ -71,13 +72,15 @@ pub fn run(argv: &[String]) -> Result<i32> {
     let resolved = Program::launch(&program, &templates, &cfg.defaults)?;
     // Claude Code, which asks before working in a folder it hasn't seen.
     let claude = resolved.name() == "claude";
+    // A template's words are its task, so it can't take Codex's own flag.
+    let codex = resolved.name() == "codex" && !resolved.template;
     let kind = resolved.kind;
     if kind == Kind::Job {
         requirements.include_sdk_command(&resolved.executable);
     }
     // Codex's commands otherwise run in its daemon, outside the terminal hc
-    // watches. (A template's words are its task, not codex's flags.)
-    if resolved.name() == "codex" && !resolved.template && !program.iter().any(|w| w == "--no-daemon") {
+    // watches.
+    if codex && !program.iter().any(|w| w == "--no-daemon") {
         program.insert(1, "--no-daemon".into());
     }
     let on = match (a.flag("here"), a.value("on")) {
@@ -133,6 +136,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
             agent,
             kind,
             claude,
+            codex,
             program: &program,
             repo: repo.as_ref(),
             snap: snap.as_ref(),
@@ -220,6 +224,8 @@ struct Launch<'a> {
     kind: Kind,
     /// It runs Claude Code: its tree gets trusted first.
     claude: bool,
+    /// It runs Codex, which is told about its tree when it starts.
+    codex: bool,
     program: &'a [String],
     repo: Option<&'a Repo>,
     snap: Option<&'a Snap>,
@@ -315,6 +321,10 @@ impl Launch<'_> {
             crate::wrappers::for_agent(hc, m, job, self.agent?, &tree.as_ref()?.2, &env)
         });
         let mut argv = self.program.to_vec();
+        if let Some((_, _, dir)) = tree.as_ref().filter(|_| self.codex && cfg.defaults.trust) {
+            let at = 1 + usize::from(argv.get(1).is_some_and(|w| w == "--no-daemon"));
+            argv.splice(at..at, crate::trust::codex(dir));
+        }
         if let Some(i) = task_at(&argv).filter(|_| self.kind == Kind::Agent && self.footer) {
             argv[i] += &footer(self.job, &m.name, self.snap.filter(|_| tree.is_some()), reply.as_deref());
             if wrapped.is_some() {
