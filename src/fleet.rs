@@ -404,8 +404,10 @@ pub fn each(argv: &[String]) -> Result<i32> {
 /// Reduce version output and Git identity on the target. Neither a CLI's
 /// arbitrary first line nor personal author details belong in a reply.
 const CHECK: &str = r#"for c in "$@"; do
-  if command -v "$c" >/dev/null 2>&1; then
-    v=$("$c" --version </dev/null 2>/dev/null | awk 'NR==1 {
+  bin=$c
+  case ${c##*/} in agp-codex) bin=${c%-codex} ;; esac
+  if command -v "$bin" >/dev/null 2>&1; then
+    v=$("$bin" --version </dev/null 2>/dev/null | awk 'NR==1 {
       for (i=1; i<=NF; i++) if ($i ~ /^v?[0-9]+(\.[0-9]+)+$/ && length($i)<32) {print $i; exit}
       exit
     }')

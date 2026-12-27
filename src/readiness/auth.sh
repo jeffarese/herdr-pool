@@ -61,3 +61,48 @@ elif value is False:
     *) echo unverified ;;
   esac
 }
+
+# AGP 0.3 selects independently for Claude and Codex. Its status includes
+# private account data. Only a fixed state word may leave this machine.
+agp_status() {
+  hp_find_python || { echo unverified; return; }
+  case "$1" in /*) ;; *) echo unverified; return ;; esac
+  "$hp_python" -I -S -c '
+import json, os, shutil, subprocess, sys
+def check():
+    provider = sys.argv[2]
+    if not shutil.which(provider):
+        return "missing"
+    if any(os.getenv(k) for k in (
+        ("ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","ANTHROPIC_BASE_URL","CLAUDE_CODE_USE_BEDROCK",
+         "CLAUDE_CODE_USE_VERTEX","CLAUDE_CODE_USE_FOUNDRY") if provider == "claude"
+        else ("CODEX_API_KEY","OPENAI_API_KEY","OPENAI_BASE_URL")
+    )):
+        return "unverified"
+    output = subprocess.check_output([sys.argv[1],"status","--json"], stdin=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, timeout=1.8)
+    if len(output) > 1024*1024:
+        return "unverified"
+    status = json.loads(output)
+    views = [v for v in status["views"] if v["identity"]["tool"] == provider and v["in_pool"] is True]
+    if not views:
+        return "signed_out"
+    chosen = status["picks"][provider]["chosen"]
+    if not isinstance(chosen, str) or not chosen:
+        return "unverified"
+    selected, = [v for v in views if v["profile_id"] == chosen]
+    token = selected["token"]
+    if token == "Missing":
+        return "signed_out"
+    if not isinstance(token, dict) or set(token) != {"Valid"}:
+        return "expired" if isinstance(token, dict) and "Expired" in token else "unverified"
+    if selected["usable"] is not True or selected["limited"] is not None:
+        return "unverified"
+    return "signed_in" if type(token["Valid"]["expires_at"]) is int else "unverified"
+try:
+    result = check()
+except Exception:
+    result = "unverified"
+print(result)
+' "$1" "$2" </dev/null || echo unverified
+}

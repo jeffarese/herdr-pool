@@ -192,7 +192,7 @@ impl<'a> Planner<'a> {
                 .enumerate()
                 .filter_map(|(i, result)| {
                     let candidate = result.as_ref().ok()?;
-                    if candidate.shared.is_some() != shared || (!shared && pinned && self.program.is_some()) {
+                    if candidate.shared.is_some() != shared || (!shared && pinned && self.program.is_some() && self.agp().is_none()) {
                         return None;
                     }
                     let m = &world.machines[i];
@@ -204,7 +204,7 @@ impl<'a> Planner<'a> {
                 continue;
             }
             let mut request = readiness::Request::default();
-            if let Some(p) = self.program.filter(|_| shared) {
+            if let Some(p) = self.program.filter(|_| shared || self.agp().is_some()) {
                 if p.kind == Kind::Agent || !relative_command(&p.executable) {
                     request = readiness::Request::for_program(p);
                 }
@@ -219,6 +219,10 @@ impl<'a> Planner<'a> {
         Ok(candidates)
     }
 
+    fn agp(&self) -> Option<&'a str> {
+        self.program.filter(|p| matches!(p.name(), "agp" | "agp-codex")).map(|p| p.executable.as_str())
+    }
+
     fn score(&self, m: &Machine, c: &Candidate) -> Result<f64> {
         let kind = self.work().kind();
         if let Some(cap) = &c.shared {
@@ -230,6 +234,11 @@ impl<'a> Planner<'a> {
                 }
             }
             return Ok(score);
+        }
+        if let Some(agent) = self.agp() {
+            if c.report.as_ref().is_none_or(|r| r.agent(agent) != readiness::AgentState::SignedIn) {
+                fail!("no verified AGP profile for this provider");
+            }
         }
         if self.program.is_some() && !self.on.is_empty() {
             return Ok(0.0); // Explicit, legacy manual-only target.
@@ -246,7 +255,7 @@ impl<'a> Planner<'a> {
         let m = &world.machines[i];
         let Some(cap) = &mut c.shared else {
             c.extra += 1;
-            return Ok(Slot::native(i));
+            return Ok(Slot::native(i, self.agp()));
         };
         let report = c.report.as_ref().ok_or("no current readiness check")?;
         if self.repo.is_none() {

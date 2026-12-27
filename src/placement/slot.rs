@@ -16,6 +16,7 @@ pub struct Slot {
     /// The caller must keep the tree, including on an inconclusive watch.
     pub retain_tree: bool,
     dispatch: String,
+    native_agp: Option<String>,
 }
 
 struct Shared {
@@ -30,8 +31,8 @@ struct Shared {
 }
 
 impl Slot {
-    pub(super) fn native(index: usize) -> Self {
-        Self { index, shared: None, retain_tree: false, dispatch: String::new() }
+    pub(super) fn native(index: usize, agp: Option<&str>) -> Self {
+        Self { index, shared: None, retain_tree: false, dispatch: String::new(), native_agp: agp.map(str::to_owned) }
     }
 
     pub(super) fn shared(index: usize, host: &Machine, job: JobContext, permit: Permit, req: capacity::Request<'_>) -> Self {
@@ -49,7 +50,7 @@ impl Slot {
             needs: req.needs.to_vec(),
             pinned: req.pinned,
         };
-        Self { index, shared: Some(Box::new(shared)), retain_tree: false, dispatch: String::new() }
+        Self { index, shared: Some(Box::new(shared)), retain_tree: false, dispatch: String::new(), native_agp: None }
     }
 
     pub fn parent(&self) -> Option<&str> {
@@ -121,6 +122,11 @@ impl Slot {
             params["labels"][HOST] = s.job.host_id.clone().into();
             s.permit.dispatch(hc, m, &mut params["labels"], after)?;
         } else {
+            if let Some(agent) = &self.native_agp {
+                if probe(m, Some(agent), env)?.agent(agent) != readiness::AgentState::SignedIn {
+                    fail!("AGP can no longer select a profile on {}", m.name);
+                }
+            }
             self.dispatch = context::new_id()?;
             params["labels"][OPERATION] = self.dispatch.clone().into();
         }

@@ -17,14 +17,62 @@ impl Program {
     /// a same-named executable. Keep the original argv for terminal.run.
     pub fn resolve(requested: &str, templates: &Value, defaults: &Defaults) -> Self {
         let template = templates["templates"].as_array().into_iter().flatten().find(|t| t["name"] == requested);
-        let executable = match template {
+        let mut executable = match template {
             Some(t) => t["command"].as_str().and_then(program_of).unwrap_or_default(),
             None => requested.to_string(),
         };
+        // A launcher is a separate permission from running either CLI
+        // directly. Do not send template text or a user's arguments to a probe.
+        if basename(&executable) == "agp" {
+            if let Some(t) = template {
+                executable = match t["command"].as_str().map(str::trim) {
+                    Some("agp") => "agp".into(),
+                    Some("agp codex") => "agp-codex".into(),
+                    _ => String::new(),
+                };
+            }
+        }
         let template = template.is_some();
         let kind =
-            if template || defaults.agents.iter().any(|a| a == requested || a == basename(requested)) { Kind::Agent } else { Kind::Job };
+            if template || matches!(basename(&executable), "agp" | "agp-codex") || defaults.agents.iter().any(|a| a == requested || a == basename(requested)) { Kind::Agent } else { Kind::Job };
         Self { executable, template, kind }
+    }
+
+    pub fn launch(argv: &[String], templates: &Value, defaults: &Defaults) -> crate::error::Result<Self> {
+        let mut program = Self::resolve(&argv[0], templates, defaults);
+        if program.template {
+            if program.executable.is_empty() && templates["templates"].as_array().into_iter().flatten().any(|t| {
+                t["name"] == argv[0] && t["command"].as_str().and_then(program_of).is_some_and(|s| basename(&s) == "agp")
+            }) {
+                fail!("use a literal agp or agp codex template so the provider can be verified");
+            }
+        } else if program.name() == "agp-codex" {
+            fail!("agp-codex is a host role. Launch it with run agp codex");
+        } else if program.name() == "agp" {
+            let codex = argv.get(1).is_some_and(|a| a == "codex");
+            if codex {
+                program.executable.push_str("-codex");
+            }
+            // The status pick describes the configured pool, never an
+            // account override or an arbitrary AGP management command.
+            let mut args = argv.iter().skip(1 + usize::from(codex));
+            while let Some(word) = args.next() {
+                let key = word.split('=').next().unwrap_or_default();
+                match key {
+                    "--as" | "--accounts" | "--exclude" | "--max-usage" | "--policy" => {
+                        fail!("AGP routing requires the host's default account pool and policy");
+                    }
+                    "--on-limit" | "--max-wait" | "--dock" => {
+                        if !word.contains('=') { args.next(); }
+                    }
+                    "exec" if codex => break,
+                    "setup" | "add" | "adopt" | "settings" | "exec" | "reset" | "resets" | "dashboard" | "hook"
+                    | "herdr" | "skill" | "bg" | "--bg" | "login" | "logout" => fail!("run AGP management commands on the host"),
+                    _ => break,
+                }
+            }
+        }
+        Ok(program)
     }
 
     /// The name used in the destination's participation policy.

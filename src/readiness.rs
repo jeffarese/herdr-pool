@@ -32,7 +32,7 @@ pub fn deadline() -> Deadline {
 }
 
 pub fn has_login_check(executable: &str) -> bool {
-    matches!(basename(executable), "codex" | "claude")
+    matches!(basename(executable), "codex" | "claude" | "agp" | "agp-codex")
 }
 
 /// A load-only request is cheap. Ask about only the program being placed,

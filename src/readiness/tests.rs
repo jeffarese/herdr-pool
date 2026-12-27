@@ -519,3 +519,48 @@ fn cached_remote_paths_must_be_safe_and_load_only_probes_skip_login() {
     assert!(!script.contains(pool::LOGIN_PATH) && !script.contains("auth status") && !script.contains("login status"));
     assert!(env.is_empty());
 }
+
+#[test]
+fn agp_requires_a_usable_pick_for_the_exact_provider() {
+    let dir = Fixture::host();
+    dir.program("agp", r#"test "$*" = "status --json" || exit 1
+case "$MODE" in
+ bad) echo 'not JSON ACCOUNT_MARKER'; exit 0 ;;
+ none) echo '{"views":[]}'; exit 0 ;;
+esac
+cat <<EOF
+{"picks":{"claude":{"chosen":"a"},"codex":{"chosen":"b"}},"views":[
+ {"profile_id":"a","identity":{"email":"ACCOUNT_MARKER","tool":"claude"},"in_pool":true,"usable":$MODE,
+  "limited":null,"token":{"Valid":{"expires_at":4102444800}}},
+ {"profile_id":"b","identity":{"tool":"codex"},"in_pool":true,"usable":true,
+  "limited":null,"token":{"Expired":{"since":123}}}]}
+EOF"#);
+    let agent = machine("studio");
+    let policy = Policy { agents: ["agp".into(), "agp-codex".into()].into(), ..Default::default() };
+    let request = Request { agents: policy.agents.clone(), ..Default::default() };
+    let report = dir.run(&mut Cache::default(), &agent, &request, "true");
+    assert!(report.can_host("agp", &policy));
+    assert!(!report.can_host("agp-codex", &policy));
+    assert_eq!(report.agent("agp-codex"), AgentState::Expired);
+    for mode in ["false", "bad", "none"] {
+        let report = dir.run(&mut Cache::default(), &agent, &request, mode);
+        assert!(!report.can_host("agp", &policy));
+    }
+}
+
+#[test]
+fn launcher_and_provider_are_distinct_permissions() {
+    let defaults = Defaults::default();
+    let launch = |words: &str| Program::launch(&words.split(' ').map(String::from).collect::<Vec<_>>(), &Value::Null, &defaults);
+    let p = launch("agp codex exec fix").unwrap();
+    assert_eq!(p.kind, Kind::Agent);
+    assert_eq!(p.name(), "agp-codex");
+    assert_eq!(launch("agp -p test").unwrap().name(), "agp");
+    assert!(launch("agp --as private").is_err());
+    assert!(launch("agp codex --accounts=a,b").is_err());
+    assert!(launch("agp settings").is_err());
+    let templates = json!({"templates":[{"name":"agent","command":"agp codex"}]});
+    let template = Program::launch(&["agent".into()], &templates, &defaults).unwrap();
+    assert!(template.template);
+    assert_eq!(template.name(), "agp-codex");
+}
