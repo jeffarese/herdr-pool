@@ -72,6 +72,14 @@ fn the_pane_is_the_one_holding_this_terminal_here() {
 }
 
 #[test]
+fn a_stuck_window_does_not_hold_hp_go() {
+    assert_eq!(within(5, || Some(7)), Some(7));
+    let started = std::time::Instant::now();
+    assert_eq!(within(1, || { std::thread::sleep(std::time::Duration::from_secs(3)); Some(7) }), None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
 fn a_remote_agent_is_shown_once_the_window_lists_it() {
     let ls = serde_json::json!({"spaces": [
         {"machine": null, "tabs": [{"terminals": [

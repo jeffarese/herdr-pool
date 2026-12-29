@@ -13,7 +13,9 @@ use crate::hc::{self, Hc};
 use crate::jobs;
 use serde_json::{json, Value};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Start it here instead: your shell runs the program itself.
 pub const HERE: i32 = 3;
@@ -23,7 +25,7 @@ pub const HELP: &str = "hp go [--on M] [--why] -- PROGRAM [ARGS...]
 For your shell: an interactive claude, agp or codex starts where the pool
 has room. It works in a tree holding your work tree as it is now and shows
 in this terminal through hc attach (ctrl+\\ detaches; it keeps running);
-in Herdr, this pane shows the agent's own terminal. With Claude Code it
+in Herdr, the pane also shows the agent's own terminal. With Claude Code it
 knows what your sessions learned about the project. When it
 ends, its commits and changes land in your work tree as if it had worked
 here, or stay on branch pool/<job> where yours changed in the way, and
@@ -83,29 +85,30 @@ pub fn go(argv: &[String]) -> Result<i32> {
             return Ok(HERE);
         }
     };
-    // In Herdr the pane shows the agent's own terminal. hc attach runs under it all
-    // the same: whichever of the two Herdr gives the keys to, they reach the agent.
-    let pane = herdr_pane().filter(|p| seen(&started.address) && show(p, Some(&started.address)));
-    if pane.is_some() {
-        println!("{} runs on {}, shown here. Back here when it ends.", started.job, started.machine);
-    }
+    println!(
+        "{} runs on {}. Back here when it ends; ctrl+\\ leaves it running.",
+        started.job, started.machine
+    );
+    // hc attach brings it here at once, in Herdr too, where the pane also shows the
+    // agent's own terminal once the window knows it. Whichever of the two Herdr gives
+    // the keys to, they reach the agent, and Ctrl+C is only a key for it.
+    let viewer = herdr_pane().map(|pane| Viewer::start(pane, started.address.clone()));
     let _ = Command::new(hc::binary()).args(["attach", &started.address]).status();
-    if let Some(p) = &pane {
-        show(p, None);
+    if let Some(v) = viewer {
+        v.stop();
     }
-    if live(&started.address) {
+    let Some(code) = settled(&started.address) else {
         println!(
             "{} keeps running on {}: hc attach {} to go back, hp pull {} --apply when it's done",
             started.job, started.machine, started.address, started.job
         );
         return Ok(0);
-    }
-    let code = ended(&started.address);
+    };
     if let Err(e) = jobs::land(&started.job) {
         eprintln!("hp go: {}", e.msg);
     }
-    // 3 is ours.
-    Ok(if code == HERE { 1 } else { code })
+    // 3 is ours, and only its low byte reaches the shell.
+    Ok(if code & 0xff == HERE { 1 } else { code })
 }
 
 /// Why this program, with these words, starts here; None: try the pool.
@@ -212,11 +215,20 @@ fn codex(words: &[String]) -> Option<&'static str> {
     }
 }
 
+/// f's answer, unless it takes more than secs: a stuck window doesn't hold us.
+fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || drop(tx.send(f())));
+    rx.recv_timeout(Duration::from_secs(secs)).ok().flatten()
+}
+
 /// What the Herdr app's window holds, when it runs.
 fn herdr_ls() -> Option<Value> {
     let app = hc::on_path("herdr-app")?;
-    let out = Command::new(app).arg("ls").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
-    serde_json::from_slice(&out.stdout).ok()
+    within(5, move || {
+        let out = Command::new(app).arg("ls").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+        serde_json::from_slice(&out.stdout).ok()
+    })
 }
 
 /// The Herdr pane this terminal is in, when the Herdr app shows it.
@@ -239,16 +251,43 @@ fn knows(ls: &Value, address: &str) -> bool {
     here(ls).any(|x| x["terminal"] == address || x["sub_agents"].as_array().is_some_and(|a| a.iter().any(|s| s == address)))
 }
 
-/// Herdr answers ok to terminal.show for a terminal its window doesn't know, and shows
-/// nothing; it learns of a remote one a moment after it starts. Wait for that, up to 15 s.
-fn seen(address: &str) -> bool {
-    for _ in 0..60 {
-        if herdr_ls().is_some_and(|ls| knows(&ls, address)) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(250));
+/// Shows the agent's terminal in this Herdr pane, beside hc attach. Herdr answers ok
+/// to terminal.show for a terminal its window doesn't know, and shows nothing; it
+/// learns of a remote one a moment after it starts. So it waits for that, up to 15 s.
+struct Viewer {
+    done: Arc<AtomicBool>,
+    shown: Arc<Mutex<Option<String>>>,
+}
+
+impl Viewer {
+    fn start(pane: String, address: String) -> Viewer {
+        let done = Arc::new(AtomicBool::new(false));
+        let shown = Arc::new(Mutex::new(None));
+        let (d, s) = (done.clone(), shown.clone());
+        std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < end && !d.load(Ordering::SeqCst) {
+                if herdr_ls().is_some_and(|ls| knows(&ls, &address)) {
+                    // Under the lock, so stop() sees what this did.
+                    let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
+                    if !d.load(Ordering::SeqCst) && show(&pane, Some(&address)) {
+                        *s = Some(pane);
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+        Viewer { done, shown }
     }
-    false
+
+    /// The pane shows its own terminal again.
+    fn stop(self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(pane) = self.shown.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            show(&pane, None);
+        }
+    }
 }
 
 /// Shows a terminal in the pane in place of its own; None: its own again.
@@ -258,13 +297,18 @@ fn show(pane: &str, terminal: Option<&str>) -> bool {
     if let Some(t) = terminal {
         args["terminal"] = t.into();
     }
-    Command::new(app)
-        .args(["do", "terminal.show", &args.to_string()])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let args = args.to_string();
+    within(5, move || {
+        let status = Command::new(app)
+            .args(["do", "terminal.show", &args])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()?;
+        Some(status.success())
+    })
+    .unwrap_or(false)
 }
 
 fn state(address: &str) -> Option<Value> {
@@ -273,23 +317,27 @@ fn state(address: &str) -> Option<Value> {
     Some(r.get("terminal").cloned().unwrap_or(r))
 }
 
-fn live(address: &str) -> bool {
-    state(address).is_some_and(|t| t["state"] == "live")
-}
-
-/// Waits for the program to end; its exit code.
-fn ended(address: &str) -> i32 {
-    let mut misses = 0;
-    loop {
+/// After hc attach: the program's exit code once it has ended. None while it runs
+/// on (a detach, or attach lost its line), and when hc can't say within a minute:
+/// nothing waits blind for an agent that waits for you.
+fn settled(address: &str) -> Option<i32> {
+    let mut live = 0;
+    for _ in 0..240 {
         match state(address) {
-            Some(t) if t["state"] == "live" => misses = 0,
-            Some(t) => return t["exit_code"].as_i64().map(|c| c as i32).unwrap_or(1),
-            // hc restarting, or the network: give it a minute.
-            None if misses < 60 => misses += 1,
-            None => return 1,
+            // An exit can take a moment to show.
+            Some(t) if t["state"] == "live" => {
+                live += 1;
+                if live == 8 {
+                    return None;
+                }
+            }
+            Some(t) => return Some(t["exit_code"].as_i64().map(|c| c as i32).unwrap_or(1)),
+            // hc restarting, or the network.
+            None => live = 0,
         }
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(250));
     }
+    None
 }
 
 #[cfg(test)]
