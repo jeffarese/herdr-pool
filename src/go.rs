@@ -1,7 +1,7 @@
 //! `hp go PROGRAM ...`: the agent you start at your terminal runs where the
 //! pool has room, as if it ran here. It works in a tree holding your work tree
-//! as it is, shows in this terminal (in Herdr, in this very pane, so pasting
-//! an image works), knows what your sessions learned about the project, and
+//! as it is, shows in this terminal (in Herdr, the agent's own terminal in
+//! this very pane), knows what your sessions learned about the project, and
 //! when it ends its work lands in your work tree and what it learned comes
 //! back. Exit code 3, quickly and silently, means: start it here, natively.
 
@@ -22,9 +22,9 @@ pub const HELP: &str = "hp go [--on M] [--why] -- PROGRAM [ARGS...]
 
 For your shell: an interactive claude, agp or codex starts where the pool
 has room. It works in a tree holding your work tree as it is now and shows
-in this terminal: in Herdr in this same pane, pasting images included;
-elsewhere through hc attach (ctrl+\\ detaches; it keeps running). With
-Claude Code it knows what your sessions learned about the project. When it
+in this terminal through hc attach (ctrl+\\ detaches; it keeps running);
+in Herdr, this pane shows the agent's own terminal. With Claude Code it
+knows what your sessions learned about the project. When it
 ends, its commits and changes land in your work tree as if it had worked
 here, or stay on branch pool/<job> where yours changed in the way, and
 what it learned joins the project's memory.
@@ -83,28 +83,24 @@ pub fn go(argv: &[String]) -> Result<i32> {
             return Ok(HERE);
         }
     };
-    let code = match herdr_pane() {
-        Some(pane) if seen(&started.address) && show(&pane, Some(&started.address)) => {
-            println!(
-                "{} runs on {}, shown here. Back here when it ends.",
-                started.job, started.machine
-            );
-            let code = ended(&started.address);
-            show(&pane, None);
-            code
-        }
-        _ => {
-            let _ = Command::new(hc::binary()).args(["attach", &started.address]).status();
-            if live(&started.address) {
-                println!(
-                    "{} keeps running on {}: hc attach {} to go back, hp pull {} --apply when it's done",
-                    started.job, started.machine, started.address, started.job
-                );
-                return Ok(0);
-            }
-            ended(&started.address)
-        }
-    };
+    // In Herdr the pane shows the agent's own terminal. hc attach runs under it all
+    // the same: whichever of the two Herdr gives the keys to, they reach the agent.
+    let pane = herdr_pane().filter(|p| seen(&started.address) && show(p, Some(&started.address)));
+    if pane.is_some() {
+        println!("{} runs on {}, shown here. Back here when it ends.", started.job, started.machine);
+    }
+    let _ = Command::new(hc::binary()).args(["attach", &started.address]).status();
+    if let Some(p) = &pane {
+        show(p, None);
+    }
+    if live(&started.address) {
+        println!(
+            "{} keeps running on {}: hc attach {} to go back, hp pull {} --apply when it's done",
+            started.job, started.machine, started.address, started.job
+        );
+        return Ok(0);
+    }
+    let code = ended(&started.address);
     if let Err(e) = jobs::land(&started.job) {
         eprintln!("hp go: {}", e.msg);
     }
