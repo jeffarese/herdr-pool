@@ -18,8 +18,10 @@ mod discover;
 mod exec;
 mod fleet;
 mod git;
+mod go;
 mod hc;
 mod jobs;
+mod memory;
 mod mirror;
 mod onboard;
 mod out;
@@ -56,6 +58,7 @@ const GROUPS: &[(&str, &[Command])] = &[
         "Start work",
         &[
             ("run", "<prog> [task]", "start an agent or a command where there is room"),
+            ("go", "-- <agent> [args...]", "your terminal's claude, agp or codex, there and back"),
             #[cfg(unix)]
             ("exec", "-- <cmd> [args...]", "run a check from a shared agent worktree"),
             ("test", "[-- cmd]", "one test suite split across machines"),
@@ -185,6 +188,7 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
         "capabilities" => capabilities::command(rest),
         "status" | "st" => fleet::status(rest),
         "run" => jobs::run(rest),
+        "go" => go::go(rest),
         #[cfg(unix)]
         "exec" => exec::command(rest),
         #[cfg(unix)]

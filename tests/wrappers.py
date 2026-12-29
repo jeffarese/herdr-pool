@@ -153,8 +153,12 @@ def launch(host, *argv, parent=False, watch=False, source="studio"):
 
 
 def codex(host, *argv):
-    """Codex is told to trust this one work tree, and nothing else."""
-    return ["codex", "--no-daemon", "-c", 'projects={"%s"={trust_level="trusted"}}' % host.agent, *argv]
+    """Codex is told to trust this one work tree, and nothing else, and may
+    write its Git folder: the pool's mirror of the repository."""
+    tree = Path(host.agent)
+    mirror = tree.parents[2] / "repos" / (tree.parent.name + ".git")
+    return ["codex", "--no-daemon", "-c", 'projects={"%s"={trust_level="trusted"}}' % host.agent,
+            "-c", 'sandbox_workspace_write.writable_roots=["%s"]' % mirror, *argv]
 
 
 def start(host, command, *, login=False, interactive=False, shell="/bin/bash", agent=False, cwd=None,

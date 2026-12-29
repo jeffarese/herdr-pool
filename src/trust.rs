@@ -50,6 +50,18 @@ pub fn codex(dir: &str) -> [String; 2] {
     ["-c".into(), format!("projects={{{key}={{trust_level=\"trusted\"}}}}")]
 }
 
+/// What lets Codex write the git folder of the pool tree at `dir` (the
+/// repository's mirror under the same root), which a workspace-write sandbox
+/// would close: commits there would fail. None for a folder that isn't one.
+pub fn codex_git(dir: &str, key: &str) -> Option<[String; 2]> {
+    let (root, rest) = dir.trim_end_matches('/').rsplit_once(&format!("/trees/{key}/"))?;
+    if root.is_empty() || rest.is_empty() || rest.contains('/') || !crate::repos::is_key(key) {
+        return None;
+    }
+    let mirror = serde_json::Value::from(format!("{root}/repos/{key}.git"));
+    Some(["-c".into(), format!("sandbox_workspace_write.writable_roots=[{mirror}]")])
+}
+
 pub enum Trust {
     /// Recorded before (here or by Claude Code itself).
     Already,

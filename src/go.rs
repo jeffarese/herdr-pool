@@ -1,0 +1,276 @@
+//! `hp go PROGRAM ...`: the agent you start at your terminal runs where the
+//! pool has room, as if it ran here. It works in a tree holding your work tree
+//! as it is, shows in this terminal (in Herdr, in this very pane, so pasting
+//! an image works), knows what your sessions learned about the project, and
+//! when it ends its work lands in your work tree and what it learned comes
+//! back. Exit code 3, quickly and silently, means: start it here, natively.
+
+use crate::args;
+use crate::config;
+use crate::error::Result;
+use crate::git::Repo;
+use crate::hc::{self, Hc};
+use crate::jobs;
+use serde_json::{json, Value};
+use std::process::Command;
+use std::time::Duration;
+
+/// Start it here instead: your shell runs the program itself.
+pub const HERE: i32 = 3;
+
+pub const HELP: &str = "hp go [--on M] [--why] -- PROGRAM [ARGS...]
+
+For your shell: an interactive claude, agp or codex starts where the pool
+has room. It works in a tree holding your work tree as it is now and shows
+in this terminal: in Herdr in this same pane, pasting images included;
+elsewhere through hc attach (ctrl+\\ detaches; it keeps running). With
+Claude Code it knows what your sessions learned about the project. When it
+ends, its commits and changes land in your work tree as if it had worked
+here, or stay on branch pool/<job> where yours changed in the way, and
+what it learned joins the project's memory.
+
+It exits 3 at once, saying nothing, when the program should start here:
+not at a terminal, inside an agent, outside a Git repository, a print,
+resume, continue, help, version or other subcommand run, local files named
+in its options, go = false in the config, or this machine has most room.
+
+  --on M   on this machine (local: start here)
+  --why    say why it starts here
+
+  # ~/.zshrc: claude starts in the pool when that's better (same for codex, agp)
+  claude() { hp go -- claude \"$@\"; local s=$?; [ $s = 3 ] || return $s; command claude \"$@\"; }";
+
+pub fn go(argv: &[String]) -> Result<i32> {
+    let a = args::parse(argv, &["why"], &["on"], true)?;
+    if a.rest.is_empty() {
+        println!("{HELP}");
+        return Ok(if a.flag("help") { 0 } else { 2 });
+    }
+    let here = |why: &str| {
+        if a.flag("why") {
+            eprintln!("hp go: here: {why}");
+        }
+        Ok(HERE)
+    };
+    // SAFETY: isatty only reads the descriptor's state.
+    let tty = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
+    if let Some(why) = stays(&a.rest, |k| std::env::var(k).ok().filter(|v| !v.is_empty()), tty) {
+        return here(why);
+    }
+    // Never a reason your agent doesn't start.
+    let Ok(cfg) = config::load() else { return here("the config doesn't load") };
+    let Some(repo) = std::env::current_dir().ok().and_then(|d| Repo::find(&d)) else {
+        return here("outside a Git repository");
+    };
+    if !cfg.repo(&repo.names, &repo.root).go.unwrap_or(cfg.defaults.go) {
+        return here("go = false in the config");
+    }
+    if a.value("on").is_some_and(|m| m == crate::pool::LOCAL) {
+        return here("--on local");
+    }
+    let mut run = vec!["--raw".to_string()];
+    if let Some(on) = a.value("on") {
+        run.extend(["--on".into(), on.into()]);
+    }
+    run.push("--".into());
+    run.extend(a.rest.iter().cloned());
+    let parsed = args::parse(&run, &jobs::RUN_FLAGS, &jobs::RUN_OPTIONS, true)?;
+    let started = match jobs::start(&parsed, true) {
+        Ok(Some(mut s)) if !s.is_empty() => s.remove(0),
+        Ok(_) => return here("this machine has the most room"),
+        Err(e) => {
+            eprintln!("hp go: {}; starting it here", e.msg.lines().next().unwrap_or("the pool didn't answer"));
+            return Ok(HERE);
+        }
+    };
+    let code = match herdr_pane() {
+        Some(pane) if show(&pane, Some(&started.address)) => {
+            println!(
+                "{} runs on {}, shown here. Back here when it ends.",
+                started.job, started.machine
+            );
+            let code = ended(&started.address);
+            show(&pane, None);
+            code
+        }
+        _ => {
+            let _ = Command::new(hc::binary()).args(["attach", &started.address]).status();
+            if live(&started.address) {
+                println!(
+                    "{} keeps running on {}: hc attach {} to go back, hp pull {} --apply when it's done",
+                    started.job, started.machine, started.address, started.job
+                );
+                return Ok(0);
+            }
+            ended(&started.address)
+        }
+    };
+    if let Err(e) = jobs::land(&started.job) {
+        eprintln!("hp go: {}", e.msg);
+    }
+    // 3 is ours.
+    Ok(if code == HERE { 1 } else { code })
+}
+
+/// Why this program, with these words, starts here; None: try the pool.
+pub fn stays(program: &[String], env: impl Fn(&str) -> Option<String>, tty: bool) -> Option<&'static str> {
+    if !tty {
+        return Some("not at a terminal");
+    }
+    if env("HERDR_POOL_GO").is_some_and(|v| matches!(v.as_str(), "0" | "off" | "no" | "false")) {
+        return Some("HERDR_POOL_GO is off");
+    }
+    if ["CLAUDECODE", "CODEX_SANDBOX", "CODEX_THREAD_ID", "HERDR_POOL_SHELL_DIR"].iter().any(|k| env(k).is_some()) {
+        return Some("inside an agent");
+    }
+    let tool = crate::readiness::basename(&program[0]);
+    let words = &program[1..];
+    match tool {
+        "claude" => claude(words, &[]),
+        "agp" => match first_word(words, AGP_VALUES) {
+            Some(i) if words[i] == "codex" => codex(&words[i + 1..]),
+            Some(i) if AGP_COMMANDS.contains(&words[i].as_str()) => Some("a subcommand"),
+            _ => claude(words, AGP_VALUES),
+        },
+        "codex" => codex(words),
+        _ => Some("not claude, agp or codex"),
+    }
+}
+
+const CLAUDE_HERE: &[&str] = &[
+    "-p", "--print", "-c", "--continue", "-r", "--resume", "-v", "--version", "-h", "--help", "--from-pr", "--teleport",
+    "--remote", "--output-format", "--input-format", "--fork-session",
+];
+const CLAUDE_VALUES: &[&str] = &[
+    "--model", "--permission-mode", "--append-system-prompt", "--system-prompt", "--allowedTools", "--allowed-tools",
+    "--disallowedTools", "--disallowed-tools", "--agent", "--agents", "--session-id", "--fallback-model", "--betas",
+    "--max-turns", "--tools", "--effort", "--setting-sources", "--name", "-n",
+];
+/// Options naming a file or folder of this computer.
+const CLAUDE_FILES: &[&str] = &["--add-dir", "--mcp-config", "--settings", "--plugin-dir", "--debug-file", "--system-prompt-file", "--append-system-prompt-file"];
+const CLAUDE_COMMANDS: &[&str] = &[
+    "mcp", "config", "auth", "doctor", "update", "upgrade", "install", "setup-token", "plugin", "plugins",
+    "migrate-installer", "agents", "login", "logout", "remote-control", "ide", "api-key",
+];
+const AGP_VALUES: &[&str] = &["--as", "--policy", "--dock"];
+const AGP_COMMANDS: &[&str] = &[
+    "status", "resets", "reset", "pick", "learn", "settings", "dashboard", "herdr", "dock", "skill", "setup", "add",
+    "exec", "login", "accounts", "rm", "remove", "help", "version",
+];
+const CODEX_HERE: &[&str] = &["-V", "--version", "-h", "--help"];
+const CODEX_VALUES: &[&str] = &["-c", "--config", "-m", "--model", "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval", "--local-provider", "--enable", "--disable"];
+const CODEX_FILES: &[&str] = &["-i", "--image", "-C", "--cd", "--add-dir"];
+const CODEX_COMMANDS: &[&str] = &[
+    "agents", "exec", "e", "review", "login", "logout", "mcp", "mcp-server", "plugin", "app-server", "remote-control",
+    "completion", "update", "doctor", "sandbox", "debug", "resume", "queue", "archive", "delete", "migrate-rollouts",
+    "migrate-nfs-db", "unarchive", "fork", "exec-server", "features", "help", "apply", "a", "cloud", "proto",
+];
+
+fn named(word: &str, list: &[&str]) -> bool {
+    list.iter().any(|o| word == *o || (o.starts_with("--") && word.strip_prefix(o).is_some_and(|r| r.starts_with('='))))
+}
+
+/// The first word that isn't an option or an option's value.
+fn first_word(words: &[String], values: &[&str]) -> Option<usize> {
+    let mut skip = false;
+    for (i, w) in words.iter().enumerate() {
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        if w == "--" {
+            return (i + 1 < words.len()).then_some(i + 1);
+        }
+        if w.starts_with('-') {
+            skip = values.contains(&w.as_str());
+            continue;
+        }
+        return Some(i);
+    }
+    None
+}
+
+fn claude(words: &[String], more: &[&str]) -> Option<&'static str> {
+    if words.iter().any(|w| named(w, CLAUDE_HERE)) {
+        return Some("a print, resume, continue, help or version run");
+    }
+    if words.iter().any(|w| named(w, CLAUDE_FILES)) {
+        return Some("its options name files of this computer");
+    }
+    let values: Vec<&str> = CLAUDE_VALUES.iter().chain(more).copied().collect();
+    match first_word(words, &values) {
+        Some(i) if CLAUDE_COMMANDS.contains(&words[i].as_str()) => Some("a subcommand"),
+        _ => None,
+    }
+}
+
+fn codex(words: &[String]) -> Option<&'static str> {
+    if words.iter().any(|w| named(w, CODEX_HERE)) {
+        return Some("a help or version run");
+    }
+    if words.iter().any(|w| named(w, CODEX_FILES)) {
+        return Some("its options name files of this computer");
+    }
+    match first_word(words, CODEX_VALUES) {
+        Some(i) if CODEX_COMMANDS.contains(&words[i].as_str()) => Some("a subcommand"),
+        _ => None,
+    }
+}
+
+/// The Herdr pane this terminal is in, when the Herdr app shows it.
+fn herdr_pane() -> Option<String> {
+    let me = std::env::var("HC_TERMINAL_ID").ok().filter(|t| !t.is_empty())?;
+    let app = hc::on_path("herdr-app")?;
+    let out = Command::new(app).arg("ls").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+    let ls: Value = serde_json::from_slice(&out.stdout).ok()?;
+    pane_of(&ls, &me)
+}
+
+fn pane_of(ls: &Value, terminal: &str) -> Option<String> {
+    ls["spaces"].as_array()?.iter().filter(|s| s["machine"].is_null()).flat_map(|s| s["tabs"].as_array().into_iter().flatten()).find_map(|t| {
+        t["terminals"].as_array()?.iter().find(|x| x["terminal"] == terminal)?["pane"].as_str().map(String::from)
+    })
+}
+
+/// Shows a terminal in the pane in place of its own; None: its own again.
+fn show(pane: &str, terminal: Option<&str>) -> bool {
+    let Some(app) = hc::on_path("herdr-app") else { return false };
+    let mut args = json!({"pane": pane});
+    if let Some(t) = terminal {
+        args["terminal"] = t.into();
+    }
+    Command::new(app)
+        .args(["do", "terminal.show", &args.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn state(address: &str) -> Option<Value> {
+    let mut hc = Hc::connect().ok()?;
+    let r = hc.call("terminal.get", json!({"terminal": address})).ok()?;
+    Some(r.get("terminal").cloned().unwrap_or(r))
+}
+
+fn live(address: &str) -> bool {
+    state(address).is_some_and(|t| t["state"] == "live")
+}
+
+/// Waits for the program to end; its exit code.
+fn ended(address: &str) -> i32 {
+    let mut misses = 0;
+    loop {
+        match state(address) {
+            Some(t) if t["state"] == "live" => misses = 0,
+            Some(t) => return t["exit_code"].as_i64().map(|c| c as i32).unwrap_or(1),
+            // hc restarting, or the network: give it a minute.
+            None if misses < 60 => misses += 1,
+            None => return 1,
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod tests;

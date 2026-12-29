@@ -41,6 +41,11 @@ pub struct Defaults {
     /// Files and folders of your home folder that agent hosts keep a copy of
     /// (see mirror.rs).
     pub mirror: Vec<String>,
+    /// What agents learn about a project (Claude Code's project memory)
+    /// follows the repository to every host and back (see memory.rs).
+    pub memory: bool,
+    /// `hp go` may start your terminal's agents elsewhere (see go.rs).
+    pub go: bool,
 }
 
 impl Default for Defaults {
@@ -60,6 +65,8 @@ impl Default for Defaults {
             tail: 30,
             trust: true,
             mirror: Vec::new(),
+            memory: true,
+            go: true,
         }
     }
 }
@@ -92,6 +99,10 @@ pub struct RepoConf {
     pub setup_when: Option<Vec<String>>,
     /// The test command, with `{shard}` and `{total}`.
     pub test: Option<String>,
+    /// Whether project memory follows this repository (default: `memory`).
+    pub memory: Option<bool>,
+    /// Whether `hp go` may start this repository's agents elsewhere.
+    pub go: Option<bool>,
 }
 
 pub fn dir() -> PathBuf {
@@ -152,6 +163,8 @@ impl Config {
             setup: mine.setup.or(own.setup),
             setup_when: mine.setup_when.or(own.setup_when),
             test: mine.test.or(own.test),
+            memory: mine.memory.or(own.memory),
+            go: mine.go.or(own.go),
         }
     }
 }
@@ -212,6 +225,8 @@ pub const HELP: &str = "~/.config/herdr-pool/config.toml (all optional):
   tail = 30               lines shown from a failed shard
   trust = true            Claude Code and Codex trust pool trees (false: ask)
   mirror = [\"~/.claude/CLAUDE.md\"]   your files and folders agent hosts follow
+  memory = true           agents' project memory follows repositories to hosts
+  go = true               hp go may start your terminal's agents elsewhere
 
   [machine.studio]        an hc machine name (`local` is this one)
   max_agents = 12
@@ -226,6 +241,8 @@ pub const HELP: &str = "~/.config/herdr-pool/config.toml (all optional):
   setup = \"npm ci\"        from the lockfile by default, \"\" to disable
   setup_when = [\"package-lock.json\"]
   test = \"npx vitest run --shard={shard}/{total}\"
+  memory = false          this project's memory stays on this computer
+  go = false              hp go starts this project's agents here
 
 The four limits can also be set per machine. Shared work uses the stricter
 of these limits and the computer's own settings in hp panel.
