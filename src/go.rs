@@ -84,7 +84,7 @@ pub fn go(argv: &[String]) -> Result<i32> {
         }
     };
     let code = match herdr_pane() {
-        Some(pane) if show(&pane, Some(&started.address)) => {
+        Some(pane) if seen(&started.address) && show(&pane, Some(&started.address)) => {
             println!(
                 "{} runs on {}, shown here. Back here when it ends.",
                 started.job, started.machine
@@ -216,19 +216,43 @@ fn codex(words: &[String]) -> Option<&'static str> {
     }
 }
 
+/// What the Herdr app's window holds, when it runs.
+fn herdr_ls() -> Option<Value> {
+    let app = hc::on_path("herdr-app")?;
+    let out = Command::new(app).arg("ls").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
 /// The Herdr pane this terminal is in, when the Herdr app shows it.
 fn herdr_pane() -> Option<String> {
     let me = std::env::var("HC_TERMINAL_ID").ok().filter(|t| !t.is_empty())?;
-    let app = hc::on_path("herdr-app")?;
-    let out = Command::new(app).arg("ls").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
-    let ls: Value = serde_json::from_slice(&out.stdout).ok()?;
-    pane_of(&ls, &me)
+    pane_of(&herdr_ls()?, &me)
+}
+
+/// The terminals of this computer's spaces.
+fn here(ls: &Value) -> impl Iterator<Item = &Value> + '_ {
+    ls["spaces"].as_array().into_iter().flatten().filter(|s| s["machine"].is_null()).flat_map(|s| s["tabs"].as_array().into_iter().flatten()).flat_map(|t| t["terminals"].as_array().into_iter().flatten())
 }
 
 fn pane_of(ls: &Value, terminal: &str) -> Option<String> {
-    ls["spaces"].as_array()?.iter().filter(|s| s["machine"].is_null()).flat_map(|s| s["tabs"].as_array().into_iter().flatten()).find_map(|t| {
-        t["terminals"].as_array()?.iter().find(|x| x["terminal"] == terminal)?["pane"].as_str().map(String::from)
-    })
+    here(ls).find(|x| x["terminal"] == terminal)?["pane"].as_str().map(String::from)
+}
+
+/// Whether the window lists the terminal at address: one of its own, or a sub-agent.
+fn knows(ls: &Value, address: &str) -> bool {
+    here(ls).any(|x| x["terminal"] == address || x["sub_agents"].as_array().is_some_and(|a| a.iter().any(|s| s == address)))
+}
+
+/// Herdr answers ok to terminal.show for a terminal its window doesn't know, and shows
+/// nothing; it learns of a remote one a moment after it starts. Wait for that, up to 15 s.
+fn seen(address: &str) -> bool {
+    for _ in 0..60 {
+        if herdr_ls().is_some_and(|ls| knows(&ls, address)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    false
 }
 
 /// Shows a terminal in the pane in place of its own; None: its own again.
