@@ -92,8 +92,9 @@ pub fn go(argv: &[String]) -> Result<i32> {
     // hc attach brings it here at once, in Herdr too, where the pane also shows the
     // agent's own terminal once the window knows it. Whichever of the two Herdr gives
     // the keys to, they reach the agent, and Ctrl+C is only a key for it.
-    let viewer = herdr_pane().map(|pane| Viewer::start(pane, started.address.clone()));
+    let viewer = in_herdr().then(|| Viewer::start(started.address.clone()));
     let _ = Command::new(hc::binary()).args(["attach", &started.address]).status();
+    swallow_replies();
     if let Some(v) = viewer {
         v.stop();
     }
@@ -231,6 +232,11 @@ fn herdr_ls() -> Option<Value> {
     })
 }
 
+/// Whether this terminal may be in a Herdr pane.
+fn in_herdr() -> bool {
+    std::env::var("HC_TERMINAL_ID").is_ok_and(|t| !t.is_empty()) && hc::on_path("herdr-app").is_some()
+}
+
 /// The Herdr pane this terminal is in, when the Herdr app shows it.
 fn herdr_pane() -> Option<String> {
     let me = std::env::var("HC_TERMINAL_ID").ok().filter(|t| !t.is_empty())?;
@@ -260,18 +266,21 @@ struct Viewer {
 }
 
 impl Viewer {
-    fn start(pane: String, address: String) -> Viewer {
+    fn start(address: String) -> Viewer {
         let done = Arc::new(AtomicBool::new(false));
         let shown = Arc::new(Mutex::new(None));
         let (d, s) = (done.clone(), shown.clone());
         std::thread::spawn(move || {
             let end = Instant::now() + Duration::from_secs(15);
+            let Some(pane) = herdr_pane() else { return };
             while Instant::now() < end && !d.load(Ordering::SeqCst) {
                 if herdr_ls().is_some_and(|ls| knows(&ls, &address)) {
-                    // Under the lock, so stop() sees what this did.
+                    // Under the lock, so stop() sees it; noted first, so that a show
+                    // that took too long is undone all the same.
                     let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
-                    if !d.load(Ordering::SeqCst) && show(&pane, Some(&address)) {
-                        *s = Some(pane);
+                    if !d.load(Ordering::SeqCst) {
+                        *s = Some(pane.clone());
+                        show(&pane, Some(&address));
                     }
                     return;
                 }
@@ -297,19 +306,53 @@ fn show(pane: &str, terminal: Option<&str>) -> bool {
     if let Some(t) = terminal {
         args["terminal"] = t.into();
     }
-    let args = args.to_string();
-    within(5, move || {
-        let status = Command::new(app)
-            .args(["do", "terminal.show", &args])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .ok()?;
-        Some(status.success())
-    })
-    .unwrap_or(false)
+    let Ok(mut child) = Command::new(app)
+        .args(["do", "terminal.show", &args.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    // A stuck window: stop asking rather than have it act later.
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
+
+/// When hc attach lets go of the terminal, replies to what the agent asked it
+/// (colours, device attributes) can still come in: they would show at the prompt,
+/// or reach the next program as if typed. Swallow them.
+#[cfg(unix)]
+fn swallow_replies() {
+    let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: tcgetattr fills term when it returns 0; the rest only reads it.
+    unsafe {
+        if libc::tcgetattr(0, term.as_mut_ptr()) != 0 {
+            return;
+        }
+        let saved = term.assume_init();
+        let mut quiet = saved;
+        quiet.c_lflag &= !(libc::ECHO | libc::ICANON);
+        libc::tcsetattr(0, libc::TCSANOW, &quiet);
+        std::thread::sleep(Duration::from_millis(200));
+        libc::tcflush(0, libc::TCIFLUSH);
+        libc::tcsetattr(0, libc::TCSANOW, &saved);
+    }
+}
+
+#[cfg(not(unix))]
+fn swallow_replies() {}
 
 fn state(address: &str) -> Option<Value> {
     let mut hc = Hc::connect().ok()?;
