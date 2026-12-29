@@ -94,10 +94,11 @@ pub fn go(argv: &[String]) -> Result<i32> {
     // the keys to, they reach the agent, and Ctrl+C is only a key for it.
     let viewer = in_herdr().then(|| Viewer::start(started.address.clone()));
     let _ = Command::new(hc::binary()).args(["attach", &started.address]).status();
-    swallow_replies();
-    if let Some(v) = viewer {
-        v.stop();
-    }
+    swallow_replies(|| {
+        if let Some(v) = viewer {
+            v.stop();
+        }
+    });
     let Some(code) = settled(&started.address) else {
         println!(
             "{} keeps running on {}: hc attach {} to go back, hp pull {} --apply when it's done",
@@ -332,27 +333,35 @@ fn show(pane: &str, terminal: Option<&str>) -> bool {
 
 /// When hc attach lets go of the terminal, replies to what the agent asked it
 /// (colours, device attributes) can still come in: they would show at the prompt,
-/// or reach the next program as if typed. Swallow them.
+/// or reach the next program as if typed. Swallow them, doing meanwhile what
+/// has to happen: with ISIG off, a Ctrl+C held a bit long is swallowed too.
 #[cfg(unix)]
-fn swallow_replies() {
+fn swallow_replies(meanwhile: impl FnOnce()) {
     let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
     // SAFETY: tcgetattr fills term when it returns 0; the rest only reads it.
-    unsafe {
+    let saved = unsafe {
         if libc::tcgetattr(0, term.as_mut_ptr()) != 0 {
-            return;
+            return meanwhile();
         }
-        let saved = term.assume_init();
-        let mut quiet = saved;
-        quiet.c_lflag &= !(libc::ECHO | libc::ICANON);
-        libc::tcsetattr(0, libc::TCSANOW, &quiet);
-        std::thread::sleep(Duration::from_millis(200));
+        term.assume_init()
+    };
+    let mut quiet = saved;
+    quiet.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG);
+    // SAFETY: plain termios calls on stdin with values tcgetattr gave.
+    unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) };
+    let start = Instant::now();
+    meanwhile();
+    std::thread::sleep(Duration::from_millis(200).saturating_sub(start.elapsed()));
+    unsafe {
         libc::tcflush(0, libc::TCIFLUSH);
         libc::tcsetattr(0, libc::TCSANOW, &saved);
     }
 }
 
 #[cfg(not(unix))]
-fn swallow_replies() {}
+fn swallow_replies(meanwhile: impl FnOnce()) {
+    meanwhile();
+}
 
 fn state(address: &str) -> Option<Value> {
     let mut hc = Hc::connect().ok()?;
