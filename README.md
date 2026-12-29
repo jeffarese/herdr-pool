@@ -140,9 +140,8 @@ claude() { hp go -- claude "$@"; local s=$?; [ $s = 3 ] || return $s; command cl
 
 - It works in a tree holding your work tree as it is now, uncommitted changes included,
   and with Claude Code it knows what your sessions learned about the project.
-- It shows in the same place. In Herdr, the remote terminal takes this very pane, so
-  pasting an image or dropping a file reaches the other machine; anywhere else, through
-  `hc attach` (`ctrl+\` detaches and leaves it running).
+- It shows in the same place, through `hc attach` (`ctrl+\` detaches and leaves it
+  running); in Herdr, the pane also shows the agent's own terminal.
 - When it ends, its work lands in your work tree as if it had worked here: its commits
   fast-forward your branch and its uncommitted changes become yours. Where yours changed
   in the way, nothing is merged behind your back: its work stays on branch

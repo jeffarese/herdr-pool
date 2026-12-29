@@ -70,3 +70,25 @@ fn the_pane_is_the_one_holding_this_terminal_here() {
     assert_eq!(pane_of(&ls, "t4x8").as_deref(), Some("p2"));
     assert_eq!(pane_of(&ls, "t9"), None);
 }
+
+#[test]
+fn a_stuck_window_does_not_hold_hp_go() {
+    assert_eq!(within(5, || Some(7)), Some(7));
+    let started = std::time::Instant::now();
+    assert_eq!(within(1, || { std::thread::sleep(std::time::Duration::from_secs(3)); Some(7) }), None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn a_remote_agent_is_shown_once_the_window_lists_it() {
+    let ls = serde_json::json!({"spaces": [
+        {"machine": null, "tabs": [{"terminals": [
+            {"terminal": "t4y7", "pane": "p1", "sub_agents": ["isengard/t1dq"]},
+            {"terminal": "t4y8", "pane": "p2", "sub_agents": []},
+        ]}]},
+    ]});
+    assert!(knows(&ls, "isengard/t1dq"));
+    assert!(knows(&ls, "t4y8"));
+    assert!(!knows(&ls, "isengard/t1ds"));
+    assert!(!knows(&serde_json::json!({}), "isengard/t1dq"));
+}
