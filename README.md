@@ -128,6 +128,32 @@ You can use `hc wait --children any` there. See [working with hc](#working-with-
   or repeating the check. For a lost reply, inspect the terminal before
   retrying.
 
+## From your terminal
+
+You type `claude` in a repository, and the laptop is busy. `hp go` starts it where
+the pool has room instead, as if it ran here:
+
+```zsh
+# ~/.zshrc: a function, so Herdr's launcher and your aliases get it too
+claude() { hp go -- claude "$@"; local s=$?; [ $s = 3 ] || return $s; command claude "$@"; }
+```
+
+- It works in a tree holding your work tree as it is now, uncommitted changes included,
+  and with Claude Code it knows what your sessions learned about the project.
+- It shows in the same place. In Herdr, the remote terminal takes this very pane, so
+  pasting an image or dropping a file reaches the other machine; anywhere else, through
+  `hc attach` (`ctrl+\` detaches and leaves it running).
+- When it ends, its work lands in your work tree as if it had worked here: its commits
+  fast-forward your branch and its uncommitted changes become yours. Where yours changed
+  in the way, nothing is merged behind your back: its work stays on branch
+  `pool/<job>`. What it learned joins the project's memory and its tree is given back.
+
+`hp go` exits 3 at once and prints nothing when it should start here: not at a
+terminal (scripts and pipes), inside an agent, outside a Git repository, a print,
+resume, continue, help, version or other subcommand run, options that name files of
+this computer, `go = false` for all or one repository, or this machine has the most
+room. `hp go --why` says which. `agp` and `codex` work the same way.
+
 ## Install
 
 For [native Windows x64](#native-windows-x64), use the PowerShell installer in this checkout.
@@ -220,10 +246,28 @@ total). If the list has a login or a file with a key in it, nothing is sent and 
 says which one. With AGP, the accounts that share `~/.claude` and `~/.codex` there see
 the files. Windows hosts don't take part yet.
 
+**What your sessions learned.** Claude Code keeps what it learns about a project
+(its memory: `MEMORY.md` and the notes it links) in `~/.claude/projects/<repository>/memory`,
+keyed by the repository's folder. A pool tree is another folder, often on another
+computer, so its agent would start without it, and what it learned would stay there.
+When you `run` Claude Code or `agp` in a tree, the host's copy for that repository is
+brought up to date with yours first, and `pull` and `rm` bring back what the agent
+wrote. Every merge happens here, one at a time per repository, against the last copy
+both sides agreed on: a note changed on one side wins; changed on both, `MEMORY.md`
+keeps the lines of both and another note keeps yours, with the other side's copy saved
+beside it (`name.from-<machine>-<hash>.md`). A note deleted there is kept here in
+`~/.local/state/herdr-pool/memory`. A note that looks like it holds a key stays here.
+`--project DIR` shares the memory of another checkout of the same work (Colony passes
+the person's checkout for its seats' clones). `memory = false`, for all or one
+repository, keeps it home.
+
 **Codex's folder trust.** Codex asks too, and a trusted folder's settings can run
 code without a model request. When you `run codex` or `run agp codex` in a pool tree, herdr-pool passes
 that one tree as trusted for that run (`-c 'projects={"<tree>"={trust_level="trusted"}}'`).
-Codex's config doesn't change. `trust = false` turns this off too. An hc template that
+Codex's config doesn't change. Its Git folder is the pool's mirror, outside the tree,
+so herdr-pool also lets a workspace-write sandbox write there (`sandbox_workspace_write.writable_roots`),
+or Codex couldn't commit; a run that sets `writable_roots` itself keeps its own.
+`trust = false` turns this off too. An hc template that
 starts Codex can't take the flag, so answer it with `hc attach <address>`.
 
 ## A session

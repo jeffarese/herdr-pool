@@ -9,8 +9,9 @@ use crate::capacity;
 use crate::context::JobContext;
 use crate::config::{self, Config};
 use crate::error::{Error, Result};
-use crate::git::{Repo, Snap};
+use crate::git::{Landed, Repo, Snap};
 use crate::hc::{self, Hc};
+use crate::memory;
 use crate::out;
 use crate::placement::{self, Planner, Slot, Source};
 use crate::pool::{self, Kind, World, BASE, JOB, KIND, PROBE_LABEL, TREE};
@@ -40,6 +41,8 @@ roles and login checks. See hp help sharing for a walkthrough.
   --on M           this machine (`local` is this one)
   --needs T        only machines tagged T (repeatable)
   --require F      require a verified capability (see capabilities --help)
+  --project DIR    the agent shares the project memory of the repository at
+                   DIR here (default: the one you run from); see memory
   --count N        N copies (name-1..N), each placed on its own
   --here           no work tree: run in this folder
   --cwd DIR        no work tree: run in DIR on that machine
@@ -52,14 +55,23 @@ roles and login checks. See hp help sharing for a walkthrough.
   --wait-slot[=S]  wait up to S seconds (default 600) for room
   --json           JSON output";
 
+pub const RUN_FLAGS: [&str; 9] = ["here", "clean", "fresh", "no-setup", "raw", "keep", "outlive", "wait-slot", "json"];
+pub const RUN_OPTIONS: [&str; 7] = ["name", "on", "needs", "count", "cwd", "require", "project"];
+
 pub fn run(argv: &[String]) -> Result<i32> {
-    let flags = ["here", "clean", "fresh", "no-setup", "raw", "keep", "outlive", "wait-slot", "json"];
-    let a = args::parse(argv, &flags, &["name", "on", "needs", "count", "cwd", "require"], true)?;
+    let a = args::parse(argv, &RUN_FLAGS, &RUN_OPTIONS, true)?;
     if a.flag("help") || a.rest.is_empty() {
         println!("{RUN_HELP}");
         return Ok(if a.flag("help") { 0 } else { 2 });
     }
-    let mut requirements = crate::capabilities::Requirements::from_args(&a)?;
+    start(&a, false)?;
+    Ok(0)
+}
+
+/// Starts what `hp run` was asked to. For `hp go` (`go`): None when this
+/// machine has the most room, so it starts here, natively; nothing printed.
+pub(crate) fn start(a: &args::Args, go: bool) -> Result<Option<Vec<Started>>> {
+    let mut requirements = crate::capabilities::Requirements::from_args(a)?;
     let cfg = config::load()?;
     let wait = if a.flag("wait-slot") { Some(a.num::<f64>("wait-slot")?.unwrap_or(600.0)) } else { None };
     let until = placement::wait_until(wait)?;
@@ -116,10 +128,16 @@ pub fn run(argv: &[String]) -> Result<i32> {
         return Err(Error::usage("choose a short --name without credential or account details"));
     }
     let agent = (kind == Kind::Agent).then_some(resolved.name()).filter(|name| activity::safe_name(name));
+    let memory = follows_memory(&cfg, claude, repo.as_ref(), a.value("project"))?;
     let mut started = Vec::new();
+    let mut native = false;
     let result = (1..=count).try_for_each(|n| -> Result<()> {
         let mut place = place(&mut planner, &mut world, n > 1)
             .inspect_err(|_| planner.report_failure(a.flag("json") && started.is_empty()))?;
+        if go && world.machines[place.index].on.is_none() {
+            native = true;
+            return Ok(());
+        }
         if let Some(r) = repo.as_ref().filter(|_| snap.is_none()) {
             let s = ui::spin("Taking a snapshot of your work tree");
             let taken = r.snapshot(a.flag("clean"))?;
@@ -151,9 +169,11 @@ pub fn run(argv: &[String]) -> Result<i32> {
             footer: !a.flag("raw"),
             keep: a.flag("keep"),
             outlive: a.flag("outlive"),
+            subdir: if go { repo.as_ref().zip(snap.as_ref()).and_then(|(r, s)| r.folder_in(&here, &s.sha)) } else { None },
+            memory: memory.as_ref(),
         };
         let done = launch.start(&mut Hc::connect()?, &world, &mut place, &cfg)?;
-        match (a.flag("json"), ui::pretty()) {
+        match (a.flag("json") || go, ui::pretty()) {
             (true, _) => {}
             (false, true) => done.card(kind),
             (false, false) => println!("{}", done.line()),
@@ -168,7 +188,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
     result.map_err(|e| {
         if started.is_empty() { e } else { e.context(&format!("started {} of {count} copies", started.len())) }
     })?;
-    Ok(0)
+    Ok((!native).then_some(started))
 }
 
 fn selection_error(e: Error, until: Option<Instant>) -> Error {
@@ -240,12 +260,46 @@ struct Launch<'a> {
     footer: bool,
     keep: bool,
     outlive: bool,
+    /// For hp go: the folder of the tree matching where you are in yours.
+    subdir: Option<String>,
+    /// Claude Code's project memory here, and who reads it on the host.
+    memory: Option<&'a (std::path::PathBuf, memory::Reader)>,
 }
 
-struct Started {
-    job: String,
-    address: String,
-    machine: String,
+/// Where the memory an agent shares lives here: Claude Code only, in a tree,
+/// unless the config keeps it home. `--project` names another repository's.
+fn follows_memory(
+    cfg: &Config,
+    claude: Option<Via<'_>>,
+    repo: Option<&Repo>,
+    project: Option<&str>,
+) -> Result<Option<(std::path::PathBuf, memory::Reader)>> {
+    if project.is_some() && repo.is_none() {
+        return Err(Error::usage("--project needs a work tree: leave out --here and --cwd"));
+    }
+    let (Some(via), Some(repo)) = (claude, repo) else { return Ok(None) };
+    let (dir, names) = match project {
+        Some(p) => {
+            let path = std::path::Path::new(p);
+            let found = Repo::find(path).ok_or_else(|| Error::usage(format!("--project {p}: not a Git repository")))?;
+            (found.root.clone(), found.names)
+        }
+        None => (repo.root.clone(), repo.names.clone()),
+    };
+    if !memory::wanted(cfg, &names, &dir) {
+        return Ok(None);
+    }
+    let reader = match via {
+        Via::Claude => memory::Reader::Claude,
+        Via::Agp(program) => memory::Reader::Agp(program.to_string()),
+    };
+    Ok(memory::local_dir(&dir).map(|local| (local, reader)))
+}
+
+pub(crate) struct Started {
+    pub job: String,
+    pub address: String,
+    pub machine: String,
     dir: Option<String>,
     base: Option<String>,
     dirty: bool,
@@ -314,9 +368,17 @@ impl Launch<'_> {
                     Err(e) => trust_warning = Some(e.msg),
                 }
             }
+            if let Some((local, reader)) = self.memory {
+                if let Some(line) = memory::start(hc, m, &env, self.job, local, &repo.key, reader) {
+                    tell(&format!("{}: {line}", m.name));
+                }
+            }
             labels[TREE] = format!("{}/{slot}", repo.key).into();
             labels[BASE] = snap.sha.clone().into();
-            cwd = Some(dir.clone());
+            cwd = Some(match self.subdir.as_deref() {
+                Some(sub) => format!("{}/{sub}", dir.trim_end_matches('/')),
+                None => dir.clone(),
+            });
             tree = Some((repo.key.clone(), slot, dir));
         }
         if self.kind == Kind::Agent {
@@ -334,9 +396,16 @@ impl Launch<'_> {
             crate::wrappers::for_agent(hc, m, job, self.agent?, &tree.as_ref()?.2, &env)
         });
         let mut argv = self.program.to_vec();
-        if let Some((_, _, dir)) = tree.as_ref().filter(|_| self.codex && cfg.defaults.trust) {
+        if let Some((key, _, dir)) = tree.as_ref().filter(|_| self.codex && cfg.defaults.trust) {
             let at = codex_options(&argv);
             argv.splice(at..at, crate::trust::codex(dir));
+            // Its git folder is the pool's mirror, outside the tree: without
+            // it Codex can't commit in a workspace-write sandbox.
+            if !argv.iter().any(|w| w.contains("writable_roots")) {
+                if let Some(roots) = crate::trust::codex_git(dir, key) {
+                    argv.splice(at + 2..at + 2, roots);
+                }
+            }
         }
         if let Some(i) = task_at(&argv).filter(|_| self.kind == Kind::Agent && self.footer) {
             argv[i] += &footer(self.job, &m.name, self.snap.filter(|_| tree.is_some()), reply.as_deref());
@@ -1071,6 +1140,10 @@ pub fn pull(argv: &[String]) -> Result<i32> {
     let env = pool::env_for(&mut hc, m);
     let dst = format!("refs/heads/{branch}");
     let outcome = sync::bring_back(&mut hc, m, Some(&repo), &tree.key, tree.slot, &j.job, &base, &dst, a.flag("force"), &env);
+    // What the agent learned comes back with its work, whatever the work is.
+    if let Some(line) = memory::collect(&mut hc, m, &env, &j.job) {
+        tell(&format!("{}: {line}", m.name));
+    }
     let res = match outcome.map_err(|e| e.context("bringing the work back"))? {
         Outcome::Same | Outcome::Changed(_) => {
             let state = j.terminal.as_ref().map(pool::word).unwrap_or_else(|| "gone".into());
@@ -1104,6 +1177,54 @@ pub fn pull(argv: &[String]) -> Result<i32> {
         println!("  {} {}  {}", ui::accent(g.arrow), ui::accent(format!("hp pull {} --apply", j.job)), ui::dim("into your work tree"));
     }
     Ok(0)
+}
+
+/// Brings an ended `hp go` job's work into your work tree as if it had
+/// worked here (see Repo::land), and gives its tree back; what it learned
+/// joins your project memory on the way (see remove). Whatever can't land as
+/// it is stays on branch pool/<job>.
+pub(crate) fn land(name: &str) -> Result<()> {
+    let repo = Repo::find(&std::env::current_dir()?).ok_or("this folder isn't in the job's repository any more")?;
+    let cfg = config::load()?;
+    let mut hc = Hc::connect()?;
+    let world = World::discover(&mut hc, &cfg)?;
+    let j = find(&mut hc, &world, name)?;
+    let tree = j.tree()?;
+    let base = repo.pinned(&j.job).unwrap_or_else(|| tree.base.clone());
+    let m = &world.machines[j.machine];
+    let branch = format!("pool/{}", j.job);
+    let env = pool::env_for(&mut hc, m);
+    let dst = format!("refs/heads/{branch}");
+    let outcome = sync::bring_back(&mut hc, m, Some(&repo), &tree.key, tree.slot, &j.job, &base, &dst, false, &env)
+        .map_err(|e| e.context(&format!("bringing its work back (try again: hp pull {} --apply)", j.job)))?;
+    let landed = match outcome {
+        Outcome::Same | Outcome::Changed(_) => Landed::Nothing,
+        Outcome::Fetched(res) => {
+            let _ = sync::update(&mut hc, m, &tree.key, tree.slot, &j.job, |l| l.pulled = Some(res.clone()));
+            repo.land(&base, &res)?
+        }
+    };
+    let g = ui::g();
+    let commits = |n: usize| if n == 1 { "1 commit".to_string() } else { format!("{n} commits") };
+    let (good, line) = match &landed {
+        Landed::Nothing => (true, "no changes".to_string()),
+        Landed::All { commits: 0, .. } => (true, "its changes are in your work tree".to_string()),
+        Landed::All { commits: n, changes: false } => (true, format!("{} on your branch", commits(*n))),
+        Landed::All { commits: n, changes: true } => (true, format!("{} on your branch, its uncommitted changes in your work tree", commits(*n))),
+        Landed::Commits(n) => (false, format!("{} on your branch; its uncommitted changes meet yours: git diff HEAD {branch}", commits(*n))),
+        Landed::Kept(why) => (false, format!("its work is on branch {branch}: {why}. git merge {branch}")),
+    };
+    match (ui::pretty(), good) {
+        (true, true) => println!("{} {}  {}", ui::good(g.ok), line, ui::dim(format!("from {}", m.name))),
+        (true, false) => println!("{} {}  {}", ui::accent(g.arrow), line, ui::dim(format!("from {}", m.name))),
+        (false, _) => println!("{}: {line} (from {})", j.job, m.name),
+    }
+    // The branch only matters while something is on it alone.
+    if good {
+        let _ = crate::git::git(&repo.root, &["branch", "-q", "-D", &branch]);
+    }
+    remove(&mut hc, &world, Some(&repo), &j.job, false, false)?;
+    Ok(())
 }
 
 pub fn diff(argv: &[String]) -> Result<i32> {
@@ -1201,8 +1322,28 @@ pub fn rm(argv: &[String]) -> Result<i32> {
     Ok(code)
 }
 
-fn remove(hc: &mut Hc, world: &World, here: Option<&Repo>, name: &str, force: bool, purge: bool) -> Result<String> {
+pub(crate) fn remove(hc: &mut Hc, world: &World, here: Option<&Repo>, name: &str, force: bool, purge: bool) -> Result<String> {
     let j = find(hc, world, name)?;
+    let m = &world.machines[j.machine];
+    // Before the tree (and with --purge the repository) goes.
+    let env = pool::env_for(hc, m);
+    if let Some(line) = memory::collect(hc, m, &env, &j.job) {
+        tell(&format!("{}: {line}", m.name));
+    }
+    let msg = remove_found(hc, world, here, &j, force, purge)?;
+    memory::unfollow(&j.job, &m.id);
+    Ok(msg)
+}
+
+/// A side note on stderr, so that scripts reading stdout see the same lines.
+pub(crate) fn tell(line: &str) {
+    match ui::live() {
+        true => ui::done(line),
+        false => eprintln!("herdr-pool: {line}"),
+    }
+}
+
+fn remove_found(hc: &mut Hc, world: &World, here: Option<&Repo>, j: &JobRef, force: bool, purge: bool) -> Result<String> {
     let m = &world.machines[j.machine];
     // All of them: a test run leaves a terminal per failed shard, anywhere.
     let mut terminals: Vec<Value> = world.terminals.iter()

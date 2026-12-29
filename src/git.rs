@@ -208,6 +208,65 @@ impl Repo {
     }
 }
 
+/// What landing a job's work in your work tree did.
+#[derive(Debug, PartialEq)]
+pub enum Landed {
+    Nothing,
+    /// All of it: its commits on your branch, its uncommitted changes as yours.
+    All { commits: usize, changes: bool },
+    /// Its commits landed; its uncommitted changes would overlap yours.
+    Commits(usize),
+    /// None of it, and why: it stays on its branch.
+    Kept(&'static str),
+}
+
+impl Repo {
+    /// Where `here` is below the work tree's top, when `commit` has that
+    /// folder: the same place in a tree made from it.
+    pub fn folder_in(&self, here: &Path, commit: &str) -> Option<String> {
+        let top = std::fs::canonicalize(&self.root).ok()?;
+        let here = std::fs::canonicalize(here).ok()?;
+        let rel = here.strip_prefix(&top).ok()?.to_str()?.replace('\\', "/");
+        if rel.is_empty() || git(&self.root, &["cat-file", "-t", &format!("{commit}:{rel}")]).ok()? != "tree" {
+            return None;
+        }
+        Some(rel)
+    }
+
+    /// Puts a job's work (`base`..`result`) in your work tree as if the agent
+    /// had worked here: its commits fast-forward your branch, its uncommitted
+    /// changes become yours. Never over your own changes where they meet, and
+    /// never merging: whatever can't land as it is stays on its branch.
+    pub fn land(&self, base: &str, result: &str) -> Result<Landed> {
+        let said = git(&self.root, &["log", "-1", "--format=%ae%x00%s", result])?;
+        let wip = said.starts_with("herdr-pool@localhost\0herdr-pool: uncommitted work of ");
+        let tip = if wip { git(&self.root, &["rev-parse", &format!("{result}^")])? } else { result.to_string() };
+        let commits: usize = git(&self.root, &["rev-list", "--count", &format!("{base}..{tip}")])?.parse().unwrap_or(0);
+        if commits > 0 {
+            if git(&self.root, &["rev-parse", "HEAD"])? != base {
+                return Ok(Landed::Kept("it committed, and your branch moved or held uncommitted changes when it started"));
+            }
+            if git_env(&self.root, &["merge", "--ff-only", "-q", &tip], &[], None).is_err() {
+                return Ok(Landed::Kept("your work tree has changes where its commits go"));
+            }
+        }
+        if !wip {
+            return Ok(if commits > 0 { Landed::All { commits, changes: false } } else { Landed::Nothing });
+        }
+        let from = if commits > 0 { tip.as_str() } else { base };
+        let diff = Command::new("git").arg("-C").arg(&self.root).args(["diff", "--binary", "--no-color", from, result]).output()?;
+        let fits = !diff.stdout.is_empty() && git_env(&self.root, &["apply", "--check", "--whitespace=nowarn"], &[], Some(&diff.stdout)).is_ok();
+        if fits && git_env(&self.root, &["apply", "--whitespace=nowarn"], &[], Some(&diff.stdout)).is_ok() {
+            return Ok(Landed::All { commits, changes: true });
+        }
+        Ok(match commits {
+            0 if diff.stdout.is_empty() => Landed::Nothing,
+            0 => Landed::Kept("your work tree changed where it did"),
+            n => Landed::Commits(n),
+        })
+    }
+}
+
 /// A temp file for one bundle. Its own even when threads bundle the same job
 /// at once, as a test run does shipping to every machine together: git
 /// refuses a bundle whose `.lock` another one holds.
@@ -323,6 +382,61 @@ mod tests {
         let name = origin_path("https://me:opaque@host/org/repo.git?auth=SYNTHETIC_SECRET");
         assert_eq!(name.as_deref(), Some("org/repo"));
         assert_eq!(origin_path("https://host/org/SYNTHETIC_SECRET.git"), None);
+    }
+
+    /// A job's work lands as if the agent had worked here, and never over
+    /// your changes where they meet.
+    #[test]
+    fn work_lands_only_where_nothing_of_yours_is_in_the_way() {
+        let dir = std::env::temp_dir().join(format!("herdr-pool-land-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| git_env(&dir, args, &IDENTITY, None).unwrap();
+        let wip: Vec<(&str, &str)> = IDENTITY.iter().copied().chain([("GIT_AUTHOR_EMAIL", "herdr-pool@localhost")]).collect();
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        run(&["init", "-q", "-b", "main"]);
+        write("a.txt", "one\n");
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "start"]);
+        let base = run(&["rev-parse", "HEAD"]);
+        // The agent's work, made on the side: a commit, then uncommitted work.
+        run(&["checkout", "-q", "-b", "side"]);
+        write("b.txt", "committed\n");
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "agent commit"]);
+        let commit = run(&["rev-parse", "HEAD"]);
+        write("a.txt", "two\n");
+        run(&["add", "-A"]);
+        git_env(&dir, &["commit", "-qm", "herdr-pool: uncommitted work of j"], &wip, None).unwrap();
+        let both = run(&["rev-parse", "HEAD"]);
+        run(&["checkout", "-q", "--detach", &base]);
+        write("a.txt", "two\n");
+        run(&["add", "-A"]);
+        git_env(&dir, &["commit", "-qm", "herdr-pool: uncommitted work of j"], &wip, None).unwrap();
+        let only_wip = run(&["rev-parse", "HEAD"]);
+        run(&["checkout", "-q", "main"]);
+        let repo = Repo::find(&dir).unwrap();
+
+        assert_eq!(repo.land(&base, &only_wip).unwrap(), Landed::All { commits: 0, changes: true });
+        assert_eq!(read("a.txt"), "two\n");
+        assert_eq!(run(&["rev-parse", "HEAD"]), base, "uncommitted work stays uncommitted");
+
+        write("a.txt", "mine\n");
+        assert_eq!(repo.land(&base, &only_wip).unwrap(), Landed::Kept("your work tree changed where it did"));
+        assert_eq!(read("a.txt"), "mine\n");
+
+        run(&["checkout", "-q", "--", "."]);
+        assert_eq!(repo.land(&base, &both).unwrap(), Landed::All { commits: 1, changes: true });
+        assert_eq!(run(&["rev-parse", "HEAD"]), commit, "its commits fast-forward your branch");
+        assert_eq!(read("a.txt"), "two\n");
+
+        run(&["reset", "-q", "--hard", &base]);
+        write("c.txt", "yours\n");
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "yours meanwhile"]);
+        assert!(matches!(repo.land(&base, &commit).unwrap(), Landed::Kept(_)), "no merge behind your back");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An edit of the same size, made in the same instant as the last git

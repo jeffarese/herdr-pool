@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -45,6 +46,20 @@ if [ "$*" = "login status" ]; then echo "Logged in using ChatGPT"; exit 0; fi
 exec make test </dev/null
 """)
         cli.chmod(0o700)
+        # Claude Code's stand-in reads and adds to the project memory where
+        # Claude Code keeps it: keyed by the repository's main folder.
+        cli = bin_dir / "claude"
+        cli.write_text("""#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then echo '{"loggedIn": true}'; exit 0; fi
+common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
+dir="$HOME/.claude/projects/$(printf %s "$common" | sed 's/[^A-Za-z0-9]/-/g')/memory"
+grep -q seeded "$dir/MEMORY.md" && grep -q seeded "$dir/seeded.md" || exit 3
+me=$(basename "$HOME")
+echo learned > "$dir/learned-$me.md"
+echo "- [Learned on $me](learned-$me.md)" >> "$dir/MEMORY.md"
+echo "work of $me" > "agent-$me.txt"
+""")
+        cli.chmod(0o700)
     env = dict(HOME=str(root), SHELL="/bin/sh", TMPDIR=str(root),
                PATH=f"{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin",
                HC_SESSION="pool" + secrets.token_hex(5), HC_SOCKET=str(root / "core.sock"),
@@ -73,8 +88,8 @@ def exercise(temp, host, helper, helper_id):
         f'[defaults]\ntrust=false\n[machine.local]\nroot="{temp}/host/pool"\n'
         f'[machine.mini]\nroot="{temp}/mini/pool"\n')
     Path(helper["HOME"], "helper").touch()
-    run(host, temp, "herdr-pool", "init", "--share", "--host", "local=codex",
-        "--helper", "mini", "--require", "make,python3", "--yes")
+    run(host, temp, "herdr-pool", "init", "--share", "--host", "local=codex,claude",
+        "--host", "mini=claude", "--helper", "mini", "--require", "make,python3", "--yes")
     project = temp / "project"
     project.mkdir()
     source = project / "input.txt"
@@ -105,6 +120,81 @@ def exercise(temp, host, helper, helper_id):
         print("PASS real hc, isolated agent stand-in, one helper check, dirty snapshot, result and pull")
     finally:
         run(host, project, "herdr-pool", "rm", name, "--force", "--purge")
+    recall(host, project)
+
+
+def recall(host, project):
+    """What an agent learns about a project reaches the pool tree and comes back."""
+    key = "".join(c if c.isascii() and c.isalnum() else "-" for c in str(project))
+    memory = Path(host["HOME"], ".claude", "projects", key, "memory")
+    memory.mkdir(parents=True)
+    (memory / "MEMORY.md").write_text("- [Seeded](seeded.md) — seeded\n")
+    (memory / "seeded.md").write_text("seeded\n")
+    name = "recall"
+    job, = json.loads(run(host, project, "herdr-pool", "run", "--name", name,
+                          "--json", "--no-setup", "claude"))
+    try:
+        for _ in range(120):
+            status = core(host, project, "get", job["address"])
+            terminal = status.get("terminal", status)
+            if terminal["state"] != "live":
+                break
+            time.sleep(0.25)
+        assert terminal.get("exit_code") == 0, "the agent did not find the memory in its tree"
+        run(host, project, "herdr-pool", "pull", name)
+        assert (memory / "learned-host.md").read_text() == "learned\n"
+        index = (memory / "MEMORY.md").read_text()
+        assert "seeded" in index and "learned-host.md" in index, "the index lost a side"
+        print("PASS project memory reaches the pool tree and what the agent learned comes back")
+    finally:
+        run(host, project, "herdr-pool", "rm", name, "--force", "--purge")
+    go(host, project, memory)
+
+
+def go(host, project, memory):
+    """hp go at a terminal: the agent runs on the other machine, shown here
+    through hc attach, and its work and what it learned land here."""
+    env = dict(host, TERM="xterm-256color")
+    # Not at a terminal: start it here, at once.
+    here = subprocess.run(["herdr-pool", "go", "--", "claude"], env=env, cwd=project,
+                          stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    assert here.returncode == 3 and not here.stdout, "a script must get its own claude"
+    # Typed in a folder of the project: it starts in the same folder there.
+    sub = project / "docs"
+    sub.mkdir()
+    (sub / "guide.md").write_text("guide\n")
+    master, slave = os.openpty()
+    proc = subprocess.Popen(["herdr-pool", "go", "--on", "mini", "--", "claude"], env=env, cwd=sub,
+                            stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+    os.close(slave)
+    seen, end = b"", time.monotonic() + 120
+    try:
+        while time.monotonic() < end:
+            ready, _, _ = select.select([master], [], [], 0.25)
+            if ready:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    data = b""
+                seen += data
+                if not data and proc.poll() is not None:
+                    break
+            elif proc.poll() is not None:
+                break
+        else:
+            proc.kill()
+            raise RuntimeError("hp go did not come back")
+    finally:
+        os.close(master)
+    proc.wait(timeout=10)
+    assert proc.returncode == 0, f"hp go exited {proc.returncode}: " + seen.decode(errors="replace")[-400:]
+    assert (sub / "agent-mini.txt").read_text() == "work of mini\n", "its work did not land where it worked"
+    assert run(host, project, "git", "status", "--porcelain", "docs/agent-mini.txt").startswith("??")
+    assert (memory / "learned-mini.md").read_text() == "learned\n", "what it learned did not come back"
+    branches = run(host, project, "git", "branch", "--list", "pool/*").split()
+    assert sorted(branches) == ["pool/probe", "pool/recall"], f"a landed branch stays: {branches}"
+    assert not json.loads(run(host, project, "herdr-pool", "ls", "--json") or "[]"), "its tree was not given back"
+    print("PASS hp go: a terminal's agent runs elsewhere, shown here, and its work and memory land here")
 
 
 def main():
@@ -114,7 +204,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hp-cores-", dir="/tmp") as work:
         temp = Path(work).resolve()
         host = settings(temp / "host", hc, hp)
-        helper = settings(temp / "mini", hc)
+        helper = settings(temp / "mini", hc, hp)
         started = []
         try:
             for env in (helper, host):
