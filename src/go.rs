@@ -94,6 +94,10 @@ pub fn go(argv: &[String]) -> Result<i32> {
     // the keys to, they reach the agent, and Ctrl+C is only a key for it.
     let viewer = in_herdr().then(|| Viewer::start(started.address.clone()));
     let _ = Command::new(hc::binary()).args(["attach", &started.address]).status();
+    // What is left of the agent's last screen below the cursor would mix with
+    // the lines that follow.
+    print!("\x1b[J");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     swallow_replies(|| {
         if let Some(v) = viewer {
             v.stop();
