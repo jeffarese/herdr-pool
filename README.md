@@ -452,6 +452,7 @@ there: their session logs (`~/.claude/projects/<tree>`) stay unless you add
 | `diff <job>` / `cat <job> <path>` | Its changes so far, or a file from its tree |
 | `pull <job>` | Its work as branch `pool/<job>`; `--apply` puts it in your work tree |
 | `rm <job...>` | End it and give its tree back. Refuses while it has unpulled work (`--force`) |
+| `phone -- <cmd>` | Run a command here on a [free Android phone](docs/capabilities.md#a-phone-for-a-script-that-already-runs), or tell it to use an emulator |
 | `test [-- cmd]` | Split a suite across eligible machines with `--require` and collect [named artifacts](docs/capabilities.md#save-a-report-or-screenshot) per shard |
 | `each -- <cmd>` | A shell command on every machine at once |
 | `gc` | Give back trees of finished jobs and remove finished terminals (`--purge` deletes free trees) |

@@ -203,6 +203,28 @@ fi
   -Pandroid.testInstrumentationRunnerArguments.shardIndex="$(($1 - 1))"
 ```
 
+### A phone for a script that already runs
+
+`run` and `test` start work where there is room, so they don't start it on a
+full computer. A script that is running there anyway would then boot an emulator
+beside an idle phone. Put `hp phone` in front of the part that needs Android:
+
+```sh
+hp phone -- ./scripts/android-smoke
+hp phone --only --api 36 -- ./gradlew connectedDebugAndroidTest
+```
+
+The command runs in the same folder with the same stdin and stdout. Nothing is
+copied. If this computer has a free phone, `ANDROID_SERIAL` and the variables
+above name it, and it stays reserved on every computer until the command ends. Otherwise
+`HERDR_POOL_ANDROID_TARGET` is `android-emulator` and the script boots its own:
+unlike with `--require android`, no AVD is chosen or reserved. With `--only` it
+exits 75 instead.
+
+It counts as one job on this computer but doesn't wait for load, memory or a
+free slot. A pause and `ignore_phones` still apply. `ANDROID_ADB_SERVER_PORT` is
+unset for a phone, because the phone is on the usual adb server.
+
 ### One phone on several computers
 
 A phone connected to two computers over wifi counts once. The pool recognizes it by

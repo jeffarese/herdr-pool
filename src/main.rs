@@ -26,6 +26,8 @@ mod mirror;
 mod onboard;
 mod out;
 mod panel;
+#[cfg(unix)]
+mod phone;
 mod placement;
 pub mod policy;
 mod pool;
@@ -63,6 +65,8 @@ const GROUPS: &[(&str, &[Command])] = &[
             ("exec", "-- <cmd> [args...]", "run a check from a shared agent worktree"),
             ("test", "[-- cmd]", "one test suite split across machines"),
             ("each", "-- <cmd>", "a command on every machine"),
+            #[cfg(unix)]
+            ("phone", "-- <cmd>", "a command here, on a free Android phone if any"),
         ],
     ),
     (
@@ -202,6 +206,10 @@ fn dispatch(argv: &[String]) -> error::Result<i32> {
         "gc" => jobs::gc(rest),
         "test" => shards::test(rest),
         "each" => fleet::each(rest),
+        #[cfg(unix)]
+        "phone" => phone::command(rest),
+        #[cfg(windows)]
+        "phone" => fail!("hp phone needs macOS, Linux or WSL. Use hp test --require android on Windows"),
         "add" => onboard::add(rest),
         "refresh" | "setup" => fleet::refresh(rest),
         "doctor" => fleet::doctor(rest),

@@ -124,6 +124,12 @@ impl Requirements {
         Ok(result)
     }
 
+    /// A connected phone, with this API level if one is given.
+    #[cfg(unix)]
+    pub fn phone(api: Option<&str>) -> Result<Self> {
+        Self::parse(std::iter::once(api.map_or(PHONE.into(), |v| format!("{PHONE}={v}")).as_str()))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -389,6 +395,19 @@ impl Inventory {
     /// every computer. Other keys only mean something on their own host.
     pub fn phones(&self) -> impl Iterator<Item = &String> {
         self.devices.iter().filter(|d| d.kind == PHONE).map(|d| &d.key)
+    }
+
+    /// What a job gets with `--require android` when it's this phone.
+    #[cfg(unix)]
+    pub fn phone_env(&self, key: &str) -> Option<Env> {
+        let phone = self.devices.iter().find(|d| d.kind == PHONE && d.key == key)?;
+        let vars = [
+            ("ANDROID_SERIAL", &phone.id),
+            ("HERDR_POOL_ANDROID_SERIAL", &phone.id),
+            ("HERDR_POOL_ANDROID_TARGET", &phone.kind),
+            ("HERDR_POOL_ANDROID_API", &phone.version),
+        ];
+        Some(vars.map(|(k, v)| (k.into(), v.clone())).into())
     }
 
     pub fn busy(&self, req: &Requirements, cap: &Capacity) -> bool {

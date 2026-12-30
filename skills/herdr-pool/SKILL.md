@@ -96,3 +96,8 @@ free real devices first, on any computer, and emulators for the remaining
 shards. The command reads `HERDR_POOL_ANDROID_TARGET` (`android-device` or
 `android-emulator`) and must boot the AVD named in `HERDR_POOL_ANDROID_AVD`.
 Use `android-device` or `android-emulator` to insist on one kind.
+
+Never boot an emulator directly, also inside a pool job or on a full computer.
+Put `hp phone -- <script>` in front: it takes a free real phone on this computer
+for as long as the script runs. The script boots its own emulator only when
+`HERDR_POOL_ANDROID_TARGET` is `android-emulator`.

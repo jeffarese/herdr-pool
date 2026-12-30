@@ -792,6 +792,77 @@ def android():
         assert len(snapshot()["runs"]) == 1 and held() == ["a"]
 
 
+def phone():
+    here = dict(kind="android-device", id="192.0.2.7:5555", version="36", key="a" * 64, idle=True)
+    show = 'echo "$HERDR_POOL_ANDROID_TARGET $ANDROID_SERIAL $HERDR_POOL_ANDROID_API $ANDROID_ADB_SERVER_PORT"'
+
+    def pool():
+        reset()
+        with state() as s:
+            s["androids"] = dict(local=[here], mini=[dict(here, id="R5CT1")])
+            # Too busy for any new work, and it doesn't lend compute anyway.
+            s["loads"]["local"] = "4 90 2 17179869184 Fixture"
+
+    def held():
+        return [n for n in NAMES if reservations(snapshot(), n)]
+
+    def holding(line):
+        up = root / "up"
+        up.unlink(missing_ok=True)
+        p = start("phone", "sh", "-c", f'trap "exit 9" TERM; touch {up}; {line}')
+        for _ in range(100):
+            if up.exists():
+                return p
+            time.sleep(0.05)
+        raise AssertionError(finish(p))
+
+    pool()
+    env.update(ANDROID_SERIAL="stale", ANDROID_ADB_SERVER_PORT="15560")
+    out, err = finish(start("phone", "--", "sh", "-c", show))
+    assert out == "android-device 192.0.2.7:5555 36 \n" and "using a phone" in err, (out, err)
+    assert not held() and not snapshot()["runs"]
+    assert "exit" not in cli("phone", "sh", "-c", "exit 7", expected=7)
+    assert "missing-program" in cli("phone", "missing-program", expected=127) and not held()
+    assert "Usage" not in cli("phone", "--api", "36", "true")
+    # While it runs, the phone is taken here and through every other computer.
+    p = holding(f'while [ ! -e {root}/go ]; do sleep 0.05; done')
+    assert held() == NAMES
+    assert "reserved" in cli("run", "--on", "mini", "--require", "android-device", "true", expected=1)
+    out, err = finish(start("phone", "sh", "-c", show))
+    assert out == "android-emulator   15560\n" and "in use" in err, (out, err)
+    assert "no free phone" in cli("phone", "--only", "true", expected=75)
+    # Inside it, asking again is the same phone.
+    (root / "go").touch()
+    finish(p)
+    assert not held()
+    assert cli("phone", binary, "phone", "sh", "-c", show) == "android-device 192.0.2.7:5555 36 \n"
+    # A signal reaches the command, and its phone is free afterwards.
+    p = holding("while :; do sleep 0.05; done")
+    p.terminate()
+    finish(p, 9)
+    assert not held()
+    # Killed for good, it leaves a record that the next caller removes.
+    p = holding(f'while [ ! -e {root}/go2 ]; do sleep 0.05; done')
+    p.kill()
+    p.wait()
+    assert held() == NAMES
+    assert cli("phone", "sh", "-c", show).startswith("android-device ") and not held()
+    (root / "go2").touch()
+    # A phone that another computer's job has, one that is ignored, and a pause.
+    cli("run", "--on", "mini", "--require", "android-device", "true")
+    assert cli("phone", "sh", "-c", show).startswith("android-emulator ")
+    pool()
+    original = cfg.read_text()
+    cfg.write_text(original.replace("[defaults]\n", '[defaults]\nignore_phones = ["192.0.2.7:5555"]\n'))
+    assert cli("phone", "sh", "-c", show).startswith("android-emulator ")
+    cfg.write_text(original)
+    with state() as s:
+        policy(s, "local")["paused"] = True
+    out, err = finish(start("phone", "sh", "-c", show))
+    assert out.startswith("android-emulator ") and "paused" in err and not held()
+    del env["ANDROID_SERIAL"], env["ANDROID_ADB_SERVER_PORT"]
+
+
 def lanes():
     reset()
     command = 'test "$(cat src.txt)" = current && echo {shard}/{total}'
@@ -919,7 +990,7 @@ if __name__ == "__main__":
             repo, cfg, env, processes = root / "orchard", root / "config.toml", {}, []
             setup()
             try:
-                for test in (routing, sharing, lanes, races, compatibility, capabilities, android, providers, artifacts, affinity):
+                for test in (routing, sharing, lanes, races, compatibility, capabilities, android, phone, providers, artifacts, affinity):
                     if len(sys.argv) == 2 or test.__name__ in sys.argv[2:]:
                         test()
                         print("ok", test.__name__, flush=True)

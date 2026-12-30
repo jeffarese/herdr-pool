@@ -427,6 +427,44 @@ pub(crate) fn reserve_devices(
     })
 }
 
+/// A phone for a command that already runs on this computer. Load, memory and
+/// slot limits decide whether to start more work here, so they don't apply:
+/// without the phone the same command would boot an emulator. It counts as one
+/// job until this process ends. None when the phone is taken.
+#[cfg(unix)]
+pub(crate) fn hold_phone(hc: &mut impl Monitor, m: &Machine, job: &JobContext, phone: &str) -> Result<Option<Permit>> {
+    job.validate()?;
+    if m.on.is_some() || !device_key(phone) {
+        fail!("a phone can only be held on this computer");
+    }
+    edit(hc, m, |hc, snapshot, records| {
+        match snapshot.policy() {
+            None => fail!("sharing is not configured here. See hp help sharing"),
+            Some(p) if p.paused => fail!("this computer is paused"),
+            _ => {}
+        }
+        let world = hc.world()?;
+        let rows = terminals(&world, m)?;
+        reconcile(hc, m, &world, &rows, records);
+        if records.values().any(|r| r.devices.contains(phone)) {
+            return Ok(None);
+        }
+        let record = Record {
+            devices: [phone.to_string()].into(),
+            parent: job.parent_id.clone(),
+            kind: Kind::Job,
+            owner: world.me.id,
+            pid: std::process::id(),
+            phase: Phase::Held,
+            step: 0,
+            after: AfterExit::Release,
+            since_ms: crate::state::now_ms(),
+        };
+        records.insert(job.operation_id.clone(), record.clone());
+        Ok(Some(Permit { core: m.id.clone(), op: job.operation_id.clone(), record, released: false, marks: vec![] }))
+    })
+}
+
 /// How long to wait for a claim that has to give way to ours.
 const YIELD: std::time::Duration = std::time::Duration::from_millis(1500);
 /// When to forget a mark whose work can't be checked from here.

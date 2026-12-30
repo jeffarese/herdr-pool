@@ -44,6 +44,12 @@ fn phones_before_emulators_and_one_claim_per_phone() {
     exercise("android");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_phone_for_a_command_that_already_runs() {
+    exercise("phone");
+}
+
 #[test]
 fn separate_agp_providers() {
     exercise("providers");
