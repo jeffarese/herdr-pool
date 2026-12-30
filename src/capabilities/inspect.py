@@ -12,6 +12,7 @@ import sys
 
 home = Path.home()
 request = json.loads(sys.argv[1])
+ignored = set(json.loads(sys.argv[2]))  # Hardware serials the caller leaves out.
 all_facts = not request
 wanted = {s.split("=")[0] for s in request}
 if "android" in wanted:  # A real device or an emulator.
@@ -245,6 +246,9 @@ def phones():
         serial, state = (line.split() + ["", ""])[:2]
         if serial.startswith("emulator-") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,89}", serial):
             continue
+        # Known by name: send an ignored phone no command at all.
+        if not ignored.isdisjoint((serial, re.sub(r"^adb-(.+)-\w+\._adb-tls-connect\._tcp$", r"\1", serial))):
+            continue
         if state != "device":
             unsure = True
             continue
@@ -255,6 +259,8 @@ def phones():
             unsure = True
             continue
         level, hardware, qemu = (text.split() + ["", "", ""])[:3]
+        if hardware in ignored:
+            continue
         if qemu == "qemu=" and re.fullmatch("[0-9]{1,3}", level):
             device("android-device", level, serial, True, hardware)
     if unsure and "android-device" not in features:

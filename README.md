@@ -599,6 +599,9 @@ Every machine `hc` knows is in the pool. To leave one out, give its section
 which can still start work on the others. With `disabled = true` a machine stays
 in the lists and only `--on` picks it.
 
+To keep a personal Android phone out of device work, add its serial to
+[`ignore_phones`](docs/capabilities.md#leave-a-phone-out) under `[defaults]`.
+
 A repository can carry its own `.herdr-pool.toml` with `setup`, `setup_when`
 and `test`. Without one, setup comes from the lockfile (npm, pnpm, yarn or bun).
 Use a separate [`.herdr-pool.shared.toml`](docs/sharing.md#repository-rules)

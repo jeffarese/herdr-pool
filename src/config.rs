@@ -46,6 +46,8 @@ pub struct Defaults {
     pub memory: bool,
     /// `hp go` may start your terminal's agents elsewhere (see go.rs).
     pub go: bool,
+    /// Android phones that are never listed or used, by hardware serial.
+    pub ignore_phones: Vec<String>,
 }
 
 impl Default for Defaults {
@@ -67,6 +69,7 @@ impl Default for Defaults {
             mirror: Vec::new(),
             memory: true,
             go: true,
+            ignore_phones: Vec::new(),
         }
     }
 }
@@ -131,6 +134,11 @@ pub fn load() -> Result<Config> {
 
 pub fn parse(text: &str) -> Result<Config> {
     let cfg: Config = toml::from_str(text).map_err(|e| Error::new(e.message().to_string()))?;
+    // A wifi address or name changes, and then the phone would be used.
+    let serial = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
+    if let Some(bad) = cfg.defaults.ignore_phones.iter().find(|s| !serial(s)) {
+        fail!("ignore_phones: {bad:?} is not a hardware serial (adb -s <phone> shell getprop ro.serialno)");
+    }
     let limits = |machine: &MachineConf| crate::policy::Limits::for_caller(&cfg.defaults, machine).validate();
     limits(&MachineConf::default())?;
     for (name, machine) in &cfg.machine {
@@ -227,6 +235,7 @@ pub const HELP: &str = "~/.config/herdr-pool/config.toml (all optional):
   mirror = [\"~/.claude/CLAUDE.md\"]   your files and folders agent hosts follow
   memory = true           agents' project memory follows repositories to hosts
   go = true               hp go may start your terminal's agents elsewhere
+  ignore_phones = [\"R5CT1ABCDEF\"]   Android phones never used, by serial
 
   [machine.studio]        an hc machine name (`local` is this one)
   max_agents = 12
@@ -281,6 +290,15 @@ mod tests {
     fn an_ignored_machine_reads_back() {
         let c = parse("[machine.studio]\nignore = true\n").unwrap();
         assert!(c.machine("studio").ignore && !c.machine("mini").ignore);
+    }
+
+    #[test]
+    fn ignored_phones_are_named_by_a_serial_that_stays() {
+        let read = |s: &str| parse(&format!("[defaults]\nignore_phones = [{s:?}]\n"));
+        assert_eq!(read("R5CT1").unwrap().defaults.ignore_phones, ["R5CT1"]);
+        for s in ["", "192.0.2.7:5555", "adb-R5CT1-x._adb-tls-connect._tcp"] {
+            assert!(read(s).is_err_and(|e| e.msg.contains("hardware serial")), "{s}");
+        }
     }
 
     #[test]

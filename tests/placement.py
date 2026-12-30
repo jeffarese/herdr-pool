@@ -204,7 +204,9 @@ def rpc(method, p):
                          env=dict(ANDROID_HOME="/sdk", JAVA_HOME="/opt/java") if devices else {})
             androids = snapshot().get("androids")
             if androids is not None:
-                facts = dict(features={}, metrics={}, unknown=[], env={}, devices=androids.get(name, []))
+                skip = json.loads(args[6])
+                facts = dict(features={}, metrics={}, unknown=[], env={},
+                             devices=[d for d in androids.get(name, []) if d["id"] not in skip])
                 for d in facts["devices"]:
                     facts["features"].setdefault(d["kind"], []).append(d["version"])
             text = json.dumps(facts)
@@ -717,6 +719,15 @@ def android():
     cli("run", "--require", "android-emulator", "true")
     assert targets()[1:] == [("studio", "Pixel_1"), ("studio", "Pixel_2")] and held() == ["a", "b", "c"]
     assert "HERDR_POOL_ANDROID_TARGET" not in snapshot()["runs"][2]["env"]
+    # A phone that the config ignores is never used, not even when pinned.
+    pool(studio=avds, mini=[phone])
+    original = cfg.read_text()
+    cfg.write_text(original.replace("[defaults]\n", '[defaults]\nignore_phones = ["R5CT1"]\n'))
+    cli("run", "--require", "android", "true")
+    assert targets() == [("studio", "Pixel_1")]
+    for pin in ([], ["--on", "mini"]):
+        assert "missing capability android-device" in cli("run", *pin, "--require", "android-device", "true", expected=1)
+    cfg.write_text(original)
     # Copies are placed one by one, and three shards run at the same time.
     pool(studio=avds, mini=[phone])
     cli("run", "--count", "3", "--require", "android", "true")

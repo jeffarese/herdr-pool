@@ -448,13 +448,15 @@ pub(crate) fn inspect(
         let mut hc =
             Hc::connect_until(limit).map_err(|_| Error::new("capability probe unavailable"))?;
         let path = pool::env_for(&mut hc, m);
-        let script=concat!(include_str!("readiness/python.sh"),"\nexec 2>/dev/null\nhp_find_python || exit 1\nexec \"$hp_python\" -I -S -c \"$1\" \"$2\" </dev/null");
+        let script=concat!(include_str!("readiness/python.sh"),"\nexec 2>/dev/null\nhp_find_python || exit 1\nexec \"$hp_python\" -I -S -c \"$1\" \"$2\" \"$3\" </dev/null");
         let requested = json!(req.0).to_string();
+        // Read here, so that no way of placing or rechecking work can miss it.
+        let ignored = json!(config::load()?.defaults.ignore_phones).to_string();
         let reply = hc
             .sh(
                 m.on.as_deref(),
                 script,
-                &[SCAN, &requested],
+                &[SCAN, &requested, &ignored],
                 &path,
                 limit.remaining().as_secs_f64(),
             )

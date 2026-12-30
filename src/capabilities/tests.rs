@@ -128,7 +128,7 @@ with TemporaryDirectory() as tmp:
     #[cfg(unix)]
     let interpreter = "python3";
     let output = std::process::Command::new(interpreter)
-        .args(["-I", "-S", "-c", &code, "[]"])
+        .args(["-I", "-S", "-c", &code, "[]", "[]"])
         .output()
         .unwrap();
     assert!(
@@ -187,7 +187,7 @@ with TemporaryDirectory() as tmp:
 "#;
     let code = format!("{}\n{fixture}", SCAN.split_once("if __name__").unwrap().0);
     let output = std::process::Command::new("python3")
-        .args(["-I", "-S", "-c", &code, "[]"])
+        .args(["-I", "-S", "-c", &code, "[]", "[]"])
         .output()
         .unwrap();
     assert!(
@@ -230,6 +230,18 @@ phones()
 assert sorted((d["id"], d["version"]) for d in devices) == [(tv, "34"), (usb, "36")], devices
 assert not unknown and features["android-device"] == {"34", "36"}
 assert all(s.startswith(("host:devices-l", "host:transport:", "shell:getprop ")) for s in asked), asked
+# An ignored phone is left out by cable, wifi or address. Only an address has to be asked whose it is.
+for skip, left, quiet in (("R5CT1", [tv], (usb, wifi)), ("TV9", [usb], ()), ("OFF1", [tv, usb], (off,))):
+    devices.clear(); features.clear(); asked.clear()
+    ignored = {skip}
+    phones()
+    assert sorted(d["id"] for d in devices) == left, (skip, devices)
+    assert not any(s == "host:transport:" + q for s in asked for q in quiet), asked
+ignored = {"OFF1"}
+devices.clear(); features.clear(); rows[:] = [f"{off} unauthorized"]
+phones()
+assert not unknown and not devices, "ignored, so not in doubt"
+ignored = set()
 devices.clear(); features.clear(); rows[:] = [f"{off} unauthorized"]
 phones()
 assert unknown == {"android-device"} and not devices
@@ -247,7 +259,7 @@ assert not unknown and not devices, "no adb server"
     #[cfg(unix)]
     let interpreter = "python3";
     let output = std::process::Command::new(interpreter)
-        .args(["-I", "-S", "-c", &code, "[]"])
+        .args(["-I", "-S", "-c", &code, "[]", "[]"])
         .output()
         .unwrap();
     assert!(
@@ -406,7 +418,7 @@ assert want("android-device") and want("android-emulator") and not want("ios-sim
 "#;
     let code = format!("{}\n{check}", SCAN.split_once("if __name__").unwrap().0);
     let output = std::process::Command::new("python3")
-        .args(["-I", "-S", "-c", &code, r#"["android=36"]"#])
+        .args(["-I", "-S", "-c", &code, r#"["android=36"]"#, "[]"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));

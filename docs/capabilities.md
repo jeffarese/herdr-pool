@@ -135,7 +135,24 @@ hp test --require android-device,android-sdk=36 --shards 1 -- './gradlew connect
 The host needs a running adb server (`adb devices` starts one) and a device that
 accepted its key. Emulators don't count. Your job installs and removes apps
 there and has to wake and unlock the screen, so don't use a phone whose app data you
-need.
+need. Keep that one out of the pool:
+
+### Leave a phone out
+
+```toml
+# ~/.config/herdr-pool/config.toml
+[defaults]
+ignore_phones = ["R5CT1ABCDEF"]
+```
+
+The pool never lists or reserves an ignored phone, on any computer it is connected
+to, by cable or wifi, not even with `--on`. It stays connected to adb. The name is
+its hardware serial: `adb -s <phone> shell getprop ro.serialno`, with the phone as
+`adb devices` shows it. A wifi address or name is refused, because it changes.
+
+The list belongs to the computer that starts the job. Repeat it on every computer
+where you or your agents run `hp`. It only covers what the pool hands out: a script
+that calls adb or Gradle without `ANDROID_SERIAL` can still reach the phone.
 
 ### Real devices first, then emulators
 
