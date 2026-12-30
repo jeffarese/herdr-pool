@@ -21,6 +21,7 @@ for native and Agent Prism (AGP) hosts.
 ```sh
 hp capabilities --require android-sdk=35,jdk=17 --json
 hp test --require ios-sdk --shards 1 -- 'xcrun --sdk iphoneos --show-sdk-version'
+hp test --require android --shards 3 -- './android-tests {shard} {total}'  # phones first, then emulators
 ```
 
 The [three-computer test](docs/three-core-test.md) exercises both layouts

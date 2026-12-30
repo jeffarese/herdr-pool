@@ -14,6 +14,8 @@ home = Path.home()
 request = json.loads(sys.argv[1])
 all_facts = not request
 wanted = {s.split("=")[0] for s in request}
+if "android" in wanted:  # A real device or an emulator.
+    wanted.update(("android-device", "android-emulator"))
 features, metrics, devices, env, unknown = {}, {}, [], {}, set()
 system = platform.system()
 

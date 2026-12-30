@@ -107,6 +107,13 @@ def rpc(method, p):
                 assert ".herdr-pool-checks-" + p["labels"][OP] in p["env"][key]
     if method == "terminal.run" and p.get("env", {}).get("HERDR_POOL_ANDROID_AVD") == "Pixel_35":
         allowed.update(("ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "HERDR_POOL_TOOLCHAIN", "HERDR_POOL_ANDROID_AVD"))
+    if method == "terminal.run" and "HERDR_POOL_ANDROID_TARGET" in p.get("env", {}):
+        phone = p["env"]["HERDR_POOL_ANDROID_TARGET"] == "android-device"
+        allowed.update(("HERDR_POOL_ANDROID_TARGET", "HERDR_POOL_ANDROID_API"))
+        allowed.update(("ANDROID_SERIAL", "HERDR_POOL_ANDROID_SERIAL") if phone else ("HERDR_POOL_ANDROID_AVD",))
+    elif method == "terminal.run" and "androids" in snapshot():
+        kinds = [("ANDROID_SERIAL", "HERDR_POOL_ANDROID_SERIAL"), ("HERDR_POOL_ANDROID_AVD",)]
+        allowed.update(*[keys for keys in kinds if keys[-1] in p.get("env", {})])
     if method == "terminal.run" and p["labels"].get(KIND) == "shard":
         allowed.add("HERDR_POOL_ARTIFACTS")
     assert set(p.get("env", {})) <= allowed
@@ -186,9 +193,15 @@ def rpc(method, p):
             devices = [] if name != "mini" or missing else [
                 dict(kind="android-emulator", id="Pixel_35", version="35", key="a"*64,
                      idle=not (busy and case in ("already-busy", "booted")))]
-            text = json.dumps(dict(features={"android-emulator":["35"], "jdk":["17"], "tool":["java"]} if devices else {},
-                                   metrics={}, devices=devices, unknown=[],
-                                   env=dict(ANDROID_HOME="/sdk", JAVA_HOME="/opt/java") if devices else {}))
+            facts = dict(features={"android-emulator":["35"], "jdk":["17"], "tool":["java"]} if devices else {},
+                         metrics={}, devices=devices, unknown=[],
+                         env=dict(ANDROID_HOME="/sdk", JAVA_HOME="/opt/java") if devices else {})
+            androids = snapshot().get("androids")
+            if androids is not None:
+                facts = dict(features={}, metrics={}, unknown=[], env={}, devices=androids.get(name, []))
+                for d in facts["devices"]:
+                    facts["features"].setdefault(d["kind"], []).append(d["version"])
+            text = json.dumps(facts)
         elif "__HERDR_POOL_PATH__" in script:
             text = "__HERDR_POOL_PATH__" + TOOLS + "__\n"
         elif '"$p" get "$1" --json' in script:
@@ -652,6 +665,103 @@ def capabilities():
     assert not snapshot()["runs"]
 
 
+def android():
+    def device(kind, ident, key, version="36"):
+        return dict(kind="android-" + kind, id=ident, version=version, key=key * 64, idle=True)
+
+    phone = device("device", "R5CT1", "a")
+    wifi = device("device", "192.0.2.7:5555", "a")  # The same one, as another host sees it.
+
+    def pool(jobs=2, **hosts):
+        reset()
+        with state() as s:
+            s["androids"] = hosts
+            for name in NAMES[1:]:
+                policy(s, name)["limits"]["max_jobs"] = jobs
+            # On load alone the phone's host always ranks last.
+            s["loads"]["mini"] = "4 2.0 80 17179869184 Fixture"
+
+    def targets():
+        return sorted((r["on"], r["env"].get("HERDR_POOL_ANDROID_SERIAL") or r["env"]["HERDR_POOL_ANDROID_AVD"])
+                      for r in snapshot()["runs"])
+
+    def held():
+        s = snapshot()
+        return sorted(k[0] for n in NAMES for r in reservations(s, n).values() for k in r.get("devices", []))
+
+    avds = [device("emulator", "Pixel_1", "b"), device("emulator", "Pixel_2", "c")]
+    # One job takes the phone, wherever it is. The next one gets an emulator.
+    pool(studio=avds, mini=[phone])
+    cli("run", "--require", "android", "true")
+    env, = [r["env"] for r in snapshot()["runs"]]
+    assert env["ANDROID_SERIAL"] == "R5CT1" and env["HERDR_POOL_ANDROID_TARGET"] == "android-device", env
+    assert env["HERDR_POOL_ANDROID_API"] == "36"
+    row = json.loads(cli("capabilities", "--on", "mini", "--require", "android", "--json", expected=0))["machines"][0]
+    assert row["matches"] and row["assessment"] == "reserved" and "R5CT1" not in json.dumps(row), row
+    cli("run", "--require", "android=36", "true")
+    assert targets() == [("mini", "R5CT1"), ("studio", "Pixel_1")]
+    assert snapshot()["runs"][1]["env"]["HERDR_POOL_ANDROID_TARGET"] == "android-emulator"
+    # Explicit kinds stay strict, and a version is exact.
+    assert "reserved" in cli("run", "--require", "android-device", "true", expected=1)
+    assert "missing capability android=35" in cli("run", "--require", "android=35", "true", expected=1)
+    cli("run", "--require", "android-emulator", "true")
+    assert targets()[1:] == [("studio", "Pixel_1"), ("studio", "Pixel_2")] and held() == ["a", "b", "c"]
+    assert "HERDR_POOL_ANDROID_TARGET" not in snapshot()["runs"][2]["env"]
+    # Copies are placed one by one, and three shards run at the same time.
+    pool(studio=avds, mini=[phone])
+    cli("run", "--count", "3", "--require", "android", "true")
+    everything = [("mini", "R5CT1"), ("studio", "Pixel_1"), ("studio", "Pixel_2")]
+    assert targets() == everything
+    pool(studio=avds, mini=[phone])
+    meet = root / "meet"
+    meet.mkdir()
+    together = f'touch {meet}/{{shard}}; i=0; while [ "$(ls {meet} | wc -l)" -lt {{total}} ]; do i=$((i+1)); [ $i -lt 80 ] || exit 9; sleep 0.1; done'
+    check = json.loads(cli("test", "--json", "--shards", "3", "--require", "android", together, tree=True))
+    assert check["passed"] and targets() == everything and not held(), check
+    # Existing limits still decide how much runs where.
+    pool(jobs=1, studio=avds, mini=[phone])
+    check = json.loads(cli("test", "--json", "--shards", "3", "--require", "android", "echo {shard}/{total}", tree=True))
+    assert check["passed"] and len(set(targets())) <= 2 and not held()
+    # Without a count, no emulator is used while a phone is free.
+    pool(studio=avds, mini=[phone, device("device", "R5CT2", "d")])
+    cli("test", "--require", "android", "echo {shard}/{total}", tree=True)
+    assert {t[0] for t in targets()} == {"mini"}
+    # One phone on two computers is one device, also for an explicit request.
+    pool(studio=[wifi], mini=[phone])
+    check = json.loads(cli("test", "--json", "--shards", "2", "--require", "android-device", "echo {shard}/{total}", tree=True))
+    assert check["passed"] and len(set(targets())) == 1
+    pool(studio=[wifi], mini=[phone])
+    assert "different Android device" in cli("test", "--each", "--require", "android-device", "true", tree=True, expected=1)
+    assert not snapshot()["runs"] and not held()
+    pool(studio=[wifi, avds[0]], mini=[phone])
+    cli("test", "--each", "--require", "android", "true", tree=True)
+    assert targets() == [("mini", "R5CT1"), ("studio", "Pixel_1")]
+    pool(studio=[wifi], mini=[phone])
+    cli("run", "--on", "studio", "--require", "android-device", "true")
+    for pin in ([], ["--on", "mini"]):
+        assert "reserved" in cli("run", *pin, "--require", "android-device", "true", expected=1)
+    assert len(snapshot()["runs"]) == 1 and held() == ["a"]
+    # Someone takes it through studio just before our claim on mini is saved.
+    for kind, expected in (("android-device", 1), ("android", 0)):
+        pool(studio=[wifi], mini=[phone, avds[0]])
+        late = start("run", "--on", "mini", "--require", kind, "true", checkpoint="claim")
+        claim = checkpoint("claim")
+        cli("run", "--on", "studio", "--require", "android-device", "true")
+        release(claim)
+        out, err = finish(late, expected)
+        if expected:
+            assert "reserved" in err and targets() == [("studio", "192.0.2.7:5555")] and held() == ["a"], err
+        else:
+            assert targets() == [("mini", "Pixel_1"), ("studio", "192.0.2.7:5555")] and held() == ["a", "b"]
+    # Real processes racing for the phone through different computers.
+    for _ in range(4):
+        pool(studio=[wifi], mini=[phone])
+        racers = [start("run", "--on", on, "--require", "android-device", "true") for on in ("studio", "mini")]
+        outcomes = [(p.communicate(timeout=18), p.returncode) for p in racers]
+        assert sorted(code for _, code in outcomes) == [0, 1], outcomes
+        assert len(snapshot()["runs"]) == 1 and held() == ["a"]
+
+
 def lanes():
     reset()
     command = 'test "$(cat src.txt)" = current && echo {shard}/{total}'
@@ -779,7 +889,7 @@ if __name__ == "__main__":
             repo, cfg, env, processes = root / "orchard", root / "config.toml", {}, []
             setup()
             try:
-                for test in (routing, sharing, lanes, races, compatibility, capabilities, providers, artifacts, affinity):
+                for test in (routing, sharing, lanes, races, compatibility, capabilities, android, providers, artifacts, affinity):
                     if len(sys.argv) == 2 or test.__name__ in sys.argv[2:]:
                         test()
                         print("ok", test.__name__, flush=True)

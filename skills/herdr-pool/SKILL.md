@@ -91,3 +91,8 @@ saves a private patch for inspection without applying it or rerunning.
 Vitest, Jest, Playwright and nextest split automatically. Other runners
 need `{shard}` and `{total}`. Use `--shards N` for the split or `--each` for
 the full suite per selected machine. Check the exit code and failure tails.
+For Android, `--require android` (or `android=36` for one API level) reserves
+free real devices first, on any computer, and emulators for the remaining
+shards. The command reads `HERDR_POOL_ANDROID_TARGET` (`android-device` or
+`android-emulator`) and must boot the AVD named in `HERDR_POOL_ANDROID_AVD`.
+Use `android-device` or `android-emulator` to insist on one kind.

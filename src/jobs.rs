@@ -40,7 +40,8 @@ roles and login checks. See hp help sharing for a walkthrough.
   --name N         job name (shared jobs default to the agent name or job)
   --on M           this machine (`local` is this one)
   --needs T        only machines tagged T (repeatable)
-  --require F      require a verified capability (see capabilities --help)
+  --require F      require a verified capability (see capabilities --help);
+                   android takes a free real device, or else an emulator
   --project DIR    the agent shares the project memory of the repository at
                    DIR here (default: the one you run from); see memory
   --count N        N copies (name-1..N), each placed on its own
@@ -132,6 +133,7 @@ pub(crate) fn start(a: &args::Args, go: bool) -> Result<Option<Vec<Started>>> {
     let mut started = Vec::new();
     let mut native = false;
     let result = (1..=count).try_for_each(|n| -> Result<()> {
+        planner.copies = (count - n + 1) as usize;
         let mut place = place(&mut planner, &mut world, n > 1)
             .inspect_err(|_| planner.report_failure(a.flag("json") && started.is_empty()))?;
         if go && world.machines[place.index].on.is_none() {

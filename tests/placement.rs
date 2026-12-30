@@ -40,6 +40,11 @@ fn verified_device_placement_and_rechecks() {
 }
 
 #[test]
+fn phones_before_emulators_and_one_claim_per_phone() {
+    exercise("android");
+}
+
+#[test]
 fn separate_agp_providers() {
     exercise("providers");
 }

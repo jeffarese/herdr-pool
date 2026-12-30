@@ -32,12 +32,17 @@ Repeat --require to combine constraints. Use the same options on run and test.
   xcode  ios-sdk  ios-runtime  ios-simulator=27.3
   android-sdk=35  android-image  android-accel  android-emulator=35
   android-device=36   a real device that adb is connected to
+  android=36          a free real device on any computer, or else an emulator
   gpu=nvidia  cuda  vram-mib=4096
   cores=4  ram-gib=8  free-ram-mib=1024  disk-gib=10
 Numeric resources are minimums. SDK, simulator and JDK versions are exact.
 Device work needs sharing enabled. Results are observations, not reservations.";
 
-const DEVICE: [&str; 3] = ["ios-simulator", "android-emulator", "android-device"];
+const DEVICE: [&str; 3] = ["ios-simulator", AVD, PHONE];
+const PHONE: &str = "android-device";
+const AVD: &str = "android-emulator";
+/// Either of the two. Placement prefers a phone.
+const ANDROID: &str = "android";
 const VERSION: [&str; 8] = [
     "jdk",
     "xcode",
@@ -97,8 +102,9 @@ impl Requirements {
             let ok = match value {
                 None => {
                     VERSION.contains(&name)
-                        || matches!(name, "android-accel" | "android-emulator" | "cuda" | "gpu")
+                        || matches!(name, "android-accel" | "cuda" | "gpu" | ANDROID | AVD)
                 }
+                Some(v) if name == ANDROID => version(v),
                 Some(v) if METRIC.contains(&name) => v.parse::<u32>().is_ok_and(|n| n > 0),
                 Some(v) => valid(name, v),
             };
@@ -109,7 +115,13 @@ impl Requirements {
             }
             result.insert(item.to_owned());
         }
-        Ok(Self(result))
+        let result = Self(result);
+        if result.either_android() && (result.has(PHONE) || result.has(AVD)) {
+            return Err(Error::usage(
+                "--require android already means a real device or an emulator. Leave out android-device and android-emulator, or ask only for those",
+            ));
+        }
+        Ok(result)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -117,7 +129,31 @@ impl Requirements {
     }
 
     pub fn device(&self) -> bool {
-        DEVICE.iter().any(|name| self.has(name))
+        !self.families().is_empty()
+    }
+
+    /// A phone or an emulator will do.
+    pub fn either_android(&self) -> bool {
+        self.has(ANDROID)
+    }
+
+    /// A phone may be reserved, so other computers' claims on it count.
+    pub fn may_use_phone(&self) -> bool {
+        self.has(PHONE) || self.either_android()
+    }
+
+    /// One device is reserved per family: the kinds that satisfy it, best
+    /// first, and the version they must have.
+    fn families(&self) -> Vec<(Vec<&'static str>, Option<&str>)> {
+        let mut all: Vec<_> = DEVICE
+            .into_iter()
+            .filter(|name| self.has(name))
+            .map(|name| (vec![name], self.expected(name)))
+            .collect();
+        if self.either_android() {
+            all.push((vec![PHONE, AVD], self.expected(ANDROID)));
+        }
+        all
     }
 
     // The launcher may live in the SDK we are about to select. Include it
@@ -127,7 +163,7 @@ impl Requirements {
             "java" | "javac" | "jar" | "javadoc" | "jlink" | "keytool" => {
                 self.has("jdk") || self.has("android-sdk")
             }
-            "adb" | "emulator" | "fastboot" => self.0.iter().any(|s| s.starts_with("android-")),
+            "adb" | "emulator" | "fastboot" => self.0.iter().any(|s| s.starts_with(ANDROID)),
             _ => false,
         };
         if sdk {
@@ -160,6 +196,22 @@ struct Device {
     version: String,
     id: String,
     key: String,
+}
+
+impl Device {
+    fn serves(&self, kinds: &[&str], version: Option<&str>) -> bool {
+        self.idle && kinds.contains(&self.kind.as_str()) && version.is_none_or(|v| self.version == v)
+    }
+}
+
+/// A phone reserved through one computer is taken on all of them.
+pub(crate) fn share_phones<'a>(hosts: impl Iterator<Item = (&'a Inventory, &'a mut Capacity)>, held: &BTreeSet<String>) {
+    let mut hosts: Vec<_> = hosts.collect();
+    let phones: Vec<String> =
+        hosts.iter().flat_map(|(inv, _)| inv.phones()).filter(|key| held.contains(*key)).cloned().collect();
+    for (_, cap) in &mut hosts {
+        cap.devices.extend(phones.iter().cloned());
+    }
 }
 
 #[derive(Clone, Default, Debug, Deserialize)]
@@ -253,6 +305,16 @@ impl Inventory {
             let (key, value) = item
                 .split_once('=')
                 .map_or((item.as_str(), None), |(k, v)| (k, Some(v)));
+            if key == ANDROID {
+                // One usable kind is enough, whatever happened to the other.
+                if self.devices.iter().any(|d| d.serves(&[PHONE, AVD], value)) {
+                    continue;
+                }
+                return Err(match [PHONE, AVD].iter().find(|kind| self.unknown.contains(**kind)) {
+                    Some(kind) => ("unknown", format!("unknown capability {kind}")),
+                    None => ("missing", format!("missing capability {item}")),
+                });
+            }
             if self.unknown.contains(key) {
                 return Err(("unknown", format!("unknown capability {key}")));
             }
@@ -288,22 +350,45 @@ impl Inventory {
         self.evaluate(req).map_err(|(_, msg)| Error::new(msg))
     }
 
-    pub fn choices(&self, req: &Requirements) -> Vec<Vec<String>> {
-        DEVICE
+    fn matching(&self, kinds: &[&str], version: Option<&str>) -> Vec<String> {
+        kinds
             .iter()
-            .filter(|name| req.has(name))
-            .map(|name| {
-                self.devices
-                    .iter()
-                    .filter(|d| {
-                        d.idle
-                            && d.kind == *name
-                            && req.expected(name).is_none_or(|v| d.version == v)
-                    })
-                    .map(|d| d.key.clone())
-                    .collect()
-            })
+            .flat_map(|kind| self.devices.iter().filter(move |d| d.serves(&[kind], version)))
+            .map(|d| d.key.clone())
             .collect()
+    }
+
+    pub fn choices(&self, req: &Requirements) -> Vec<Vec<String>> {
+        req.families()
+            .iter()
+            .map(|(kinds, version)| self.matching(kinds, *version))
+            .collect()
+    }
+
+    /// The choices for everything but the family placement plans itself,
+    /// the one a phone can serve.
+    pub fn other_choices(&self, req: &Requirements) -> Vec<Vec<String>> {
+        req.families()
+            .iter()
+            .filter(|(kinds, _)| !kinds.contains(&PHONE))
+            .map(|(kinds, version)| self.matching(kinds, *version))
+            .collect()
+    }
+
+    /// Matching phones, and the emulators that could stand in for one.
+    pub fn androids(&self, req: &Requirements) -> (Vec<String>, Vec<String>) {
+        let families = req.families();
+        let Some((kinds, version)) = families.iter().find(|(kinds, _)| kinds.contains(&PHONE)) else {
+            return Default::default();
+        };
+        let emulators = if kinds.contains(&AVD) { self.matching(&[AVD], *version) } else { vec![] };
+        (self.matching(&[PHONE], *version), emulators)
+    }
+
+    /// Phone keys come from the hardware serial, so they are the same on
+    /// every computer. Other keys only mean something on their own host.
+    pub fn phones(&self) -> impl Iterator<Item = &String> {
+        self.devices.iter().filter(|d| d.kind == PHONE).map(|d| &d.key)
     }
 
     pub fn busy(&self, req: &Requirements, cap: &Capacity) -> bool {
@@ -469,8 +554,9 @@ fn scan(args: &Args, req: &Requirements, limit: &Deadline) -> Result<Vec<Value>>
     });
     let mut rows = vec![];
     let world = &world;
+    let mut held = BTreeSet::new();
     for group in machines.chunks(8) {
-        let results = std::thread::scope(|scope| {
+        let mut results = std::thread::scope(|scope| {
             let handles: Vec<_> = group
                 .iter()
                 .map(|&m| {
@@ -508,6 +594,11 @@ fn scan(args: &Args, req: &Requirements, limit: &Deadline) -> Result<Vec<Value>>
                 })
                 .collect::<Vec<_>>()
         });
+        held.extend(results.iter().filter_map(|(_, (_, cap))| cap.as_ref()).flat_map(|c| c.devices.iter().cloned()));
+        share_phones(
+            results.iter_mut().filter_map(|(_, (inv, cap))| Some((inv.as_ref().ok()?, cap.as_mut()?))),
+            &held,
+        );
         // Even a quick host may have waited for a slow peer. Refresh the
         // batch in parallel once, without rerunning the SDK probes.
         if limit.cancelled() {
@@ -596,26 +687,30 @@ impl Inventory {
             tools.insert("ANDROID_SDK_ROOT".into(), root);
         }
         let mut devices = Env::new();
-        for kind in DEVICE.into_iter().filter(|n| req.has(n)) {
+        let mut target = None;
+        for (kinds, version) in req.families() {
             let item = self
                 .devices
                 .iter()
-                .find(|d| {
-                    d.idle
-                        && d.kind == kind
-                        && keys.contains(&d.key)
-                        && req.expected(kind).is_none_or(|v| d.version == v)
-                })
+                .find(|d| keys.contains(&d.key) && d.serves(&kinds, version))
                 .ok_or("reserved device no longer available")?;
-            let key = match kind {
+            let key = match item.kind.as_str() {
                 "ios-simulator" => "HERDR_POOL_IOS_UDID",
-                "android-device" => "HERDR_POOL_ANDROID_SERIAL",
+                PHONE => "HERDR_POOL_ANDROID_SERIAL",
                 _ => "HERDR_POOL_ANDROID_AVD",
             };
             devices.insert(key.into(), item.id.clone());
+            if kinds.len() > 1 {
+                target = Some(item);
+            }
         }
         if keys.len() != devices.len() {
             fail!("reserved device mismatch");
+        }
+        // The job asked for either kind. Tell it which one it got.
+        if let Some(item) = target {
+            devices.insert("HERDR_POOL_ANDROID_TARGET".into(), item.kind.clone());
+            devices.insert("HERDR_POOL_ANDROID_API".into(), item.version.clone());
         }
         // adb and Gradle then use this device and no other.
         if let Some(serial) = devices.get("HERDR_POOL_ANDROID_SERIAL").cloned() {

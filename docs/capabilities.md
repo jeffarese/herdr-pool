@@ -85,6 +85,7 @@ without color.
 | `android-image=35`, `android-accel` | Installed system image, or positive emulator acceleration check |
 | `android-emulator=35` | Matching idle AVD with compatible local image, acceleration and adb installed |
 | `android-device=36` | A real device by its API level, connected to the running adb server by cable or wifi and authorized |
+| `android`, `android=36` | Either of the two above. Free real devices are used first, then idle AVDs |
 | `xcode`, `ios-sdk=27.3` | Ready Xcode and iPhoneOS SDK |
 | `ios-runtime=27.3`, `ios-simulator=27.3` | Available iOS runtime, or a matching idle simulator |
 | `gpu=nvidia`, `vram-mib=4096`, `cuda` | Successful NVIDIA GPU query, free MiB on one GPU, or GPU plus nvcc on PATH |
@@ -134,7 +135,67 @@ hp test --require android-device,android-sdk=36 --shards 1 -- './gradlew connect
 The host needs a running adb server (`adb devices` starts one) and a device that
 accepted its key. Emulators don't count. Your job installs and removes apps
 there and has to wake and unlock the screen, so don't use a phone whose app data you
-need. A device connected to two computers over wifi can be reserved on each.
+need.
+
+### Real devices first, then emulators
+
+`android` accepts either kind, and `android=36` only that API level. It works on
+`run` and `test`, and can't be combined with `android-device` or
+`android-emulator`, which still mean only that kind.
+
+```sh
+hp run --require android ./scripts/android-smoke
+hp test --require android,android-sdk=36,jdk=17 --shards 3 -- './scripts/android-shard {shard} {total}'
+```
+
+The pool uses every matching free phone it has room for, on any selected
+computer, before the first emulator. One job takes a phone if there is one. Three
+shards with one phone run on that phone and two emulators at the same time, if
+there are two idle AVDs with room. Tags, pauses, job limits, load and memory
+rules come first: a phone on a full or excluded computer isn't used.
+With fewer free devices than shards, the lanes that did start share the shards.
+Without `--shards` there are at most as many lanes as computers with room, and
+one computer can run several of them. `--each` gives every computer one device.
+
+The command learns what it got:
+
+| Variable | Real device | Emulator |
+| --- | --- | --- |
+| `HERDR_POOL_ANDROID_TARGET` | `android-device` | `android-emulator` |
+| `HERDR_POOL_ANDROID_API` | its API level | API version of its image |
+| `HERDR_POOL_ANDROID_SERIAL`, `ANDROID_SERIAL` | adb serial | not set by the pool |
+| `HERDR_POOL_ANDROID_AVD` | not set by the pool | AVD name |
+
+A phone is ready for adb. An AVD is only reserved: the script has to boot it, wait
+for it and shut it down. Set `ANDROID_SERIAL` to that emulator too, because a phone or another
+shard's emulator may be connected to the same computer:
+
+```sh
+#!/bin/sh
+# scripts/android-shard SHARD TOTAL
+set -eu
+if [ "$HERDR_POOL_ANDROID_TARGET" = android-emulator ]; then
+  port=$((5554 + 2 * $1)) # even, and different for each shard
+  export ANDROID_SERIAL="emulator-$port"
+  emulator -avd "$HERDR_POOL_ANDROID_AVD" -port "$port" -no-window -no-snapshot-save &
+  trap 'adb emu kill; wait' EXIT
+  adb wait-for-device shell 'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 1; done'
+fi
+./gradlew connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.numShards="$2" \
+  -Pandroid.testInstrumentationRunnerArguments.shardIndex="$(($1 - 1))"
+```
+
+### One phone on several computers
+
+A phone connected to two computers over wifi counts once. The pool recognizes it by
+its hardware serial, so a reservation through one computer also holds it on the
+others, for `android` and `android-device` alike. If two callers claim it at
+the same moment, one of them gets it and the other takes another device or
+reports that all are reserved. This needs a pool where each caller can reach
+both computers, and this version on every caller. If a connected computer's
+reservations can't be read, the phone isn't used. `hp capabilities` lists the
+phone under each computer it is connected to.
 
 Use your own scheme or project script. The destination supplies the selected
 device ID or AVD name and the detected `DEVELOPER_DIR`, `JAVA_HOME` and

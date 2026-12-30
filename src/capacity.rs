@@ -411,6 +411,44 @@ pub(crate) fn reserve_devices(
     })
 }
 
+/// How long to wait for a claim that has to give way to ours.
+const YIELD: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Whether ours is the only claim on a phone. Each core guards only its own
+/// document, but a phone on wifi can be connected to several cores. Everyone
+/// saves a claim first and then reads the other cores, so of two callers at
+/// least one sees the other. The later operation ID gives way at once. The
+/// earlier one waits for that, and gives up too if the other claim stays:
+/// its owner may have looked before ours was there. On false or an error the
+/// caller must cancel.
+pub(crate) fn sole_claim(hc: &mut impl Monitor, world: &World, m: &Machine, permit: &Permit, phone: &String) -> Result<bool> {
+    let end = std::time::Instant::now() + YIELD;
+    let mut seen = BTreeSet::from([m.id.as_str()]);
+    for peer in world.machines.iter().filter(|peer| peer.reachable()) {
+        if !seen.insert(&peer.id) {
+            continue;
+        }
+        let mut reconciled = false;
+        loop {
+            let records = decode(&Snapshot::read(hc, peer)?)?;
+            let Some((op, rival)) = records.iter().find(|(_, r)| r.devices.contains(phone)) else { break };
+            if !std::mem::replace(&mut reconciled, true) {
+                // It may belong to a caller that has gone away.
+                if refresh(hc, peer).is_err() {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let started = rival.phase != Phase::Held || rival.step > 0;
+            if started || *op < permit.op || std::time::Instant::now() >= end {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    Ok(true)
+}
+
 /// A preparation worker can lose the write acknowledgment for its
 /// reservation or its first start intent before it calls terminal.run.
 /// Only that process can attest that it never sent the request. This is

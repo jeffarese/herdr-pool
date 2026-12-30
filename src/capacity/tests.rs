@@ -746,3 +746,117 @@ fn device_claim_is_atomic_across_aliases_and_held_until_a_proven_exit() {
     assert!(!client.core().doc.to_string().contains("devices"));
     plain.cancel(&mut client,&m).unwrap();
 }
+
+/// Several cores, each with its own document. Callers share them all.
+#[derive(Clone)]
+struct Cores(Arc<Mutex<BTreeMap<String, (Value, u64)>>>);
+
+const CORES: [&str; 3] = ["local", "studio", "mini"];
+
+impl Cores {
+    fn new() -> Self {
+        let mut hc = Self(Arc::default());
+        for name in CORES {
+            let m = machine(name, name);
+            Snapshot::read(&mut hc, &m).unwrap().save_policy(&mut hc, &m, Some(both(4))).unwrap();
+        }
+        hc
+    }
+
+    fn claim(&mut self, name: &str, op: &str, phone: &str) -> (Machine, Permit) {
+        let m = machine(name, name);
+        let mut ctx = JobContext::new("local", &m, &Defaults::default(), None).unwrap();
+        ctx.operation_id = op.repeat(32);
+        let choices = [vec![phone.to_string()]];
+        let permit = reserve_devices(self, &m, &ctx, request(COMPUTE, &ready(name)), &choices).unwrap();
+        (m, permit)
+    }
+}
+
+impl Documents for Cores {
+    fn get(&mut self, on: Option<&str>, _: &str) -> Result<(Value, u64)> {
+        Ok(self.0.lock().unwrap().get(on.unwrap_or("local")).cloned().unwrap_or_default())
+    }
+
+    fn set(&mut self, on: Option<&str>, _: &str, doc: &Value, version: u64) -> Result<bool> {
+        let mut docs = self.0.lock().unwrap();
+        let now = docs.entry(on.unwrap_or("local").into()).or_default();
+        if now.1 != version {
+            return Ok(false);
+        }
+        *now = (doc.clone(), version + 1);
+        Ok(true)
+    }
+}
+
+impl Monitor for Cores {
+    fn world(&mut self) -> Result<World> {
+        let me = Me { name: "local".into(), id: "local".into(), version: String::new() };
+        Ok(World { me, machines: CORES.map(|name| machine(name, name)).into(), terminals: vec![] })
+    }
+
+    fn process_gone(&mut self, _: &Machine, pid: u32) -> bool {
+        pid != std::process::id()
+    }
+
+    fn terminal_removed(&mut self, _: &Machine, _: &str) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_phone_connected_to_two_computers_goes_to_exactly_one_of_two_racing_callers() {
+    let phone = "a".repeat(64);
+    let hc = Cores::new();
+    for (studio, mini) in [("1", "2"), ("2", "1")].repeat(5) {
+        // Both claims are saved before either caller looks for the other.
+        let saved = Barrier::new(2);
+        let won = std::thread::scope(|s| {
+            let handles = [("studio", studio), ("mini", mini)].map(|(name, op)| {
+                let (mut hc, phone, saved) = (hc.clone(), &phone, &saved);
+                s.spawn(move || {
+                    let (m, mut permit) = hc.claim(name, op, phone);
+                    saved.wait();
+                    let world = hc.world().unwrap();
+                    let won = sole_claim(&mut hc, &world, &m, &permit, phone).unwrap();
+                    if !won {
+                        permit.cancel(&mut hc, &m).unwrap();
+                    }
+                    won.then_some((m, permit))
+                })
+            });
+            handles.map(|h| h.join().unwrap())
+        });
+        assert_eq!([won[0].is_some(), won[1].is_some()], [studio < mini, mini < studio]);
+        for (m, mut permit) in won.into_iter().flatten() {
+            permit.cancel(&mut hc.clone(), &m).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_phone_in_use_elsewhere_is_left_alone_and_a_dead_claim_is_not_in_the_way() {
+    let (phone, other) = ("a".repeat(64), "b".repeat(64));
+    let mut hc = Cores::new();
+    let world = hc.world().unwrap();
+    let (mini, mut owner) = hc.claim("mini", "2", &phone);
+    assert!(sole_claim(&mut hc, &world, &mini, &owner, &phone).unwrap());
+    owner.dispatch(&mut hc, &mini, &mut json!({}), AfterExit::Hold).unwrap();
+    // An earlier operation ID gives no right to a phone whose work started.
+    let (studio, mut late) = hc.claim("studio", "1", &phone);
+    let asked = Instant::now();
+    assert!(!sole_claim(&mut hc, &world, &studio, &late, &phone).unwrap());
+    assert!(asked.elapsed() < YIELD, "started work never gives way, so don't wait for it");
+    late.cancel(&mut hc, &studio).unwrap();
+    let (studio, free) = hc.claim("studio", "3", &other);
+    assert!(sole_claim(&mut hc, &world, &studio, &free, &other).unwrap());
+    // The caller of this one is gone: it never started anything.
+    let (local, abandoned) = hc.claim("local", "0", &"c".repeat(64));
+    hc.0.lock().unwrap().get_mut("local").unwrap().0["reservations"][&abandoned.op]["pid"] = 1.into();
+    let (mini, mine) = hc.claim("mini", "4", &"c".repeat(64));
+    assert!(sole_claim(&mut hc, &world, &mini, &mine, &"c".repeat(64)).unwrap());
+    assert!(decode(&Snapshot::read(&mut hc, &local).unwrap()).unwrap().is_empty());
+    // Nothing is known about a core that answers with something unreadable.
+    hc.0.lock().unwrap().get_mut("local").unwrap().0["schema"] = 9.into();
+    assert!(sole_claim(&mut hc, &world, &mini, &mine, &"c".repeat(64)).is_err());
+}

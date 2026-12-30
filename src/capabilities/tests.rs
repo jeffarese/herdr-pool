@@ -312,3 +312,102 @@ fn jobs_bind_only_the_reserved_device_and_setup_hashes_the_sdk() {
     inv.devices.pop();
     assert!(inv.bind(&req, &held).is_err());
 }
+
+fn android(kind: &str, version: &str, id: &str, idle: bool) -> Device {
+    let key = format!("{:x>64}", id.bytes().map(|b| format!("{b:x}")).collect::<String>()).replace('x', "0");
+    Device { idle, kind: kind.into(), version: version.into(), id: id.into(), key }
+}
+
+#[test]
+fn android_means_a_phone_first_and_otherwise_an_emulator() {
+    for s in ["android=yes", "android=36,android=35", "android,android-device", "android=36,android-emulator=36"] {
+        assert!(Requirements::parse(s.split(',')).is_err(), "{s}");
+    }
+    let mut sdk = requirements("android");
+    sdk.include_sdk_command("adb");
+    assert!(sdk.checks_tool("adb"));
+    let mut inv = Inventory {
+        devices: vec![
+            android(AVD, "35", "Pixel_35", true),
+            android(AVD, "36", "Busy_36", false),
+            android(AVD, "36", "Pixel_36", true),
+            android(PHONE, "36", "R5CT1", true),
+        ],
+        ..Inventory::default()
+    };
+    assert!(inv.validate());
+    let keys = |ids: &[&str]| -> Vec<String> {
+        ids.iter().map(|id| inv.devices.iter().find(|d| d.id == *id).unwrap().key.clone()).collect()
+    };
+    let (any, exact, old) = (requirements("android"), requirements("android=36"), requirements("android=35"));
+    assert!(any.device() && any.either_android() && any.may_use_phone());
+    assert_eq!(inv.choices(&any), [keys(&["R5CT1", "Pixel_35", "Pixel_36"])]);
+    assert_eq!(inv.choices(&exact), [keys(&["R5CT1", "Pixel_36"])]);
+    assert_eq!(inv.androids(&old), (vec![], keys(&["Pixel_35"])));
+    // The explicit kinds stay what they were.
+    assert_eq!(inv.androids(&requirements("android-device")), (keys(&["R5CT1"]), vec![]));
+    assert_eq!(inv.choices(&requirements("android-emulator=36")), [keys(&["Pixel_36"])]);
+    assert!(!requirements("android-emulator").may_use_phone());
+    assert_eq!(inv.evaluate(&requirements("android=34")).unwrap_err().0, "missing");
+    let mut cap = Capacity { devices: keys(&["R5CT1"]).into_iter().collect(), ..Capacity::default() };
+    assert_eq!(inv.assessment(&exact, Some(&cap)), "ready");
+    cap.devices.extend(keys(&["Pixel_36"]));
+    assert_eq!(inv.assessment(&exact, Some(&cap)), "reserved");
+    // One kind that can't be checked doesn't rule out the other.
+    inv.unknown.insert(AVD.into());
+    assert!(inv.check(&exact).is_ok());
+    assert_eq!(inv.evaluate(&requirements("android=34")).unwrap_err().0, "unknown");
+}
+
+#[test]
+fn a_flexible_job_learns_which_android_it_got() {
+    let inv = Inventory {
+        devices: vec![android(PHONE, "36", "R5CT1", true), android(AVD, "35", "Pixel_35", true)],
+        features: [(AVD.into(), ["35".into()].into())].into(),
+        ..Inventory::default()
+    };
+    let bind = |req: &str, at: usize| {
+        let mut launch = json!({"env":{}});
+        let keys = [inv.devices[at].key.clone()].into();
+        inv.bind(&requirements(req), &keys).unwrap().export(&mut launch).unwrap();
+        launch["env"].clone()
+    };
+    assert_eq!(
+        bind("android", 0),
+        json!({"ANDROID_SERIAL":"R5CT1", "HERDR_POOL_ANDROID_API":"36", "HERDR_POOL_ANDROID_SERIAL":"R5CT1",
+               "HERDR_POOL_ANDROID_TARGET":"android-device"})
+    );
+    assert_eq!(
+        bind("android=35", 1),
+        json!({"HERDR_POOL_ANDROID_API":"35", "HERDR_POOL_ANDROID_AVD":"Pixel_35",
+               "HERDR_POOL_ANDROID_TARGET":"android-emulator"})
+    );
+    assert_eq!(bind("android-emulator", 1), json!({"HERDR_POOL_ANDROID_AVD":"Pixel_35"}));
+    assert!(inv.bind(&requirements("android=35"), &[inv.devices[0].key.clone()].into()).is_err());
+}
+
+#[test]
+fn a_phone_held_through_one_computer_is_reserved_on_the_others() {
+    let phone = android(PHONE, "36", "R5CT1", true);
+    let avd = android(AVD, "36", "Pixel_36", true);
+    let held: BTreeSet<_> = [phone.key.clone(), avd.key.clone()].into();
+    let hosts = [vec![phone.clone(), avd.clone()], vec![avd]].map(|devices| Inventory { devices, ..Inventory::default() });
+    let mut caps = [Capacity::default(), Capacity::default()];
+    share_phones(hosts.iter().zip(&mut caps), &held);
+    // AVD keys come from paths. The same one elsewhere is another emulator.
+    assert!(caps.iter().all(|cap| cap.devices == [phone.key.clone()].into()));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_scan_looks_for_both_kinds_of_android() {
+    let check = r#"
+assert want("android-device") and want("android-emulator") and not want("ios-simulator") and not want("gpu")
+"#;
+    let code = format!("{}\n{check}", SCAN.split_once("if __name__").unwrap().0);
+    let output = std::process::Command::new("python3")
+        .args(["-I", "-S", "-c", &code, r#"["android=36"]"#])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}

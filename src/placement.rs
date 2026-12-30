@@ -12,9 +12,10 @@ use crate::pool::{self, Kind, Machine, World};
 use crate::readiness::{self, Cache, Program, Report};
 use crate::sharing::snapshot as read_policy;
 use crate::sync;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
+mod android;
 mod slot;
 pub use slot::Slot;
 
@@ -52,6 +53,8 @@ pub struct Planner<'a> {
     pub until: Option<Instant>,
     pub taken: HashSet<String>,
     pub requirements: Requirements,
+    /// Jobs still to place one by one, this one included. Only a hint.
+    pub copies: usize,
     exclusions: Vec<serde_json::Value>,
     cache: Cache,
     inventories: BTreeMap<String, (Instant, Inventory)>,
@@ -134,6 +137,7 @@ impl<'a> Planner<'a> {
             taken: HashSet::new(),
             cache: Cache::default(),
             requirements: Requirements::default(),
+            copies: 1,
             exclusions: Vec::new(),
             inventories: BTreeMap::new(),
             repo: None,
@@ -155,6 +159,14 @@ impl<'a> Planner<'a> {
             pinned: !self.on.is_empty(),
             report,
         }
+    }
+
+    /// Slots left for this work under everyone's limits.
+    fn room(&self, m: &Machine, cap: &Capacity) -> u32 {
+        let kind = self.work().kind();
+        let used = if kind == Kind::Agent { cap.agents } else { cap.jobs };
+        let caller = Limits::for_caller(&self.cfg.defaults, &m.conf);
+        cap.policy.as_ref().map_or(0, |p| p.limits.narrow(caller).cap(kind).saturating_sub(used.used()))
     }
 
     /// Keep a hung peer's metadata and probes on a common deadline. Do
@@ -243,6 +255,14 @@ impl<'a> Planner<'a> {
                 candidates.push(candidate);
             }
         }
+        // Read this before a full machine drops out: its phones may be
+        // connected to others too.
+        let held: BTreeSet<String> = candidates
+            .iter()
+            .flatten()
+            .filter_map(|c| c.shared.as_ref())
+            .flat_map(|cap| cap.devices.iter().cloned())
+            .collect();
         // Poll cheap, current capacity on every wait iteration. Avoid waking
         // a provider or SDK while its host has no slots to offer.
         if self.agp().is_some() || !self.requirements.is_empty() {
@@ -250,12 +270,8 @@ impl<'a> Planner<'a> {
                 let Some(cap) = candidate.as_ref().ok().and_then(|c| c.shared.as_ref()) else {
                     continue;
                 };
-                let Some(policy) = &cap.policy else { continue };
-                let kind = work.kind();
-                let used = if kind == Kind::Agent { cap.agents } else { cap.jobs };
-                let caller = Limits::for_caller(&self.cfg.defaults, &m.conf);
-                if used.used() >= policy.limits.narrow(caller).cap(kind) {
-                    let role = if kind == Kind::Agent { "agent" } else { "job" };
+                if cap.policy.is_some() && self.room(m, cap) == 0 {
+                    let role = if work.kind() == Kind::Agent { "agent" } else { "job" };
                     *candidate = Err(Error::new(format!("{role} limit reached")));
                 }
             }
@@ -263,6 +279,10 @@ impl<'a> Planner<'a> {
         self.probe_candidates(world, &mut candidates, &limit, retry);
         if !self.requirements.is_empty() {
             self.discover_capabilities(world, &mut candidates);
+            capabilities::share_phones(
+                candidates.iter_mut().flatten().filter_map(|c| Some((&c.inventory, c.shared.as_mut()?))),
+                &held,
+            );
             // A slow peer must not invalidate everyone else's load or
             // login. Leave enough of the five-second TTL for reservation.
             if candidates
@@ -401,7 +421,42 @@ impl<'a> Planner<'a> {
         Ok(m.pressure(kind, c.report.as_ref().and_then(|r| r.load.as_ref()), used, cap))
     }
 
-    fn claim(&mut self, world: &World, i: usize, c: &mut Candidate, parent: Option<&str>) -> Result<Slot> {
+    /// The next computer and Android device, for work that may use a phone.
+    fn next_android(
+        &self,
+        world: &World,
+        candidates: &[Result<Candidate>],
+        eligible: &[usize],
+        lanes: usize,
+        once: bool,
+    ) -> Option<(usize, android::Pick)> {
+        let req = &self.requirements;
+        let hosts: Vec<_> = eligible
+            .iter()
+            .map(|&i| {
+                let (c, cap) = candidates[i].as_ref().ok().and_then(|c| Some((c, c.shared.as_ref()?)))?;
+                let free = |keys: Vec<String>| keys.into_iter().filter(|k| !cap.devices.contains(k)).collect::<Vec<_>>();
+                let (phones, emulators) = c.inventory.androids(req);
+                // A lane may need another kind of device as well.
+                let others = c.inventory.other_choices(req).into_iter().map(|keys| free(keys).len()).min();
+                let room = (self.room(&world.machines[i], cap) as usize).min(others.unwrap_or(usize::MAX));
+                Some(android::Host { room: if once { room.min(1) } else { room }, phones: free(phones), emulators: free(emulators) })
+            })
+            .map(|host| host.unwrap_or(android::Host { room: 0, phones: vec![], emulators: vec![] }))
+            .collect();
+        let pick = android::next(&hosts, lanes)?;
+        Some((eligible[pick.host], pick))
+    }
+
+    /// None when another caller got the planned device first.
+    fn claim(
+        &mut self,
+        world: &World,
+        i: usize,
+        c: &mut Candidate,
+        parent: Option<&str>,
+        device: Option<&android::Pick>,
+    ) -> Result<Option<Slot>> {
         let m = &world.machines[i];
         let Some(cap) = &mut c.shared else {
             c.extra += 1;
@@ -409,7 +464,7 @@ impl<'a> Planner<'a> {
             if !self.requirements.is_empty() {
                 slot.bind(&c.inventory, &self.requirements)?;
             }
-            return Ok(slot);
+            return Ok(Some(slot));
         };
         let report = c.report.as_ref().ok_or("no current readiness check")?;
         if self.repo.is_none() {
@@ -431,8 +486,40 @@ impl<'a> Planner<'a> {
             }
         }
         let mut hc = Hc::connect_until(&budget(self.until))?;
-        let choices = c.inventory.choices(&self.requirements);
-        let permit = capacity::reserve_devices(&mut hc, m, &job, req, &choices)?;
+        let choices = match device {
+            Some(pick) => {
+                let mut choices = c.inventory.other_choices(&self.requirements);
+                choices.push(vec![pick.key.clone()]);
+                choices
+            }
+            None => c.inventory.choices(&self.requirements),
+        };
+        let mut permit = match capacity::reserve_devices(&mut hc, m, &job, req, &choices) {
+            Ok(permit) => permit,
+            Err(e) => {
+                let Some(pick) = device else { return Err(e) };
+                let now = capacity::refresh(&mut hc, m).map_err(|_| Error::new(&e.msg))?;
+                if !now.devices.contains(&pick.key) {
+                    return Err(e);
+                }
+                (cap.agents, cap.jobs) = (now.agents, now.jobs);
+                return Ok(None);
+            }
+        };
+        if let Some(pick) = device.filter(|pick| pick.phone) {
+            let sole = capacity::sole_claim(&mut hc, world, m, &permit, &pick.key);
+            if !matches!(sole, Ok(true)) {
+                permit.cancel(&mut hc, m)?;
+                if let Err(e) = sole {
+                    let e = e.context("couldn't check whether another computer uses this phone");
+                    if !self.requirements.either_android() {
+                        return Err(e);
+                    }
+                    eprintln!("herdr-pool: skipped a phone on {}: {}", m.name, e.msg);
+                }
+                return Ok(None);
+            }
+        }
         cap.devices.extend(permit.devices().iter().cloned());
         let mut slot = Slot::shared(i, m, job, permit, req);
         if !self.requirements.is_empty() {
@@ -443,7 +530,7 @@ impl<'a> Planner<'a> {
             Kind::Agent => cap.agents.pending += 1,
             Kind::Job => cap.jobs.pending += 1,
         }
-        Ok(slot)
+        Ok(Some(slot))
     }
 
     fn unavailable(&self, world: &World, ranking: &capacity::Ranking) -> Error {
@@ -485,7 +572,10 @@ impl<'a> Planner<'a> {
         let mut candidates = self.scan(world, retry)?;
         let mut slots = Vec::new();
         let mut target = count.map(|n| n.max(1));
-        let once = each || count.is_none();
+        // Without a count there are as many lanes as machines. Work that can
+        // use a phone or an emulator may put two of them on one machine, so
+        // that no phone is left for an emulator elsewhere.
+        let once = each || (count.is_none() && !self.requirements.either_android());
         let mut parent = None;
         loop {
             // A free tree is only a hint. Admission, pressure and configured
@@ -530,15 +620,36 @@ impl<'a> Planner<'a> {
                 }
             }
             let n = *target.get_or_insert(ranking.eligible.len().max(1));
-            let Some(&i) = ranking.eligible.first() else {
+            let (next, device) = if self.requirements.may_use_phone() {
+                let lanes = (n - slots.len()).max(self.copies);
+                self.next_android(world, &candidates, &ranking.eligible, lanes, once).unzip()
+            } else {
+                (ranking.eligible.first().copied(), None)
+            };
+            let Some(i) = next else {
                 if slots.is_empty() {
                     return Err(self.unavailable(world, &ranking));
+                }
+                if each && self.requirements.may_use_phone() {
+                    fail!("test --each needs a different Android device for each machine. No tests started");
                 }
                 break;
             };
             let candidate = candidates[i].as_mut().expect("ranked candidate");
-            match self.claim(world, i, candidate, parent.as_deref()) {
-                Ok(slot) => {
+            let claimed = self.claim(world, i, candidate, parent.as_deref(), device.as_ref());
+            if let (Ok(_), Some(pick)) = (&claimed, &device) {
+                // Ours now, or someone else's. A phone is on every computer
+                // that sees it, an emulator only on this one.
+                for (j, c) in candidates.iter_mut().enumerate() {
+                    if let Some(cap) = c.as_mut().ok().filter(|_| pick.phone || i == j).and_then(|c| c.shared.as_mut()) {
+                        cap.devices.insert(pick.key.clone());
+                    }
+                }
+            }
+            let candidate = candidates[i].as_mut().expect("ranked candidate");
+            match claimed {
+                Ok(None) => {}
+                Ok(Some(slot)) => {
                     candidate.reusable = candidate.reusable.saturating_sub(1);
                     if parent.is_none() {
                         parent = slot.parent().map(str::to_owned);

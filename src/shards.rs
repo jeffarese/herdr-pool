@@ -37,7 +37,8 @@ exits 1 if any failed.
   --each           the whole command once on every machine (an OS matrix)
   --on M,N         only these machines
   --needs T        only machines tagged T (repeatable)
-  --require F      require a verified capability for every lane
+  --require F      require a verified capability for every lane; android uses
+                   free real devices first and emulators for the other lanes
   --artifact NAME  collect a file from $HERDR_POOL_ARTIFACTS after each shard
                    (repeatable, max 8 files of 4 MiB each, 128 MiB per run)
   --artifacts-dir D  new local directory (default a private temporary directory)
