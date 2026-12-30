@@ -507,7 +507,7 @@ impl<'a> Planner<'a> {
             }
         };
         if let Some(pick) = device.filter(|pick| pick.phone) {
-            let sole = capacity::sole_claim(&mut hc, world, m, &permit, &pick.key);
+            let sole = permit.claim_everywhere(&mut hc, world, &pick.key);
             if !matches!(sole, Ok(true)) {
                 permit.cancel(&mut hc, m)?;
                 if let Err(e) = sole {

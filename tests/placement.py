@@ -74,6 +74,11 @@ def reservations(s, name):
     return capacity(s, name)["reservations"]
 
 
+def marks_phone(record):
+    # A phone in use through another computer. It takes no slot here.
+    return record["phase"] == "held" and record["step"] == 0 and record["after"] == "hold"
+
+
 def policy(s, name):
     return capacity(s, name)["policy"]
 
@@ -154,6 +159,7 @@ def rpc(method, p):
                 if key == CAP and p["value"]["policy"]:
                     limits = p["value"]["policy"]["limits"]
                     records = list(p["value"]["reservations"].values())
+                    records = [r for r in records if not marks_phone(r)]
                     for kind in ("agent", "job"):
                         assert sum(r["kind"] == kind for r in records) <= limits["max_" + kind + "s"]
                 doc.update(value=p["value"], version=p["version"] + 1)
@@ -687,7 +693,11 @@ def android():
 
     def held():
         s = snapshot()
-        return sorted(k[0] for n in NAMES for r in reservations(s, n).values() for k in r.get("devices", []))
+        records = [r for n in NAMES for r in reservations(s, n).values()]
+        # Local shares too. Each phone in use is marked on the other two.
+        phones = [r for r in records if marks_phone(r)]
+        assert len(phones) == 2 * sum(r.get("devices") in (["a" * 64], ["d" * 64]) for r in records if r not in phones)
+        return sorted(k[0] for r in records if not marks_phone(r) for k in r.get("devices", []))
 
     avds = [device("emulator", "Pixel_1", "b"), device("emulator", "Pixel_2", "c")]
     # One job takes the phone, wherever it is. The next one gets an emulator.
@@ -741,6 +751,15 @@ def android():
     for pin in ([], ["--on", "mini"]):
         assert "reserved" in cli("run", *pin, "--require", "android-device", "true", expected=1)
     assert len(snapshot()["runs"]) == 1 and held() == ["a"]
+    # When its job ends, waiting for it or removing it frees it everywhere.
+    with state() as s:
+        s["terminals"]["studio/t1"].update(state="exited", exit_code=0, finished_ms=1010)
+    cli("wait", "job")
+    assert not held()
+    cli("run", "--on", "mini", "--name", "next", "--require", "android-device", "true")
+    assert held() == ["a"]
+    cli("rm", "next")
+    assert not held()
     # Someone takes it through studio just before our claim on mini is saved.
     for kind, expected in (("android-device", 1), ("android", 0)):
         pool(studio=[wifi], mini=[phone, avds[0]])

@@ -1033,6 +1033,7 @@ pub fn wait(argv: &[String]) -> Result<i32> {
         if r["reason"] == "exit" && world.terminals.iter().any(|t| t["address"] == address && pool::label(t, pool::HOST).is_some()) {
             if let Some(m) = world.machine_of(&address) {
                 let _ = capacity::refresh(&mut hc, m);
+                capacity::clear_marks(&mut hc, &world);
             }
         }
         let mut line = format!("{job}  {address}  {}", describe_wait(&r));
@@ -1424,6 +1425,7 @@ fn end(hc: &mut Hc, world: &World, terminals: &[Value]) -> Result<()> {
             if pool::label(t, pool::HOST).is_some() {
                 let m = world.machine_of(t["address"].as_str().unwrap_or_default()).ok_or("unknown terminal host")?;
                 capacity::refresh(hc, m)?;
+                capacity::clear_marks(hc, world);
                 if pool::label(t, KIND) != Some("shard") {
                     let _ = JobContext::forget(hc, m, op);
                 }

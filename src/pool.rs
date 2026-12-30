@@ -31,7 +31,7 @@ pub struct Me {
     pub version: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Machine {
     /// `local`, or what hc calls it (`studio` in `studio/t7`).
     pub name: String,

@@ -133,6 +133,16 @@ struct Record {
     devices: BTreeSet<String>,
 }
 
+impl Record {
+    /// Not work here, but a phone in use through another core, the owner.
+    /// It takes no slot. No reservation looks like this: one that hasn't
+    /// started is always set to be released. Older versions read it as a
+    /// reservation that takes a slot.
+    fn is_mark(&self) -> bool {
+        self.phase == Phase::Held && self.step == 0 && self.after == AfterExit::Hold
+    }
+}
+
 type Records = BTreeMap<String, Record>;
 
 fn decode(snapshot: &Snapshot) -> Result<Records> {
@@ -255,7 +265,7 @@ fn count(policy: Option<&Policy>, records: &Records, rows: &[&Value]) -> Capacit
     }
     for (op, r) in records {
         capacity.devices.extend(r.devices.iter().cloned());
-        if !accounted.contains(op.as_str()) {
+        if !r.is_mark() && !accounted.contains(op.as_str()) {
             capacity.slots(r.kind).pending += 1;
         }
     }
@@ -274,6 +284,9 @@ pub fn inspect(world: &World, m: &Machine, snapshot: &Snapshot) -> Result<Capaci
 fn reconcile(hc: &mut impl Monitor, m: &Machine, world: &World, rows: &[&Value], records: &mut Records) {
     let mut owners = BTreeMap::new();
     records.retain(|op, r| {
+        if r.is_mark() {
+            return still_marked(hc, world, op, r);
+        }
         let mut gone = |hc: &mut _| {
             *owners.entry((r.owner.clone(), r.pid)).or_insert_with(|| {
                 world
@@ -316,7 +329,8 @@ pub(crate) fn protects(hc: &mut impl Monitor, m: &Machine, op: &str, parent: Opt
         let world = hc.world()?;
         let rows = terminals(&world, m)?;
         reconcile(hc, m, &world, &rows, records);
-        Ok(records.contains_key(op) || records.values().any(|r| parent == Some(r.parent.as_str())))
+        let mut work = records.iter().filter(|(_, r)| !r.is_mark());
+        Ok(work.any(|(id, r)| id == op || parent == Some(r.parent.as_str())))
     })
 }
 
@@ -329,6 +343,8 @@ pub struct Permit {
     op: String,
     record: Record,
     released: bool,
+    /// Where else this claim holds a phone.
+    marks: Vec<Machine>,
 }
 
 /// Call before shipping. The operation must have its own ID, including
@@ -407,46 +423,106 @@ pub(crate) fn reserve_devices(
             since_ms: crate::state::now_ms(),
         };
         records.insert(op.clone(), record.clone());
-        Ok(Permit { core: m.id.clone(), op: op.clone(), record, released: false })
+        Ok(Permit { core: m.id.clone(), op: op.clone(), record, released: false, marks: vec![] })
     })
 }
 
 /// How long to wait for a claim that has to give way to ours.
 const YIELD: std::time::Duration = std::time::Duration::from_millis(1500);
+/// When to forget a mark whose work can't be checked from here.
+const MARK_LIFE_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// Whether ours is the only claim on a phone. Each core guards only its own
-/// document, but a phone on wifi can be connected to several cores. Everyone
-/// saves a claim first and then reads the other cores, so of two callers at
-/// least one sees the other. The later operation ID gives way at once. The
-/// earlier one waits for that, and gives up too if the other claim stays:
-/// its owner may have looked before ours was there. On false or an error the
-/// caller must cancel.
-pub(crate) fn sole_claim(hc: &mut impl Monitor, world: &World, m: &Machine, permit: &Permit, phone: &String) -> Result<bool> {
-    let end = std::time::Instant::now() + YIELD;
-    let mut seen = BTreeSet::from([m.id.as_str()]);
-    for peer in world.machines.iter().filter(|peer| peer.reachable()) {
-        if !seen.insert(&peer.id) {
-            continue;
-        }
-        let mut reconciled = false;
-        loop {
-            let records = decode(&Snapshot::read(hc, peer)?)?;
-            let Some((op, rival)) = records.iter().find(|(_, r)| r.devices.contains(phone)) else { break };
-            if !std::mem::replace(&mut reconciled, true) {
-                // It may belong to a caller that has gone away.
-                if refresh(hc, peer).is_err() {
-                    return Ok(false);
-                }
+impl Permit {
+    /// Take a phone on the other cores too, where it may also be connected.
+    /// Each core guards only its own document, and a caller there may not
+    /// know this one. So the claim leaves a mark on every core that shares,
+    /// with the same compare-and-swap as a reservation: of two callers at
+    /// least one finds the other's. The later operation ID gives way at once.
+    /// The earlier one waits for that, and gives up too if the other claim
+    /// stays. On false or an error the caller must cancel, which also
+    /// removes the marks.
+    pub(crate) fn claim_everywhere(&mut self, hc: &mut impl Monitor, world: &World, phone: &str) -> Result<bool> {
+        let end = std::time::Instant::now() + YIELD;
+        let mut seen = BTreeSet::from([self.core.clone()]);
+        for peer in world.machines.iter().filter(|peer| peer.reachable()) {
+            if !seen.insert(peer.id.clone()) {
                 continue;
             }
-            let started = rival.phase != Phase::Held || rival.step > 0;
-            if started || *op < permit.op || std::time::Instant::now() >= end {
-                return Ok(false);
+            let mut reconciled = false;
+            loop {
+                let mark = Record {
+                    owner: self.core.clone(),
+                    phase: Phase::Held,
+                    step: 0,
+                    after: AfterExit::Hold,
+                    devices: [phone.to_string()].into(),
+                    ..self.record.clone()
+                };
+                // Even a lost reply may have left one behind.
+                self.marks.push(peer.clone());
+                let rival = edit(hc, peer, |_, snapshot, records| {
+                    let rival = records.iter().find(|(op, r)| **op != self.op && r.devices.contains(phone));
+                    let rival = rival.map(|(op, r)| (op.clone(), r.phase != Phase::Held || r.step > 0));
+                    if rival.is_none() && snapshot.policy().is_some() {
+                        records.insert(self.op.clone(), mark.clone());
+                    }
+                    Ok(rival)
+                })?;
+                let Some((op, started)) = rival else { break };
+                self.marks.pop();
+                if !std::mem::replace(&mut reconciled, true) {
+                    // Its caller or its work may be gone.
+                    if refresh(hc, peer).is_err() {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                if started || op < self.op || std::time::Instant::now() >= end {
+                    return Ok(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Ok(true)
+    }
+
+    /// Best effort: whoever next sees both cores finds out as well.
+    fn unmark(&mut self, hc: &mut impl Monitor) {
+        for peer in std::mem::take(&mut self.marks) {
+            let _ = edit(hc, &peer, |_, _, records| {
+                if records.get(&self.op).is_some_and(Record::is_mark) {
+                    records.remove(&self.op);
+                }
+                Ok(())
+            });
         }
     }
-    Ok(true)
+}
+
+/// Whether the work behind a mark may still have the phone. Its own core
+/// knows. Never save anything there from here.
+fn still_marked(hc: &mut impl Monitor, world: &World, op: &str, mark: &Record) -> bool {
+    let Some(core) = world.machines.iter().find(|peer| peer.id == mark.owner && peer.reachable()) else {
+        return crate::state::now_ms().saturating_sub(mark.since_ms) < MARK_LIFE_MS;
+    };
+    let mut look = || -> Result<bool> {
+        let mut records = decode(&Snapshot::read(hc, core)?)?;
+        records.retain(|id, r| id == op && !r.is_mark());
+        reconcile(hc, core, world, &terminals(world, core)?, &mut records);
+        Ok(!records.is_empty())
+    };
+    look().unwrap_or(true)
+}
+
+/// After work ended, let go of phones it had marked on other computers.
+pub(crate) fn clear_marks(hc: &mut impl Monitor, world: &World) {
+    let mut seen = BTreeSet::new();
+    for peer in world.machines.iter().filter(|peer| peer.reachable()) {
+        let marked = |hc: &mut _| Snapshot::read(hc, peer).and_then(|s| decode(&s)).is_ok_and(|all| all.values().any(Record::is_mark));
+        if seen.insert(&peer.id) && marked(hc) {
+            let _ = refresh(hc, peer);
+        }
+    }
 }
 
 /// A preparation worker can lose the write acknowledgment for its
@@ -516,7 +592,7 @@ impl Permit {
                 fail!("local check reservation changed");
             }
             r.pid = std::process::id();
-            Ok(Self { core: m.id.clone(), op: op.into(), record: r.clone(), released: false })
+            Ok(Self { core: m.id.clone(), op: op.into(), record: r.clone(), released: false, marks: vec![] })
         })
     }
 
@@ -747,6 +823,7 @@ impl Permit {
             self.record = record;
         } else {
             self.released = true;
+            self.unmark(hc);
         }
         Ok(())
     }

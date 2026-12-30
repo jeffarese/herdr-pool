@@ -71,7 +71,7 @@ impl Default for Defaults {
     }
 }
 
-#[derive(Deserialize, Default, Clone)]
+#[derive(Deserialize, Default, Clone, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct MachineConf {
     pub max_agents: Option<u32>,

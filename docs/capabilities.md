@@ -189,13 +189,22 @@ fi
 ### One phone on several computers
 
 A phone connected to two computers over wifi counts once. The pool recognizes it by
-its hardware serial, so a reservation through one computer also holds it on the
-others, for `android` and `android-device` alike. If two callers claim it at
-the same moment, one of them gets it and the other takes another device or
-reports that all are reserved. This needs a pool where each caller can reach
-both computers, and this version on every caller. If a connected computer's
-reservations can't be read, the phone isn't used. `hp capabilities` lists the
-phone under each computer it is connected to.
+its hardware serial, for `android` and `android-device` alike. A job that takes
+one also marks it on every other computer that shares, so it is reserved there as
+well, even for a caller that only knows that computer. A mark takes no job slot.
+If two callers claim the phone at the same moment, one of them gets it and the other
+takes another device or reports that all are reserved. If a connected computer's
+reservations can't be read, the phone isn't used.
+
+A test removes its marks when it ends. After a `run` job ends, the next
+`hp wait`, `rm`, `run` or `test` that reaches both computers does. A caller that
+can't reach the job's computer keeps the phone reserved for up to 24 hours.
+
+The computer that starts the job must reach the others to mark them. Two callers
+that take the phone through computers neither of which the other can reach
+aren't kept apart. Use the same version everywhere: older ones don't mark phones,
+and count a mark as a job. `hp capabilities` lists the phone under each computer
+it is connected to.
 
 Use your own scheme or project script. The destination supplies the selected
 device ID or AVD name and the detected `DEVELOPER_DIR`, `JAVA_HOME` and

@@ -747,39 +747,50 @@ fn device_claim_is_atomic_across_aliases_and_held_until_a_proven_exit() {
     plain.cancel(&mut client,&m).unwrap();
 }
 
-/// Several cores, each with its own document. Callers share them all.
+/// Several cores, each with its own document. A caller sees some of them.
 #[derive(Clone)]
-struct Cores(Arc<Mutex<BTreeMap<String, (Value, u64)>>>);
-
-const CORES: [&str; 3] = ["local", "studio", "mini"];
+struct Cores {
+    docs: Arc<Mutex<BTreeMap<String, (Value, u64)>>>,
+    sees: Vec<&'static str>,
+}
 
 impl Cores {
     fn new() -> Self {
-        let mut hc = Self(Arc::default());
-        for name in CORES {
+        let mut hc = Self { docs: Arc::default(), sees: vec!["local", "studio", "mini"] };
+        for name in ["studio", "mini"] {
             let m = machine(name, name);
-            Snapshot::read(&mut hc, &m).unwrap().save_policy(&mut hc, &m, Some(both(4))).unwrap();
+            Snapshot::read(&mut hc, &m).unwrap().save_policy(&mut hc, &m, Some(both(1))).unwrap();
         }
         hc
     }
 
-    fn claim(&mut self, name: &str, op: &str, phone: &str) -> (Machine, Permit) {
+    /// Reserve a phone on one core. The caller hasn't looked elsewhere yet.
+    fn reserve(&mut self, name: &str, op: &str, phone: &str) -> Result<(Machine, Permit)> {
         let m = machine(name, name);
         let mut ctx = JobContext::new("local", &m, &Defaults::default(), None).unwrap();
         ctx.operation_id = op.repeat(32);
         let choices = [vec![phone.to_string()]];
-        let permit = reserve_devices(self, &m, &ctx, request(COMPUTE, &ready(name)), &choices).unwrap();
-        (m, permit)
+        let permit = reserve_devices(self, &m, &ctx, request(COMPUTE, &ready(name)), &choices)?;
+        Ok((m, permit))
+    }
+
+    fn everywhere(&mut self, permit: &mut Permit, phone: &str) -> Result<bool> {
+        let world = self.world().unwrap();
+        permit.claim_everywhere(self, &world, phone)
+    }
+
+    fn records(&self, name: &str) -> usize {
+        self.docs.lock().unwrap().get(name).map_or(0, |(doc, _)| doc["reservations"].as_object().unwrap().len())
     }
 }
 
 impl Documents for Cores {
     fn get(&mut self, on: Option<&str>, _: &str) -> Result<(Value, u64)> {
-        Ok(self.0.lock().unwrap().get(on.unwrap_or("local")).cloned().unwrap_or_default())
+        Ok(self.docs.lock().unwrap().get(on.unwrap_or("local")).cloned().unwrap_or_default())
     }
 
     fn set(&mut self, on: Option<&str>, _: &str, doc: &Value, version: u64) -> Result<bool> {
-        let mut docs = self.0.lock().unwrap();
+        let mut docs = self.docs.lock().unwrap();
         let now = docs.entry(on.unwrap_or("local").into()).or_default();
         if now.1 != version {
             return Ok(false);
@@ -792,7 +803,7 @@ impl Documents for Cores {
 impl Monitor for Cores {
     fn world(&mut self) -> Result<World> {
         let me = Me { name: "local".into(), id: "local".into(), version: String::new() };
-        Ok(World { me, machines: CORES.map(|name| machine(name, name)).into(), terminals: vec![] })
+        Ok(World { me, machines: self.sees.iter().map(|name| machine(name, name)).collect(), terminals: vec![] })
     }
 
     fn process_gone(&mut self, _: &Machine, pid: u32) -> bool {
@@ -800,7 +811,7 @@ impl Monitor for Cores {
     }
 
     fn terminal_removed(&mut self, _: &Machine, _: &str) -> bool {
-        false
+        true
     }
 }
 
@@ -809,16 +820,15 @@ fn a_phone_connected_to_two_computers_goes_to_exactly_one_of_two_racing_callers(
     let phone = "a".repeat(64);
     let hc = Cores::new();
     for (studio, mini) in [("1", "2"), ("2", "1")].repeat(5) {
-        // Both claims are saved before either caller looks for the other.
+        // Both reservations are saved before either caller looks further.
         let saved = Barrier::new(2);
         let won = std::thread::scope(|s| {
             let handles = [("studio", studio), ("mini", mini)].map(|(name, op)| {
                 let (mut hc, phone, saved) = (hc.clone(), &phone, &saved);
                 s.spawn(move || {
-                    let (m, mut permit) = hc.claim(name, op, phone);
+                    let (m, mut permit) = hc.reserve(name, op, phone).unwrap();
                     saved.wait();
-                    let world = hc.world().unwrap();
-                    let won = sole_claim(&mut hc, &world, &m, &permit, phone).unwrap();
+                    let won = hc.everywhere(&mut permit, phone).unwrap();
                     if !won {
                         permit.cancel(&mut hc, &m).unwrap();
                     }
@@ -828,35 +838,71 @@ fn a_phone_connected_to_two_computers_goes_to_exactly_one_of_two_racing_callers(
             handles.map(|h| h.join().unwrap())
         });
         assert_eq!([won[0].is_some(), won[1].is_some()], [studio < mini, mini < studio]);
+        assert_eq!((hc.records("studio"), hc.records("mini")), (1, 1), "the work and its mark");
         for (m, mut permit) in won.into_iter().flatten() {
             permit.cancel(&mut hc.clone(), &m).unwrap();
         }
+        assert_eq!((hc.records("studio"), hc.records("mini")), (0, 0));
     }
 }
 
 #[test]
-fn a_phone_in_use_elsewhere_is_left_alone_and_a_dead_claim_is_not_in_the_way() {
-    let (phone, other) = ("a".repeat(64), "b".repeat(64));
+fn a_mark_holds_the_phone_for_callers_that_cannot_see_its_work_and_takes_no_slot() {
+    let phone = "a".repeat(64);
     let mut hc = Cores::new();
-    let world = hc.world().unwrap();
-    let (mini, mut owner) = hc.claim("mini", "2", &phone);
-    assert!(sole_claim(&mut hc, &world, &mini, &owner, &phone).unwrap());
-    owner.dispatch(&mut hc, &mini, &mut json!({}), AfterExit::Hold).unwrap();
-    // An earlier operation ID gives no right to a phone whose work started.
-    let (studio, mut late) = hc.claim("studio", "1", &phone);
+    let mut alone = Cores { sees: vec!["mini"], ..hc.clone() };
+    let (mini, studio) = (machine("mini", "mini"), machine("studio", "studio"));
+    let (_, mut permit) = hc.reserve("studio", "2", &phone).unwrap();
+    assert!(hc.everywhere(&mut permit, &phone).unwrap());
+    assert_eq!(hc.records("local"), 0, "a computer that doesn't share is only read");
+    permit.dispatch(&mut hc, &studio, &mut json!({}), AfterExit::Release).unwrap();
+    for caller in [&mut alone, &mut hc] {
+        let seen = refresh(caller, &mini).unwrap();
+        assert_eq!((seen.jobs.used(), seen.devices.len()), (0, 1));
+        assert_eq!(caller.reserve("mini", "1", &phone).unwrap_err().msg, "all matching devices are reserved");
+        // Its one job slot is free for something else.
+        let (m, mut other) = caller.reserve("mini", "3", &"b".repeat(64)).unwrap();
+        other.cancel(caller, &m).unwrap();
+    }
+    // Without a mark, work that started still never gives way. Don't wait for it.
+    hc.docs.lock().unwrap().get_mut("mini").unwrap().0["reservations"] = json!({});
+    let (m, mut late) = hc.reserve("mini", "1", &phone).unwrap();
     let asked = Instant::now();
-    assert!(!sole_claim(&mut hc, &world, &studio, &late, &phone).unwrap());
-    assert!(asked.elapsed() < YIELD, "started work never gives way, so don't wait for it");
-    late.cancel(&mut hc, &studio).unwrap();
-    let (studio, free) = hc.claim("studio", "3", &other);
-    assert!(sole_claim(&mut hc, &world, &studio, &free, &other).unwrap());
-    // The caller of this one is gone: it never started anything.
-    let (local, abandoned) = hc.claim("local", "0", &"c".repeat(64));
-    hc.0.lock().unwrap().get_mut("local").unwrap().0["reservations"][&abandoned.op]["pid"] = 1.into();
-    let (mini, mine) = hc.claim("mini", "4", &"c".repeat(64));
-    assert!(sole_claim(&mut hc, &world, &mini, &mine, &"c".repeat(64)).unwrap());
-    assert!(decode(&Snapshot::read(&mut hc, &local).unwrap()).unwrap().is_empty());
-    // Nothing is known about a core that answers with something unreadable.
-    hc.0.lock().unwrap().get_mut("local").unwrap().0["schema"] = 9.into();
-    assert!(sole_claim(&mut hc, &world, &mini, &mine, &"c".repeat(64)).is_err());
+    assert!(!hc.everywhere(&mut late, &phone).unwrap() && asked.elapsed() < YIELD);
+    late.cancel(&mut hc, &m).unwrap();
+    assert!(hc.everywhere(&mut permit, &phone).unwrap());
+    // The work ended, and its caller left long ago. Whoever sees both clears the mark.
+    hc.docs.lock().unwrap().get_mut("studio").unwrap().0["reservations"] = json!({});
+    refresh(&mut alone, &mini).unwrap();
+    assert_eq!(hc.records("mini"), 1);
+    let world = hc.world().unwrap();
+    clear_marks(&mut hc, &world);
+    assert_eq!(hc.records("mini"), 0);
+}
+
+#[test]
+fn an_old_mark_expires_and_an_unreadable_core_blocks_the_phone() {
+    let phone = "a".repeat(64);
+    let mut hc = Cores::new();
+    let mut alone = Cores { sees: vec!["mini"], ..hc.clone() };
+    let mini = machine("mini", "mini");
+    let (studio, mut permit) = hc.reserve("studio", "1", &phone).unwrap();
+    assert!(hc.everywhere(&mut permit, &phone).unwrap());
+    let op = permit.op.clone();
+    let age = |ms: u64| {
+        let since = crate::state::now_ms() - ms;
+        hc.docs.lock().unwrap().get_mut("mini").unwrap().0["reservations"][&op]["since_ms"] = since.into();
+    };
+    age(MARK_LIFE_MS - 60_000);
+    assert_eq!(refresh(&mut alone, &mini).unwrap().devices.len(), 1);
+    age(MARK_LIFE_MS + 1);
+    // Only for a caller that can't check.
+    assert_eq!(refresh(&mut hc.clone(), &mini).unwrap().devices.len(), 1);
+    assert!(refresh(&mut alone, &mini).unwrap().devices.is_empty());
+    permit.cancel(&mut hc, &studio).unwrap();
+    hc.docs.lock().unwrap().get_mut("mini").unwrap().0["schema"] = 9.into();
+    let (studio, mut permit) = hc.reserve("studio", "1", &phone).unwrap();
+    assert!(hc.everywhere(&mut permit, &phone).is_err());
+    permit.cancel(&mut hc, &studio).unwrap();
+    assert_eq!(hc.records("studio"), 0);
 }

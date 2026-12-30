@@ -219,7 +219,9 @@ alongside the destination's policy limits and current occupancy.
 
 The destination's hc document `herdr-pool-capacity` holds schema 1, its
 permanent core ID, the optional policy and reservations keyed by operation
-ID. Aliases only select an hc route. The separate `herdr-pool` document
+ID. Aliases only select an hc route. An entry that is held at step 0 with
+`after` set to `hold` is no work of that core: it marks a phone in use through
+the core in `owner`, under the same operation ID, and takes no slot. The separate `herdr-pool` document
 continues to hold tree leases.
 
 Read with `policy::Snapshot::read`. Save an explicit choice with
